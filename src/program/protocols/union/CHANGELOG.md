@@ -28,6 +28,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   examples, and a unit test pins it.
 
 ### Changed
+- `verifiers/generic-verifier.elf`, the verifier that Union DRPs run, uses the RISC Zero 3.1.0 groth16 constants
+  (GHSA-g6qg-9j8p-7j87) and accepts only proofs made with RISC Zero 3.1.0. `verifiers/union-verifier.yaml` follows
+  the 72-byte check fork journal: a 32-byte operator take key, and the key parity, accepted flag, journal version and
+  padding in the last input. The union example's `GROTH16_PROOF` and image ID (`96a1d998…`) are a 3.1.0 proof of
+  that journal.
 - Replace the `DUST_VALUE` constant with `dust_value()`, which returns `OutputType::generic_dust_limit(None).to_sat()`
   from the protocol builder. The value stays at 540 sats, as the Union Bridge contracts require; a unit test
   pins it. Code that imported `DUST_VALUE` (also re-exported through `rust-bitvmx-client-types`) must call
