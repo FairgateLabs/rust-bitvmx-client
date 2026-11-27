@@ -42,16 +42,20 @@ use crate::{
                     WT_INIT_CHALLENGE_TX_COSIGN_DISABLER_LEAF, WT_START_ENABLER_TX_DISABLER_LEAF,
                 },
                 dispute_core_claim_gate::CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
+                dispute_transaction_tree::{
+                    validate_member_count, DisputeTransactionTree, DISPUTE_TX_MERKLE_TREE,
+                },
                 types::{
                     dust_value, ClaimInitUtxos, Committee, DisputeTxType, FullPenalizationData,
                     PacketSettings, PenalizedMember, CLAIM_INIT_TX, CLAIM_INIT_UTXOS,
                     DISPUTE_AGGREGATED_KEY, INPUT_NOT_REVEALED_ENABLER, INPUT_NOT_REVEALED_TX,
                     OPERATOR_TAKE_ENABLER, OPERATOR_WON_ENABLER, OP_CLAIM_GATE_SUCCESS,
-                    OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, OP_DISABLER_DIRECTORY_TX,
-                    OP_DISABLER_DIRECTORY_UTXO, OP_DISABLER_TX, OP_INITIAL_DEPOSIT_AMOUNT,
-                    OP_INITIAL_DEPOSIT_OUT_SCRIPT, OP_INITIAL_DEPOSIT_TX, OP_INITIAL_DEPOSIT_TXID,
-                    OP_LAZY_DISABLER_TX, REIMBURSEMENT_KICKOFF_TX, REVEAL_INPUT_TX, SPEEDUP_VALUE,
-                    STOP_OP_WON_TX, TAKE_AGGREGATED_KEY, WT_CLAIM_GATE, WT_CLAIM_GATE_SUCCESS,
+                    OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, OP_COSIGN_UTXOS,
+                    OP_DISABLER_DIRECTORY_TX, OP_DISABLER_DIRECTORY_UTXO, OP_DISABLER_TX,
+                    OP_INITIAL_DEPOSIT_AMOUNT, OP_INITIAL_DEPOSIT_OUT_SCRIPT,
+                    OP_INITIAL_DEPOSIT_TX, OP_INITIAL_DEPOSIT_TXID, OP_LAZY_DISABLER_TX,
+                    REIMBURSEMENT_KICKOFF_TX, REVEAL_INPUT_TX, SPEEDUP_VALUE, STOP_OP_WON_TX,
+                    TAKE_AGGREGATED_KEY, WT_CLAIM_GATE, WT_CLAIM_GATE_SUCCESS,
                     WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, WT_COSIGN_DISABLER_TX,
                     WT_DISABLER_DIRECTORY_TX, WT_DISABLER_DIRECTORY_UTXO, WT_DISABLER_TX,
                     WT_INIT_CHALLENGE_TX, WT_INIT_CHALLENGE_UTXOS, WT_START_ENABLER_TX,
@@ -59,7 +63,7 @@ use crate::{
                 },
             },
         },
-        variables::PartialUtxo,
+        variables::{PartialUtxo, VariableTypes},
     },
     types::{ProgramContext, PROGRAM_TYPE_DISPUTE_CORE},
 };
@@ -112,6 +116,8 @@ impl ProtocolHandler for FullPenalizationProtocol {
 
         let data: FullPenalizationData = self.full_penalization_data(context)?;
         let committee = self.committee(context, data.committee_id)?;
+        let dispute_tree =
+            self.build_dispute_transaction_tree(context, &committee, data.committee_id)?;
         self.set_requested_confirmations(context, committee.settings.pegin_confirmations)?;
 
         let mut protocol = self.load_or_create_protocol();
@@ -144,6 +150,13 @@ impl ProtocolHandler for FullPenalizationProtocol {
         protocol.build(&context.key_manager, &self.ctx.protocol_name)?;
         info!("\n{}", protocol.visualize(GraphOptions::EdgeArrows)?);
         self.save_protocol(protocol)?;
+        context.globals.set_var(
+            &self.ctx.id,
+            DISPUTE_TX_MERKLE_TREE,
+            VariableTypes::String(serde_json::to_string(&dispute_tree)?),
+        )?;
+        info!(root = %format_args!("0x{}", hex::encode(dispute_tree.root())), leaves = dispute_tree.txids().len(),
+            "Stored dispute transaction Merkle tree");
         Ok(())
     }
 
@@ -235,6 +248,60 @@ impl ProtocolHandler for FullPenalizationProtocol {
 impl FullPenalizationProtocol {
     pub fn new(ctx: ProtocolContext) -> Self {
         Self { ctx }
+    }
+
+    /// Read the persisted commitment and ordered txids, including OpenZeppelin-compatible
+    /// inclusion proof generation.
+    pub fn dispute_transaction_tree<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+    ) -> Result<DisputeTransactionTree, BitVMXError> {
+        let value = context
+            .globals
+            .get_var_or_err(&self.ctx.id, DISPUTE_TX_MERKLE_TREE)?
+            .string()?;
+        Ok(serde_json::from_str(&value)?)
+    }
+
+    fn build_dispute_transaction_tree<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        committee: &Committee,
+        committee_id: Uuid,
+    ) -> Result<DisputeTransactionTree, BitVMXError> {
+        validate_member_count(committee.members.len())?;
+        let mut txids = Vec::new();
+        for (wt_index, member) in committee.members.iter().enumerate() {
+            let pid = get_dispute_core_pid(committee_id, &member.take_key);
+            // DisputeCore already persists both final txids in these UTXO arrays after
+            // building its graph. Read those records rather than reconstructing transactions.
+            let load = |key| -> Result<Vec<Option<PartialUtxo>>, BitVMXError> {
+                let value = context.globals.get_var_or_err(&pid, key)?.string()?;
+                Ok(serde_json::from_str(&value)?)
+            };
+            let wt_utxos = load(WT_INIT_CHALLENGE_UTXOS)?;
+            let op_utxos = load(OP_COSIGN_UTXOS)?;
+            if wt_utxos.len() != committee.members.len()
+                || op_utxos.len() != committee.members.len()
+            {
+                return Err(BitVMXError::InvalidParameter(format!(
+                    "DisputeCore {pid} transaction arrays must have one entry per committee member"
+                )));
+            }
+            for (op_index, operator) in committee.members.iter().enumerate() {
+                if wt_index == op_index || operator.role != ParticipantRole::Prover {
+                    continue;
+                }
+                let missing = || {
+                    BitVMXError::InvalidParameter(format!(
+                        "Missing dispute transaction txids for WT {wt_index}, OP {op_index} in {pid}"
+                    ))
+                };
+                txids.push(wt_utxos[op_index].as_ref().ok_or_else(missing)?.0);
+                txids.push(op_utxos[op_index].as_ref().ok_or_else(missing)?.0);
+            }
+        }
+        DisputeTransactionTree::new(txids)
     }
 
     fn full_penalization_data<BC: BitcoinCoordinatorApi>(
@@ -1633,6 +1700,98 @@ mod tests {
                 .unwrap()
                 .public_key(&Secp256k1::new()),
         )
+    }
+
+    #[test]
+    fn dispute_tree_reads_saved_txids_in_member_operator_order() {
+        let env = TestProgramContextEnv::new("dispute-tree-order").unwrap();
+        let dir = TestStorageDir::new("dispute-tree-protocol");
+        let committee_id = Uuid::new_v4();
+        // Interleave pure watchtowers and operators to catch filtering or reindexing errors.
+        let committee = Committee {
+            members: (0..4)
+                .map(|i| MemberData {
+                    role: if i % 2 == 0 {
+                        ParticipantRole::Prover
+                    } else {
+                        ParticipantRole::Verifier
+                    },
+                    take_key: test_key(i + 1),
+                    dispute_key: test_key(i + 5),
+                })
+                .collect(),
+            take_aggregated_key: test_key(9),
+            dispute_aggregated_key: test_key(10),
+            packet_size: 1,
+            stream_denomination: 100_000,
+            settings: PacketSettings::default(),
+        };
+        let handler = FullPenalizationProtocol::new(ProtocolContext::new(
+            Uuid::new_v4(),
+            PROGRAM_TYPE_FULL_PENALIZATION,
+            0,
+            dir.storage(),
+        ));
+        let txid = |wt, op, kind| Txid::from_byte_array([1 + wt * 8 + op * 2 + kind; 32]);
+        for wt in 0..4 {
+            let pid = get_dispute_core_pid(committee_id, &committee.members[wt].take_key);
+            for (key, kind) in [(WT_INIT_CHALLENGE_UTXOS, 0), (OP_COSIGN_UTXOS, 1)] {
+                let utxos: Vec<Option<PartialUtxo>> = (0..4)
+                    .map(|op| {
+                        if wt == op || op % 2 == 1 {
+                            None
+                        } else {
+                            Some((txid(wt as u8, op as u8, kind), 0, None, None))
+                        }
+                    })
+                    .collect();
+                env.context
+                    .globals
+                    .set_var(
+                        &pid,
+                        key,
+                        VariableTypes::String(serde_json::to_string(&utxos).unwrap()),
+                    )
+                    .unwrap();
+            }
+        }
+        let tree = handler
+            .build_dispute_transaction_tree(&env.context, &committee, committee_id)
+            .unwrap();
+        let expected: Vec<_> = [(0, 2), (1, 0), (1, 2), (2, 0), (3, 0), (3, 2)]
+            .into_iter()
+            .flat_map(|(wt, op)| [txid(wt, op, 0), txid(wt, op, 1)])
+            .collect();
+        assert_eq!(tree.txids(), expected);
+        assert_eq!(
+            tree.root(),
+            DisputeTransactionTree::new(expected).unwrap().root()
+        );
+
+        // Incomplete DisputeCore state must fail instead of producing a partial commitment.
+        let pid = get_dispute_core_pid(committee_id, &committee.members[0].take_key);
+        let save = |value| {
+            env.context
+                .globals
+                .set_var(&pid, OP_COSIGN_UTXOS, VariableTypes::String(value))
+                .unwrap()
+        };
+        save(serde_json::to_string(&vec![None::<PartialUtxo>; 4]).unwrap());
+        assert!(handler
+            .build_dispute_transaction_tree(&env.context, &committee, committee_id)
+            .is_err());
+        save("[]".to_string());
+        assert!(handler
+            .build_dispute_transaction_tree(&env.context, &committee, committee_id)
+            .is_err());
+        env.context
+            .globals
+            .unset_var(&pid, OP_COSIGN_UTXOS)
+            .unwrap();
+        assert!(matches!(
+            handler.build_dispute_transaction_tree(&env.context, &committee, committee_id),
+            Err(BitVMXError::VariableNotFound(..))
+        ));
     }
 
     #[test]

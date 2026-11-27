@@ -15,6 +15,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- Four-byte `WT_INIT_CHALLENGE_TX` / `OP_COSIGN_TX` OP_RETURN markers:
+  ASCII `WT` / `OP`, followed by the WT and OP's original committee indices as uint8.
+  Outputs hold zero satoshis; committees larger than 256 members are rejected.
+- `FullPenalizationProtocol` persists `DISPUTE_TX_MERKLE_TREE`, containing the ordered
+  txids already saved by every DisputeCore and their OpenZeppelin-compatible Merkle root.
+  Iterate WTs in committee order, then other operators in committee order, inserting
+  WT_INIT_CHALLENGE before OP_COSIGN. This matches `StandardMerkleTree.of(values,
+  ["bytes32"], { sortLeaves: false })`: leaves double-Keccak-hash each txid's display-order
+  bytes, parents Keccak-hash sorted sibling pairs, and the complete binary tree uses no
+  duplicated padding nodes. Roots use EVM `0x`-prefixed hex with no byte reversal.
+  `proof(index)` returns sibling hashes accepted by `MerkleProof.verify` with the standard
+  leaf hash; no direction bits are needed. L2 transport is deferred. Rebuild any stored
+  SHA256d trees; the legacy root encoding is rejected.
+
 - `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` in `FullPenalizationProtocol`, replacing the
   `STOPPER_TX` name. It consumes the WT's input-not-revealed enabler and the matching
   `CLAIM_INIT_TX` WT stopper, leaving one `SPEEDUP_VALUE` output owned by that WT.
