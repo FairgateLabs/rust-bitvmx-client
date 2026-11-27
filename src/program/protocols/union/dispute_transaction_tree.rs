@@ -3,18 +3,44 @@
 use bitcoin::{hashes::Hash, Txid};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
+use std::collections::BTreeMap;
+use uuid::Uuid;
 
+use super::types::MerkleTree;
 use crate::errors::BitVMXError;
 
 /// Stored in the FullPenalization program's globals. The ordered leaves are retained so
 /// inclusion paths can be constructed later without loading the DisputeCore graphs.
 pub const DISPUTE_TX_MERKLE_TREE: &str = "DISPUTE_TX_MERKLE_TREE";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DisputeTransactionTree {
     txids: Vec<Txid>,
     #[serde(with = "hash_hex")]
     root: [u8; 32],
+    /// Retain the nodes built by `new` for all subsequent proof requests. Storage keeps
+    /// just txids/root; deserializing reconstructs and validates the nodes once.
+    #[serde(skip)]
+    nodes: Vec<[u8; 32]>,
+}
+
+impl<'de> Deserialize<'de> for DisputeTransactionTree {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct StoredTree {
+            txids: Vec<Txid>,
+            #[serde(with = "hash_hex")]
+            root: [u8; 32],
+        }
+        let stored = StoredTree::deserialize(deserializer)?;
+        let tree = Self::new(stored.txids).map_err(serde::de::Error::custom)?;
+        if tree.root != stored.root {
+            return Err(serde::de::Error::custom(
+                "Stored Merkle root does not match its txids",
+            ));
+        }
+        Ok(tree)
+    }
 }
 
 impl DisputeTransactionTree {
@@ -27,8 +53,9 @@ impl DisputeTransactionTree {
     /// sorted sibling hashing proves membership, not a leaf's position in that list.
     /// Root JSON is conventional EVM `0x`-prefixed hex, without Bitcoin byte reversal.
     pub fn new(txids: Vec<Txid>) -> Result<Self, BitVMXError> {
-        let root = Self::make_tree(&txids)?[0];
-        Ok(Self { txids, root })
+        let nodes = Self::make_tree(&txids)?;
+        let root = nodes[0];
+        Ok(Self { txids, root, nodes })
     }
 
     pub fn txids(&self) -> &[Txid] {
@@ -56,15 +83,47 @@ impl DisputeTransactionTree {
                 "Dispute transaction index {tx_index} is out of range"
             )));
         }
-        let tree = Self::make_tree(&self.txids)?;
-        let mut index = tree.len() - 1 - tx_index;
+        Ok(self.proof_at(tx_index))
+    }
+
+    /// Generate the txid-to-proof map using the retained nodes, without hashing again.
+    pub fn proofs(&self) -> BTreeMap<Txid, Vec<[u8; 32]>> {
+        self.txids
+            .iter()
+            .enumerate()
+            .map(|(index, txid)| (*txid, self.proof_at(index)))
+            .collect()
+    }
+
+    /// Build the wire payload without rebuilding the tree for each leaf.
+    pub fn to_message(&self, committee_id: Uuid) -> MerkleTree {
+        let to_hex = |hash| format!("0x{}", hex::encode(hash));
+        MerkleTree {
+            committee_id,
+            merkle_root: to_hex(self.root),
+            proofs: self
+                .txids
+                .iter()
+                .enumerate()
+                .map(|(index, txid)| {
+                    (
+                        *txid,
+                        self.proof_at(index).into_iter().map(to_hex).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn proof_at(&self, tx_index: usize) -> Vec<[u8; 32]> {
+        let mut index = self.nodes.len() - 1 - tx_index;
         let mut proof = Vec::new();
         while index > 0 {
             let sibling = if index % 2 == 1 { index + 1 } else { index - 1 };
-            proof.push(tree[sibling]);
+            proof.push(self.nodes[sibling]);
             index = (index - 1) / 2;
         }
-        Ok(proof)
+        proof
     }
 
     fn make_tree(txids: &[Txid]) -> Result<Vec<[u8; 32]>, BitVMXError> {
@@ -151,14 +210,27 @@ mod tests {
                 .map(|txid| txid.strip_prefix("0x").unwrap().parse().unwrap())
                 .collect();
             let tree = DisputeTransactionTree::new(txids.clone()).unwrap();
+            let proofs = tree.proofs();
+            let committee_id = Uuid::new_v4();
+            let message = tree.to_message(committee_id);
+            assert_eq!(message.committee_id, committee_id);
+            assert_eq!(message.merkle_root, vector.root);
+            assert_eq!(proofs.len(), txids.len());
+            assert_eq!(message.proofs.len(), txids.len());
             assert_eq!(to_hex(tree.root()), vector.root);
-            assert_eq!(serde_json::to_value(&tree).unwrap()["root"], vector.root);
+            let stored = serde_json::to_value(&tree).unwrap();
+            assert_eq!(stored["root"], vector.root);
+            assert!(stored.get("nodes").is_none());
+            let restored: DisputeTransactionTree = serde_json::from_value(stored).unwrap();
+            assert_eq!(restored.proofs(), proofs);
             for (index, txid) in txids.iter().enumerate() {
                 assert_eq!(
                     to_hex(DisputeTransactionTree::leaf_hash(*txid)),
                     vector.leaves[index]
                 );
                 let proof = tree.proof(index).unwrap();
+                assert_eq!(proofs[txid], proof);
+                assert_eq!(message.proofs[txid], vector.proofs[index]);
                 assert_eq!(
                     proof.iter().copied().map(to_hex).collect::<Vec<_>>(),
                     vector.proofs[index]
@@ -193,6 +265,7 @@ mod tests {
             "ab".repeat(32),
             "0x12".to_string(),
             format!("0x{}", "zz".repeat(32)),
+            format!("0x{}", "ab".repeat(32)), // Well-formed, but inconsistent with the txids.
         ] {
             json["root"] = root.into();
             assert!(serde_json::from_value::<DisputeTransactionTree>(json.clone()).is_err());

@@ -47,7 +47,7 @@ use crate::{
                 },
                 types::{
                     dust_value, ClaimInitUtxos, Committee, DisputeTxType, FullPenalizationData,
-                    PacketSettings, PenalizedMember, CLAIM_INIT_TX, CLAIM_INIT_UTXOS,
+                    MerkleTree, PacketSettings, PenalizedMember, CLAIM_INIT_TX, CLAIM_INIT_UTXOS,
                     DISPUTE_AGGREGATED_KEY, INPUT_NOT_REVEALED_ENABLER, INPUT_NOT_REVEALED_TX,
                     OPERATOR_TAKE_ENABLER, OPERATOR_WON_ENABLER, OP_CLAIM_GATE_SUCCESS,
                     OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, OP_COSIGN_UTXOS,
@@ -65,7 +65,7 @@ use crate::{
         },
         variables::{PartialUtxo, VariableTypes},
     },
-    types::{ProgramContext, PROGRAM_TYPE_DISPUTE_CORE},
+    types::{OutgoingBitVMXApiMessages, ProgramContext, PROGRAM_TYPE_DISPUTE_CORE},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -150,11 +150,7 @@ impl ProtocolHandler for FullPenalizationProtocol {
         protocol.build(&context.key_manager, &self.ctx.protocol_name)?;
         info!("\n{}", protocol.visualize(GraphOptions::EdgeArrows)?);
         self.save_protocol(protocol)?;
-        context.globals.set_var(
-            &self.ctx.id,
-            DISPUTE_TX_MERKLE_TREE,
-            VariableTypes::String(serde_json::to_string(&dispute_tree)?),
-        )?;
+        self.save_dispute_transaction_tree(context, &dispute_tree, data.committee_id)?;
         info!(root = %format_args!("0x{}", hex::encode(dispute_tree.root())), leaves = dispute_tree.txids().len(),
             "Stored dispute transaction Merkle tree");
         Ok(())
@@ -233,7 +229,7 @@ impl ProtocolHandler for FullPenalizationProtocol {
 
     fn setup_complete<BC: BitcoinCoordinatorApi>(
         &self,
-        _context: &ProgramContext<BC>,
+        context: &ProgramContext<BC>,
     ) -> Result<(), BitVMXError> {
         // This is called after the protocol is built and ready to be used
         info!(
@@ -241,6 +237,14 @@ impl ProtocolHandler for FullPenalizationProtocol {
             self.ctx.id
         );
 
+        let payload = context
+            .globals
+            .get_var_or_err(&self.ctx.id, &MerkleTree::name())?;
+        let message = OutgoingBitVMXApiMessages::Variable(self.ctx.id, MerkleTree::name(), payload);
+        context.broker_channel.send_service(
+            &context.components_config.l2,
+            serde_json::to_string(&message)?,
+        )?;
         Ok(())
     }
 }
@@ -248,6 +252,27 @@ impl ProtocolHandler for FullPenalizationProtocol {
 impl FullPenalizationProtocol {
     pub fn new(ctx: ProtocolContext) -> Self {
         Self { ctx }
+    }
+
+    fn save_dispute_transaction_tree<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tree: &DisputeTransactionTree,
+        committee_id: Uuid,
+    ) -> Result<(), BitVMXError> {
+        context.globals.set_var(
+            &self.ctx.id,
+            DISPUTE_TX_MERKLE_TREE,
+            VariableTypes::String(serde_json::to_string(tree)?),
+        )?;
+        // Generate every proof from the nodes retained by the initial tree build, then
+        // persist the wire payload for setup completion and later GetVar requests.
+        context.globals.set_var(
+            &self.ctx.id,
+            &MerkleTree::name(),
+            VariableTypes::String(serde_json::to_string(&tree.to_message(committee_id))?),
+        )?;
+        Ok(())
     }
 
     /// Read the persisted commitment and ordered txids, including OpenZeppelin-compatible
@@ -1682,6 +1707,7 @@ impl FullPenalizationProtocol {
 mod tests {
     use super::*;
     use crate::{
+        program::protocols::union::transport::UnionMessage,
         program::protocols::union::types::MemberData,
         program::variables::VariableTypes,
         test_utils::{TestProgramContextEnv, TestStorageDir},
@@ -1700,6 +1726,53 @@ mod tests {
                 .unwrap()
                 .public_key(&Secp256k1::new()),
         )
+    }
+
+    #[test]
+    fn setup_completion_publishes_the_persisted_merkle_tree_to_l2() {
+        let env = TestProgramContextEnv::new("merkle-tree-l2").unwrap();
+        let dir = TestStorageDir::new("merkle-tree-l2-protocol");
+        let program_id = Uuid::new_v4();
+        let committee_id = Uuid::new_v4();
+        let handler = FullPenalizationProtocol::new(ProtocolContext::new(
+            program_id,
+            PROGRAM_TYPE_FULL_PENALIZATION,
+            0,
+            dir.storage(),
+        ));
+        assert!(matches!(
+            handler.setup_complete(&env.context),
+            Err(BitVMXError::VariableNotFound(..))
+        ));
+        assert!(env.l2_messages().unwrap().is_empty());
+
+        let txids = (0..6).map(|i| Txid::from_byte_array([i + 1; 32])).collect();
+        let tree = DisputeTransactionTree::new(txids).unwrap();
+        let expected = tree.to_message(committee_id);
+        handler
+            .save_dispute_transaction_tree(&env.context, &tree, committee_id)
+            .unwrap();
+        assert!(
+            env.l2_messages().unwrap().is_empty(),
+            "Must wait for setup completion"
+        );
+        let restored = handler.dispute_transaction_tree(&env.context).unwrap();
+        assert_eq!(restored.proofs(), tree.proofs());
+
+        let stored = env
+            .context
+            .globals
+            .get_var_or_err(&program_id, &MerkleTree::name())
+            .unwrap();
+        assert_eq!(MerkleTree::from_var(&stored).unwrap(), expected);
+        handler.setup_complete(&env.context).unwrap();
+        let messages = env.l2_messages().unwrap();
+        let [OutgoingBitVMXApiMessages::Variable(id, key, value)] = messages.as_slice() else {
+            panic!("Expected one MerkleTree notification, got {messages:?}");
+        };
+        assert_eq!(*id, program_id);
+        assert_eq!(key, &MerkleTree::name());
+        assert_eq!(MerkleTree::from_var(value).unwrap(), expected);
     }
 
     #[test]

@@ -26,8 +26,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   bytes, parents Keccak-hash sorted sibling pairs, and the complete binary tree uses no
   duplicated padding nodes. Roots use EVM `0x`-prefixed hex with no byte reversal.
   `proof(index)` returns sibling hashes accepted by `MerkleProof.verify` with the standard
-  leaf hash; no direction bits are needed. L2 transport is deferred. Rebuild any stored
+  leaf hash; no direction bits are needed. Rebuild any stored
   SHA256d trees; the legacy root encoding is rejected.
+- Retain Merkle tree nodes for individual and bulk proof generation. Reloading a stored
+  tree reconstructs the nodes once and validates that its txids match the stored root.
+- `MerkleTree` L2 message (`merkle_tree`) with `committee_id`, `merkle_root`, and a
+  txid-to-proof map. FullPenalization generates all proofs from its initial tree build,
+  persists the payload for `GetVar`, and sends it through `Variable` on setup completion.
+  Root and sibling hashes use `0x`-prefixed EVM hex; txid keys use Bitcoin display hex.
 
 - `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` in `FullPenalizationProtocol`, replacing the
   `STOPPER_TX` name. It consumes the WT's input-not-revealed enabler and the matching

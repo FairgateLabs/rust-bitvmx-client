@@ -130,6 +130,20 @@ This table shows the mapping between request messages and their expected respons
 | `GetProtocolVisualization(uuid)` | `ProtocolVisualization(uuid, visualization)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Get protocol visualization; returns `NotFound` when the program is absent and `ApiError` for non-fatal visualization failures |
 | `DiscardDispatcherJob(uuid, job_id, reason)` | `JobDiscarded(uuid, job_id)` or `ApiError(uuid, error)` | The configured L2 operator stops automatic retries for an unresolved runtime Garbler/Emulator job. Repeated discard is idempotent; setup and ZKP jobs cannot be discarded through this operation. |
 
+Union `FullPenalization` setup completion also sends L2
+`Variable(program_id, "merkle_tree", String(json))`. The JSON payload is a `MerkleTree`:
+
+| Field | Content |
+|---|---|
+| `committee_id` | Committee UUID |
+| `merkle_root` | 32-byte Keccak root as `0x`-prefixed hex |
+| `proofs` | Map from txid (Bitcoin display hex without `0x`) to its array of sibling hashes (`0x`-prefixed hex), from leaf to root |
+
+The payload is persisted during build and can also be read with
+`GetVar(program_id, "merkle_tree")`. Proofs use OpenZeppelin's standard leaf hash
+`keccak256(bytes.concat(keccak256(abi.encode(txid))))` and sorted sibling hashing;
+no direction bits are required. All proofs reuse the tree nodes computed during build.
+
 #### Transaction Management
 
 | Request Message | Expected Response Message | Notes |

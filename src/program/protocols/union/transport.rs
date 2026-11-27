@@ -12,11 +12,11 @@ use crate::{
 
 use super::types::{
     AdvanceFundsRegistered, AdvanceFundsRequest, Committee, DisputeCoreData, DisputeTxNotification,
-    FullPenalizationData, FundsAdvanceSPV, FundsAdvanced, InitData, PegInRequest, PegOutAccepted,
-    PegOutRequest, PenalizedMember, RejectPeginData, UnionSPVNotification, ADVANCE_FUNDS_REQUEST,
-    COMMITTEE, DISPUTE_CORE_DATA, DISPUTE_TX_NOTIFICATION, FULL_PENALIZATION_DATA, FUNDS_ADVANCED,
-    FUNDS_ADVANCE_SPV, INIT_DATA, PEGIN_REQUEST, PEGOUT_ACCEPTED, PEGOUT_REQUEST,
-    REJECT_PEGIN_DATA, UNION_SPV_NOTIFICATION,
+    FullPenalizationData, FundsAdvanceSPV, FundsAdvanced, InitData, MerkleTree, PegInRequest,
+    PegOutAccepted, PegOutRequest, PenalizedMember, RejectPeginData, UnionSPVNotification,
+    ADVANCE_FUNDS_REQUEST, COMMITTEE, DISPUTE_CORE_DATA, DISPUTE_TX_NOTIFICATION,
+    FULL_PENALIZATION_DATA, FUNDS_ADVANCED, FUNDS_ADVANCE_SPV, INIT_DATA, MERKLE_TREE,
+    PEGIN_REQUEST, PEGOUT_ACCEPTED, PEGOUT_REQUEST, REJECT_PEGIN_DATA, UNION_SPV_NOTIFICATION,
 };
 
 /// Transport for union messages carried over `IncomingBitVMXApiMessages::SetVar`/`GetVar`.
@@ -96,6 +96,10 @@ impl UnionMessage for FullPenalizationData {
     const KEY: &'static str = FULL_PENALIZATION_DATA;
 }
 
+impl UnionMessage for MerkleTree {
+    const KEY: &'static str = MERKLE_TREE;
+}
+
 impl AdvanceFundsRegistered {
     pub fn key(slot_index: usize) -> String {
         Self::name(slot_index)
@@ -131,6 +135,7 @@ mod tests {
         assert_eq!(FundsAdvanceSPV::KEY, FundsAdvanceSPV::name());
         assert_eq!(UnionSPVNotification::KEY, UnionSPVNotification::name());
         assert_eq!(FullPenalizationData::KEY, FullPenalizationData::name());
+        assert_eq!(MerkleTree::KEY, MerkleTree::name());
     }
 
     #[test]
@@ -150,5 +155,33 @@ mod tests {
 
         let round_tripped = FullPenalizationData::from_var(&payload).unwrap();
         assert_eq!(round_tripped.committee_id, committee_id);
+    }
+
+    #[test]
+    fn merkle_tree_round_trips_via_set_var() {
+        let txid: bitcoin::Txid = "12".repeat(32).parse().unwrap();
+        let message = MerkleTree {
+            committee_id: Uuid::new_v4(),
+            merkle_root: format!("0x{}", "34".repeat(32)),
+            proofs: std::collections::BTreeMap::from([(
+                txid,
+                vec![format!("0x{}", "56".repeat(32))],
+            )]),
+        };
+        let program_id = Uuid::new_v4();
+        let IncomingBitVMXApiMessages::SetVar(id, key, value) =
+            message.to_set_var(program_id).unwrap()
+        else {
+            panic!("Expected SetVar");
+        };
+        assert_eq!(id, program_id);
+        assert_eq!(key, MERKLE_TREE);
+        assert_eq!(MerkleTree::from_var(&value).unwrap(), message);
+        let json: serde_json::Value = serde_json::from_str(&value.string().unwrap()).unwrap();
+        assert_eq!(json["merkle_root"], message.merkle_root);
+        assert_eq!(
+            json["proofs"][txid.to_string()][0],
+            message.proofs[&txid][0]
+        );
     }
 }

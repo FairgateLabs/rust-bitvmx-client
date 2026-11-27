@@ -5,6 +5,7 @@ use bitcoin::{PublicKey, Txid};
 use key_manager::musig2::{secp::MaybeScalar, PubNonce};
 use protocol_builder::types::OutputType;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
@@ -52,6 +53,7 @@ pub const FUNDS_ADVANCE_SPV: &str = "funds_advance_spv";
 pub const UNION_SPV_NOTIFICATION: &str = "union_spv_notification";
 pub const DISPUTE_TX_NOTIFICATION: &str = "dispute_tx_notification";
 pub const FULL_PENALIZATION_DATA: &str = "full_penalization_data";
+pub const MERKLE_TREE: &str = "merkle_tree";
 
 // Transaction names
 pub const REQUEST_PEGIN_TX: &str = "REQUEST_PEGIN_TX";
@@ -368,6 +370,23 @@ pub struct DisputeTxNotification {
 impl DisputeTxNotification {
     pub fn name() -> String {
         DISPUTE_TX_NOTIFICATION.to_string()
+    }
+}
+
+/// Protocol membership commitment sent to L2 when FullPenalization setup completes.
+/// The root and proof siblings are 0x-prefixed, 32-byte EVM hex strings. Txid map
+/// keys use Bitcoin display hex (the normal `Txid` serialization, without 0x).
+/// Proofs contain siblings from leaf to root, with no direction bits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleTree {
+    pub committee_id: Uuid,
+    pub merkle_root: String,
+    pub proofs: BTreeMap<Txid, Vec<String>>,
+}
+
+impl MerkleTree {
+    pub fn name() -> String {
+        MERKLE_TREE.to_string()
     }
 }
 
