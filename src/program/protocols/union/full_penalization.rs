@@ -51,11 +51,11 @@ use crate::{
                     OP_DISABLER_DIRECTORY_UTXO, OP_DISABLER_TX, OP_INITIAL_DEPOSIT_AMOUNT,
                     OP_INITIAL_DEPOSIT_OUT_SCRIPT, OP_INITIAL_DEPOSIT_TX, OP_INITIAL_DEPOSIT_TXID,
                     OP_LAZY_DISABLER_TX, REIMBURSEMENT_KICKOFF_TX, REVEAL_INPUT_TX, SPEEDUP_VALUE,
-                    STOPPER_TX, STOP_OP_WON_TX, TAKE_AGGREGATED_KEY, WT_CLAIM_GATE,
-                    WT_CLAIM_GATE_SUCCESS, WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO,
-                    WT_COSIGN_DISABLER_TX, WT_DISABLER_DIRECTORY_TX, WT_DISABLER_DIRECTORY_UTXO,
-                    WT_DISABLER_TX, WT_INIT_CHALLENGE_TX, WT_INIT_CHALLENGE_UTXOS,
-                    WT_START_ENABLER_TX,
+                    STOP_OP_WON_TX, TAKE_AGGREGATED_KEY, WT_CLAIM_GATE, WT_CLAIM_GATE_SUCCESS,
+                    WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, WT_COSIGN_DISABLER_TX,
+                    WT_DISABLER_DIRECTORY_TX, WT_DISABLER_DIRECTORY_UTXO, WT_DISABLER_TX,
+                    WT_INIT_CHALLENGE_TX, WT_INIT_CHALLENGE_UTXOS, WT_START_ENABLER_TX,
+                    WT_STOPPER_CONSUMER_TX,
                 },
             },
         },
@@ -119,7 +119,7 @@ impl ProtocolHandler for FullPenalizationProtocol {
             self.load_claim_init_utxos(context, &committee, data.committee_id)?;
 
         // CLAIM_INIT_TX is external to FullPenalization and is consumed by both the watchtower
-        // disablers and STOPPER_TX transactions.
+        // disablers and WT_STOPPER_CONSUMER_TX transactions.
         self.create_claim_init_references(&mut protocol, &committee, &claim_init_utxos)?;
 
         // Create Operator disabler directory and disablers
@@ -133,7 +133,13 @@ impl ProtocolHandler for FullPenalizationProtocol {
             &claim_init_utxos,
         )?;
 
-        self.create_stopper_txs(&mut protocol, &committee, &data, context, &claim_init_utxos)?;
+        self.create_wt_stopper_consumer_txs(
+            &mut protocol,
+            &committee,
+            &data,
+            context,
+            &claim_init_utxos,
+        )?;
 
         protocol.build(&context.key_manager, &self.ctx.protocol_name)?;
         info!("\n{}", protocol.visualize(GraphOptions::EdgeArrows)?);
@@ -148,8 +154,8 @@ impl ProtocolHandler for FullPenalizationProtocol {
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {
         if name.starts_with(OP_LAZY_DISABLER_TX) {
             Ok(self.op_lazy_disabler_tx(name, context)?)
-        } else if name.starts_with(STOPPER_TX) {
-            Ok(self.stopper_tx(name, context)?)
+        } else if name.starts_with(WT_STOPPER_CONSUMER_TX) {
+            Ok(self.wt_stopper_consumer_tx(name, context)?)
         } else if name.starts_with(OP_DISABLER_TX) {
             Ok(self.op_disabler_tx(name, context)?)
         } else if name.starts_with(WT_DISABLER_TX) {
@@ -183,8 +189,8 @@ impl ProtocolHandler for FullPenalizationProtocol {
             self.handle_op_disabler_directory_tx(program_context, &tx_name)?;
         } else if tx_name.starts_with(WT_DISABLER_DIRECTORY_TX) {
             self.handle_wt_disabler_directory_tx(program_context, &tx_name)?;
-        } else if tx_name.starts_with(STOPPER_TX) {
-            self.handle_stopper_tx(program_context, &tx_name)?;
+        } else if tx_name.starts_with(WT_STOPPER_CONSUMER_TX) {
+            self.handle_wt_stopper_consumer_tx(program_context, &tx_name)?;
         } else if tx_name.starts_with(STOP_OP_WON_TX) {
             let (_, op_index, slot_index) = extract_triple_index(&tx_name)?;
             let data = self.full_penalization_data(program_context)?;
@@ -400,7 +406,7 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
-    fn create_stopper_txs<BC: BitcoinCoordinatorApi>(
+    fn create_wt_stopper_consumer_txs<BC: BitcoinCoordinatorApi>(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
         committee: &Committee,
@@ -441,8 +447,8 @@ impl FullPenalizationProtocol {
                         .unwrap()
                         .wt_stopper;
                     let claim_init_name = double_indexed_name(CLAIM_INIT_TX, wt_index, op_index);
-                    let stopper_name =
-                        triple_indexed_name(STOPPER_TX, wt_index, op_index, slot_index);
+                    let consumer_name =
+                        triple_indexed_name(WT_STOPPER_CONSUMER_TX, wt_index, op_index, slot_index);
 
                     let spend_mode = if wt_index == self.ctx.my_idx {
                         SpendMode::Segwit
@@ -454,7 +460,7 @@ impl FullPenalizationProtocol {
                         "from_input_not_revealed_enabler",
                         &input_not_revealed_name,
                         (enablers[wt_index].1 as usize).into(),
-                        &stopper_name,
+                        &consumer_name,
                         InputSpec::Auto(SighashType::ecdsa_all(), spend_mode),
                         None,
                         Some(enablers[wt_index].0),
@@ -464,7 +470,7 @@ impl FullPenalizationProtocol {
                         "from_watchtower_stopper",
                         &claim_init_name,
                         (wt_stopper.1 as usize).into(),
-                        &stopper_name,
+                        &consumer_name,
                         InputSpec::Auto(
                             SighashType::taproot_all(),
                             SpendMode::Script {
@@ -476,7 +482,7 @@ impl FullPenalizationProtocol {
                     )?;
 
                     protocol.add_transaction_output(
-                        &stopper_name,
+                        &consumer_name,
                         &OutputType::segwit_key(
                             SPEEDUP_VALUE,
                             &committee.members[wt_index].dispute_key,
@@ -489,13 +495,14 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
-    fn stopper_tx<BC: BitcoinCoordinatorApi>(
+    fn wt_stopper_consumer_tx<BC: BitcoinCoordinatorApi>(
         &self,
         name: &str,
         context: &ProgramContext<BC>,
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {
         info!(id = self.ctx.my_idx, "Loading {} tx", name);
 
+        let (wt_index, _, _) = extract_triple_index(name)?;
         let mut protocol = self.load_protocol()?;
         let data = self.full_penalization_data(context)?;
         let committee = self.committee(context, data.committee_id)?;
@@ -521,21 +528,21 @@ impl FullPenalizationProtocol {
             txid,
             0,
             SPEEDUP_VALUE,
-            &committee.members[self.ctx.my_idx].dispute_key,
+            &committee.members[wt_index].dispute_key,
         );
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}", name, txid);
         Ok((tx, Some(speedup_utxo.into())))
     }
 
-    fn handle_stopper_tx<BC: BitcoinCoordinatorApi>(
+    fn handle_wt_stopper_consumer_tx<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
         tx_name: &str,
     ) -> Result<(), BitVMXError> {
         let (wt_index, op_index, _) = extract_triple_index(tx_name)?;
 
-        // Only the watchtower that owns this STOPPER_TX can start its WT claim gate.
+        // Only the watchtower that owns this WT_STOPPER_CONSUMER_TX can start its WT claim gate.
         if self.ctx.my_idx != wt_index {
             return Ok(());
         }
@@ -1214,7 +1221,7 @@ impl FullPenalizationProtocol {
             )?;
 
             // Create the WT INIT CHALLENGE references just once. CLAIM_INIT references are
-            // created centrally because they are shared with STOPPER_TX.
+            // created centrally because they are shared with WT_STOPPER_CONSUMER_TX.
             for op_index in 0..member_count {
                 if wt_index == op_index
                     || committee.members[op_index].role != ParticipantRole::Prover
@@ -1601,5 +1608,214 @@ impl FullPenalizationProtocol {
             )?
             .unwrap()
             .utxo()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        program::protocols::union::types::MemberData,
+        program::variables::VariableTypes,
+        test_utils::{TestProgramContextEnv, TestStorageDir},
+        types::PROGRAM_TYPE_FULL_PENALIZATION,
+    };
+    use bitcoin::{
+        hashes::Hash,
+        secp256k1::{Secp256k1, SecretKey},
+        OutPoint,
+    };
+    use protocol_builder::{builder::Protocol, scripts::check_aggregated_signature};
+
+    fn test_key(byte: u8) -> PublicKey {
+        PublicKey::new(
+            SecretKey::from_slice(&[byte; 32])
+                .unwrap()
+                .public_key(&Secp256k1::new()),
+        )
+    }
+
+    #[test]
+    fn wt_stopper_consumers_link_each_remaining_member_to_the_correct_operator_and_slot() {
+        let env = TestProgramContextEnv::new("wt-stopper-consumer").unwrap();
+        let dir = TestStorageDir::new("wt-stopper-consumer-protocol");
+        let committee_id = Uuid::new_v4();
+        let committee = Committee {
+            members: (0..3)
+                .map(|i| MemberData {
+                    role: if i == 2 {
+                        ParticipantRole::Verifier
+                    } else {
+                        ParticipantRole::Prover
+                    },
+                    take_key: test_key(i + 1),
+                    dispute_key: test_key(i + 4),
+                })
+                .collect(),
+            take_aggregated_key: test_key(7),
+            dispute_aggregated_key: test_key(8),
+            packet_size: 2,
+            stream_denomination: 100_000,
+            settings: PacketSettings::default(),
+        };
+        let stopper_output = OutputType::taproot(
+            875u64,
+            &committee.dispute_aggregated_key,
+            &[check_aggregated_signature(
+                &committee.dispute_aggregated_key,
+                SignMode::Aggregate,
+            )],
+        )
+        .unwrap();
+        let mut expected_claims = vec![];
+        for wt_index in 0..3 {
+            let claims: Vec<_> = (0..3)
+                .map(|op_index| {
+                    if wt_index == op_index || op_index == 2 {
+                        return None;
+                    }
+                    let txid = Txid::from_byte_array([10 + (wt_index * 3 + op_index) as u8; 32]);
+                    Some(ClaimInitUtxos {
+                        wt_stopper: (txid, 2, Some(875), Some(stopper_output.clone())),
+                        op_stopper: (txid, 4, Some(875), Some(stopper_output.clone())),
+                    })
+                })
+                .collect();
+            env.context
+                .globals
+                .set_var(
+                    &get_dispute_core_pid(committee_id, &committee.members[wt_index].take_key),
+                    CLAIM_INIT_UTXOS,
+                    VariableTypes::String(serde_json::to_string(&claims).unwrap()),
+                )
+                .unwrap();
+            expected_claims.push(claims);
+        }
+        for op_index in 0..2 {
+            for slot_index in 0..2 {
+                let txid = Txid::from_byte_array([100 + (op_index * 2 + slot_index) as u8; 32]);
+                for wt_index in 0..3 {
+                    env.context
+                        .globals
+                        .set_var(
+                            &get_dispute_core_pid(
+                                committee_id,
+                                &committee.members[op_index].take_key,
+                            ),
+                            &double_indexed_name(INPUT_NOT_REVEALED_ENABLER, slot_index, wt_index),
+                            VariableTypes::Utxo((
+                                txid,
+                                wt_index as u32,
+                                Some(SPEEDUP_VALUE),
+                                Some(
+                                    OutputType::segwit_key(
+                                        SPEEDUP_VALUE,
+                                        &committee.members[wt_index].dispute_key,
+                                    )
+                                    .unwrap(),
+                                ),
+                            )),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+
+        // Both operators and pure watchtowers can own consumers. Only the owner signs input 0.
+        for my_idx in [0, 2] {
+            let handler = FullPenalizationProtocol::new(ProtocolContext::new(
+                Uuid::new_v4(),
+                PROGRAM_TYPE_FULL_PENALIZATION,
+                my_idx,
+                dir.storage(),
+            ));
+            let claims = handler
+                .load_claim_init_utxos(&env.context, &committee, committee_id)
+                .unwrap();
+            let mut protocol = Protocol::new("wt-stopper-consumers");
+            handler
+                .create_claim_init_references(&mut protocol, &committee, &claims)
+                .unwrap();
+            handler
+                .create_wt_stopper_consumer_txs(
+                    &mut protocol,
+                    &committee,
+                    &FullPenalizationData { committee_id },
+                    &env.context,
+                    &claims,
+                )
+                .unwrap();
+
+            let consumers = protocol
+                .transaction_names()
+                .into_iter()
+                .filter(|name| name.starts_with(WT_STOPPER_CONSUMER_TX))
+                .collect::<Vec<_>>();
+            assert_eq!(consumers.len(), 8);
+            for op_index in 0..3 {
+                for wt_index in 0..3 {
+                    for slot_index in 0..2 {
+                        let name = triple_indexed_name(
+                            WT_STOPPER_CONSUMER_TX,
+                            wt_index,
+                            op_index,
+                            slot_index,
+                        );
+                        let tx = protocol.transaction_by_name(&name);
+                        if op_index == wt_index || op_index == 2 {
+                            assert!(tx.is_err(), "unexpected consumer {name}");
+                            continue;
+                        }
+                        let tx = tx.unwrap();
+                        assert_eq!(tx.input.len(), 2);
+                        assert_eq!(
+                            tx.input[0].previous_output,
+                            OutPoint::new(
+                                Txid::from_byte_array(
+                                    [100 + (op_index * 2 + slot_index) as u8; 32]
+                                ),
+                                wt_index as u32,
+                            )
+                        );
+                        let stopper = &expected_claims[wt_index][op_index]
+                            .as_ref()
+                            .unwrap()
+                            .wt_stopper;
+                        assert_eq!(
+                            tx.input[1].previous_output,
+                            OutPoint::new(stopper.0, stopper.1)
+                        );
+                        assert_eq!(tx.output.len(), 1);
+                        assert_eq!(tx.output[0].value.to_sat(), SPEEDUP_VALUE);
+                        assert_eq!(
+                            tx.output[0].script_pubkey,
+                            *OutputType::segwit_key(
+                                SPEEDUP_VALUE,
+                                &committee.members[wt_index].dispute_key,
+                            )
+                            .unwrap()
+                            .get_script_pubkey()
+                        );
+                        let inputs = protocol.inputs(&name).unwrap();
+                        assert_eq!(inputs[0].spend_mode().is_segwit(), wt_index == my_idx);
+                        assert_eq!(inputs[0].spend_mode().is_none(), wt_index != my_idx);
+                        assert!(matches!(
+                            inputs[1].spend_mode(),
+                            SpendMode::Script {
+                                leaf: CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
+                            }
+                        ));
+                    }
+                }
+            }
+            let other_wt = if my_idx == 0 { 2 } else { 0 };
+            handler
+                .handle_wt_stopper_consumer_tx(
+                    &env.context,
+                    &triple_indexed_name(WT_STOPPER_CONSUMER_TX, other_wt, 1, 0),
+                )
+                .unwrap();
+            assert!(env.context.bitcoin_coordinator.dispatched().is_empty());
+        }
     }
 }

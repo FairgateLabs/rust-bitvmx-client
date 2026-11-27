@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` in `FullPenalizationProtocol`, replacing the
+  `STOPPER_TX` name. It consumes the WT's input-not-revealed enabler and the matching
+  `CLAIM_INIT_TX` WT stopper, leaving one `SPEEDUP_VALUE` output owned by that WT.
+  Observing the consumer starts the owner's WT claim gate.
 - `PenalizedMember` struct to store penalized operators and watchtowers and dispatch disabler transactions if needed.
 - `RejectPegin` protocol to allow the committee to reject a pegin request.
 - `CANCEL_TAKE0_TX` transactions to consume `ACCEPT_PEGIN_TX` output enabler.

@@ -89,7 +89,8 @@ pub const OP_COSIGN_TX: &str = "OP_COSIGN_TX";
 pub const OP_NO_COSIGN_TX: &str = "OP_NO_COSIGN_TX";
 pub const WT_NO_CHALLENGE_TX: &str = "WT_NO_CHALLENGE_TX";
 pub const STOP_OP_WON_TX: &str = "STOP_OP_WON_TX";
-pub const STOPPER_TX: &str = "STOPPER_TX";
+/// Indexed by watchtower, challenged operator, and packet slot.
+pub const WT_STOPPER_CONSUMER_TX: &str = "WT_STOPPER_CONSUMER_TX";
 
 // Parameters
 /// Dust value in satoshis for Union protocol outputs, taken from the protocol builder's generic dust limit.

@@ -139,6 +139,7 @@ The protocol is event driven. The following describes dispatch behavior without 
 | Setup completed | Only for the dispute-core instance owned by the local participant, dispatches protocol funding and the watchtower start enabler. The latter should eventually be dispatched only when a challenge needs it. |
 | Reimbursement kickoff observed | The monitored operator schedules its operator-take path after the long timelock. Other members validate the registered advance-funds data and either schedule a challenge after the short timelock or route to a disabler if the operator is already penalized. An SPV notification is also sent to the configured L2 component. |
 | Challenge observed | The challenged operator cancels its pending operator-take dispatch and reveals the committed input. Other members schedule the input-not-revealed fallback. |
+| Input not revealed observed | Every remaining member dispatches its `CLAIM_INIT_TX` if needed and its `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` through full penalization. The challenged operator takes no action. |
 | Reveal observed | The operator schedules its operator-won path. Watchtowers cancel input-not-revealed and start the watchtower/operator challenge handshake, unless penalization state requires a disabler. A second concurrent reveal triggers the double-reveal penalization path. |
 | Watchtower challenge handshake observed | Schedules the operator no-cosign timeout; the challenged operator can cosign and, once the cosign is observed, the owning watchtower starts the matching DRP challenge. The operator also schedules the watchtower no-challenge timeout. Competing events cancel the corresponding pending timeout. |
 | DRP `START_CH` observed as external news | Cancels the watchtower no-challenge timeout for that operator/watchtower pair. |
@@ -450,6 +451,8 @@ The Rust implementation is named `FullPenalizationProtocol`.
 
 `FullPenalizationProtocol` is the committee-wide enforcement layer for members that lose a claim. It links a successful claim against an operator or watchtower to a directory of disablers covering that member's remaining covenant paths.
 
+It also builds `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` for an operator's failure to reveal its input. This transaction joins an enabler from the operator's dispute core to the WT stopper in the remaining member's dispute core, allowing that member to start its claim without the operator stopping it.
+
 The protocol does not decide whether a member should be penalized. `DisputeCoreProtocol` interprets reimbursement, challenge, DRP, and claim-gate events and selects the appropriate full-penalization action. Once a disabler directory is confirmed, `FullPenalizationProtocol` records the penalized member at committee scope and automatically fans out the remaining disablers.
 
 There is one full-penalization instance per committee:
@@ -491,13 +494,15 @@ For every operator, setup reads these values from that operator's dispute-core I
 | `OPERATOR_TAKE_ENABLER_<slot>` | `Utxo` | Connects penalization to the slot's reimbursement path. |
 | `OPERATOR_WON_ENABLER_<slot>` | `Utxo` | Connects penalization to the slot's reveal/operator-won path. |
 | `OP_DISABLER_DIRECTORY_UTXO` | `Utxo` | Funds the operator-disabler directory. |
+| `INPUT_NOT_REVEALED_ENABLER_<slot>_<member>` | `Utxo` | Supplies each member's dispute-key output from `INPUT_NOT_REVEALED_TX`. These outputs enable stopper consumers and are reserved for that purpose rather than offered directly for CPFP. |
 
 For every member acting as a watchtower against an operator, setup reads these values from that member's dispute-core ID:
 
 | Name | Type | Use |
 | --- | --- | --- |
 | `WT_DISABLER_DIRECTORY_UTXO` | `Utxo` | Funds the watchtower-disabler directory. |
-| `WT_INIT_CHALLENGE_UTXOS` | JSON-encoded `Vec<Option<WtInitChallengeUtxos>>` | Supplies the per-operator cosign and stopper references that must be disabled after a watchtower penalty. Entries that do not represent a valid watchtower/operator pair are `None`. |
+| `WT_INIT_CHALLENGE_UTXOS` | JSON-encoded `Vec<Option<PartialUtxo>>` | Supplies the per-operator cosign outputs that must be disabled after a watchtower penalty. Entries that do not represent a valid watchtower/operator pair are `None`. |
+| `CLAIM_INIT_UTXOS` | JSON-encoded `Vec<Option<ClaimInitUtxos>>` | Supplies the WT and OP stoppers from each `CLAIM_INIT_TX`. Full penalization imports these references once for both watchtower disablers and WT stopper consumers. |
 | `WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO_<wt>_<op>` | `Utxo` | Authorizes the operator-disabler directory after the watchtower wins its claim. |
 | `OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO_<wt>_<op>` | `Utxo` | Authorizes the watchtower-disabler directory after the operator wins its claim. |
 
@@ -515,8 +520,9 @@ The values passed directly to `BitVMXClient::setup` are:
 
 Full penalization has no additional external variable that must be supplied after setup. Runtime actions arrive as transaction requests from `DisputeCoreProtocol` and as Bitcoin notifications for transactions belonging to this protocol.
 
-Dispute core requests full-penalization actions in two situations:
+Dispute core requests full-penalization actions when:
 
+- an operator fails to reveal its input and each remaining member consumes its WT stopper;
 - a claim gate succeeds and the losing member's disabler directory becomes eligible; or
 - a later event encounters a member already recorded as penalized and must disable another still-live covenant path.
 
@@ -540,6 +546,7 @@ Full penalization sends no direct L2 notification and does not publish SPV proof
 | Hook | Automatic behavior |
 | --- | --- |
 | Setup completed | Logs completion only. It does not dispatch a penalization transaction. |
+| WT stopper consumer observed | Only the owning WT dispatches its matching claim-start transaction in its own dispute core. The consumer spends the WT's input-not-revealed enabler and the corresponding `CLAIM_INIT_TX` WT stopper, preventing the operator from using that stopper to cancel the claim. Its single output holds `SPEEDUP_VALUE` and is locked to the WT's dispute key for CPFP. |
 | Operator-disabler directory observed | Stores `OPERATOR_PENALIZED_<op>`. Every participant other than the penalized operator attempts to dispatch, for every slot, the operator disabler, the path that prevents a later operator-won action, and the lazy-operator disabler. If a lazy disabler cannot be signed because its one-time witness was already used, that item is skipped without aborting the rest of the batch. |
 | Watchtower-disabler directory observed | Stores `WATCHTOWER_PENALIZED_<wt>`. Every participant other than the penalized watchtower attempts to dispatch the watchtower disabler for each operator path covered by that watchtower. |
 | Other full-penalization transaction observed | Logs the notification only; no additional shared state or fan-out is triggered. |

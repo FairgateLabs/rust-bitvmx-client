@@ -161,7 +161,7 @@ enum DisputeCoreTxType {
         slot_index: usize,
         block_height: Option<u32>,
     },
-    Stopper {
+    WtStopperConsumer {
         wt_index: usize,
         op_index: usize,
         slot_index: usize,
@@ -230,11 +230,11 @@ impl DisputeCoreTxType {
             DisputeCoreTxType::InputNotRevealed { slot_index, .. } => {
                 indexed_name(INPUT_NOT_REVEALED_TX, *slot_index)
             }
-            DisputeCoreTxType::Stopper {
+            DisputeCoreTxType::WtStopperConsumer {
                 wt_index,
                 op_index,
                 slot_index,
-            } => triple_indexed_name(STOPPER_TX, *wt_index, *op_index, *slot_index),
+            } => triple_indexed_name(WT_STOPPER_CONSUMER_TX, *wt_index, *op_index, *slot_index),
             DisputeCoreTxType::TwoDisputePenalization {
                 slot_index_prev,
                 slot_index_curr,
@@ -1559,7 +1559,8 @@ impl DisputeCoreProtocol {
                 OutputType::segwit_key(AmountType::Auto, keys[i].get_public(SPEEDUP_KEY)?)?;
             protocol.add_transaction_output(&challenge, &speedup_output)?;
 
-            // INPUT_NOT_REVEALED outputs are enablers for each member's STOPPER_TX and are therefore locked with member dispute keys.
+            // These outputs enable each member's WT_STOPPER_CONSUMER_TX, so lock them
+            // with the member dispute keys.
             protocol.add_transaction_output(
                 &input_not_revealed,
                 &OutputType::segwit_key(AmountType::Auto, &committee.members[i].dispute_key)?,
@@ -2878,8 +2879,8 @@ impl DisputeCoreProtocol {
         tx_status: &TransactionStatus,
     ) -> Result<(), BitVMXError> {
         // INPUT_NOT_REVEALED_TX belongs to the challenged operator's dispute core. Every other
-        // committee member acts as a verifier and dispatches CLAIM_INIT_TX plus the STOPPER_TX
-        // for its watchtower/operator/slot tuple.
+        // committee member acts as a verifier and dispatches CLAIM_INIT_TX plus the
+        // WT_STOPPER_CONSUMER_TX for its watchtower/operator/slot tuple.
         if self.is_my_dispute_core(context)? {
             return Ok(());
         }
@@ -2907,7 +2908,7 @@ impl DisputeCoreProtocol {
 
         self.dispatch(
             context,
-            DisputeCoreTxType::Stopper {
+            DisputeCoreTxType::WtStopperConsumer {
                 wt_index,
                 op_index,
                 slot_index: extract_index(tx_name, INPUT_NOT_REVEALED_TX)?,
@@ -3507,7 +3508,7 @@ impl DisputeCoreProtocol {
                     self.two_dispute_penalization_tx(slot_index_prev, slot_index_curr)?;
                 (tx, speedup)
             }
-            DisputeCoreTxType::Stopper { .. }
+            DisputeCoreTxType::WtStopperConsumer { .. }
             | DisputeCoreTxType::PenalizationStopOperatorWon { .. }
             | DisputeCoreTxType::PenalizationOperatorLazyDisabler { .. }
             | DisputeCoreTxType::PenalizationWatchtowerDisabler { .. }
