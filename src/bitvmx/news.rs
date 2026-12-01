@@ -13,7 +13,7 @@ use crate::{
 use bitcoin::Txid;
 use bitcoin_coordinator::{
     types::{AckNews, CoordinatorNews},
-    BlockRef, MonitorNews, MonitorTarget, NewsKind, TransactionStatus,
+    BlockRef, MonitorNews, MonitorTarget, NewsKind,
 };
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -37,8 +37,8 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         Ok(())
     }
 
-    /// Sends a transaction news from the monitor to whoever subscribed to it, read from the context: the
-    /// program for a `ProgramId`, or the API requester for a `RequestId`. Returns what to do with the reaction
+    /// Sends a transaction or spent output news from the monitor to whoever subscribed to it, read from the context:
+    /// the program for a `ProgramId`, or the API requester for a `RequestId`. Returns what to do with the reaction
     /// and the news, see `react_to_monitor_news`.
     ///
     /// `spent_vout` is set when the news comes from a SpendingUtxo subscription, and then `tx_id` is the
@@ -46,7 +46,7 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
     fn route_tx_news_to_owner(
         &mut self,
         tx_id: Txid,
-        tx_status: TransactionStatus,
+        kind: NewsKind,
         context_data: String,
         spent_vout: Option<u32>,
     ) -> Result<ResultDisposition, BitVMXError> {
@@ -62,8 +62,8 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             }
         };
         debug!(
-            "Transaction Found: {:?} {:?} for context: {:?}",
-            tx_id, tx_status, context
+            "Transaction news: {:?} {:?} for context: {:?}",
+            tx_id, kind, context
         );
 
         match &context {
@@ -72,7 +72,7 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                     return program.notify_news(
                         tx_id,
                         spent_vout,
-                        tx_status,
+                        kind,
                         context_data,
                         &self.program_context,
                     );
@@ -83,6 +83,17 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                 }
             },
             Context::RequestId(request_id, from) => {
+                // The API messages carry a transaction status, so an unreachable news has nothing to answer with.
+                let NewsKind::Transaction {
+                    status: tx_status, ..
+                } = kind
+                else {
+                    warn!(
+                        "Not sending {:?} news for {} to requester {} (context {:?})",
+                        kind, tx_id, from, context
+                    );
+                    return Ok(ResultDisposition::Success);
+                };
                 info!("Sending News: {:?} for context: {:?}", tx_id, context);
                 // The response type follows the subscription the requester made.
                 let response = match spent_vout {
@@ -286,28 +297,33 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         }
     }
 
-    /// Handles a monitor news, an observation on chain: transactions go to their owner, output pattern
-    /// matches and new blocks go to L2. Returns the owner's disposition for transaction news, and `Success`
-    /// for the rest.
+    /// Handles a monitor news, an observation on chain: transaction and spent news go to their owner,
+    /// output pattern matches and new blocks go to L2. Returns the owner's disposition for the news
+    /// routed to it, and `Success` for the rest.
     fn process_monitor_news(
         &mut self,
         news: &MonitorNews,
     ) -> Result<ResultDisposition, BitVMXError> {
         match (&news.target, &news.kind) {
-            (MonitorTarget::Transaction(_), NewsKind::Transaction { txid, status, .. }) => {
-                //TODO: Handle reorg case with due_to_reorg
+            (
+                MonitorTarget::Transaction(txid),
+                NewsKind::Transaction { .. } | NewsKind::UnreachableTx,
+            ) => {
                 return self.route_tx_news_to_owner(
                     *txid,
-                    status.clone(),
+                    news.kind.clone(),
                     news.context.clone(),
                     None,
                 );
             }
-            (MonitorTarget::SpendingUtxo(outpoint), NewsKind::Transaction { status, .. }) => {
-                // Consumers expect the spent output's txid and vout. The spender comes inside the status.
+            // Consumers expect the spent output's txid and vout. The spender comes inside the kind.
+            (
+                MonitorTarget::SpendingUtxo(outpoint),
+                NewsKind::Transaction { .. } | NewsKind::ProbablyUnreachableUTXO,
+            ) => {
                 return self.route_tx_news_to_owner(
                     outpoint.txid,
-                    status.clone(),
+                    news.kind.clone(),
                     news.context.clone(),
                     Some(outpoint.vout),
                 );
@@ -330,23 +346,6 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                 if self.should_send_new_block_news() {
                     self.notify_l2(&OutgoingBitVMXApiMessages::NewBlock(*hash, *height))?;
                 }
-            }
-            // The transaction was mined before the first block the indexer read, and the monitor dropped the subscription.
-            (MonitorTarget::Transaction(txid), NewsKind::UnreachableTx) => {
-                // TODO: Tell the owner from the context that this transaction will never be reported.
-                warn!(
-                    "Transaction {} is unreachable, its subscription was dropped (context {})",
-                    txid, news.context
-                );
-            }
-            // The output is older than the indexed window and no spender was found. The subscription stays, so a
-            // spender found later is still reported.
-            (MonitorTarget::SpendingUtxo(outpoint), NewsKind::ProbablyUnreachableUTXO) => {
-                // TODO: Tell the owner from the context, so it decides whether to keep waiting or cancel.
-                warn!(
-                    "Spend of {} is probably unreachable, its subscription stays (context {})",
-                    outpoint, news.context
-                );
             }
             // The monitor never produces any other pair, so reaching this is a bug. Acked so it never loops.
             (target, kind) => {

@@ -3,7 +3,7 @@ use crate::types::ResultDisposition;
 use std::collections::HashMap;
 
 use bitcoin::{PublicKey, Transaction, Txid, XOnlyPublicKey};
-use bitcoin_coordinator::TransactionStatus;
+use bitcoin_coordinator::NewsKind;
 use key_manager::key_type::BitcoinKeyType;
 use protocol_builder::{
     builder::{Protocol, ProtocolBuilder},
@@ -103,10 +103,17 @@ impl ProtocolHandler for LockProtocol {
         &self,
         tx_id: Txid,
         _vout: Option<u32>,
-        tx_status: TransactionStatus,
+        kind: NewsKind,
         _context: String,
         _program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
+        // TODO: The unreachable kinds are not handled by this protocol yet.
+        let NewsKind::Transaction {
+            status: tx_status, ..
+        } = kind
+        else {
+            return Ok(ResultDisposition::Success);
+        };
         let name = self.get_transaction_name_by_id(tx_id)?;
         if tx_status.confirmations() == 1 {
             info!(

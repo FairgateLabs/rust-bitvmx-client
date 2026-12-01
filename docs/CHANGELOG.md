@@ -94,6 +94,15 @@ introduce breaking changes between versions.
   Every protocol returns `Success` for now, which keeps the previous behaviour. Choosing the right disposition
   in each protocol's `notify_news` is pending. `notify_external_news` is unchanged; whether it should also return
   a disposition is part of that pending work. The `Transaction` message to L2 is only sent on `Success`.
+- `ProtocolHandler::notify_news` receives `kind: NewsKind` instead of `tx_status: TransactionStatus`, so protocols get every monitor news about their transactions and outputs:
+  - `Transaction { status, due_to_reorg }`: as before (for a spent output `status` is the spender's), plus whether
+    the news is a restatement after a reorg.
+  - `UnreachableTx`: the transaction was mined before the first block the indexer read. Its subscription was
+    dropped, so nothing more about it will come.
+  - `ProbablyUnreachableUTXO`: the node says the output is spent, but its spender is in no block the indexer holds
+    and the output is older than all of them. Either it was spent before the indexed window and the spender will
+    never be reported, or it was spent in a block the indexer has not read yet and the spender comes later as a
+    `Transaction` news. The subscription stays, and the protocol decides whether to keep waiting or cancel it.
 
 ## 0.8.7
 

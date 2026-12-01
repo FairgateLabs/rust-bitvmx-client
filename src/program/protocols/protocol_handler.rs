@@ -1,7 +1,7 @@
 use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use bitcoin::script::read_scriptint;
 use bitcoin::{PublicKey, Transaction, Txid};
-use bitcoin_coordinator::TransactionStatus;
+use bitcoin_coordinator::{NewsKind, TransactionStatus};
 use bitcoin_scriptexec::scriptint_vec;
 use bitvmx_job_dispatcher::dispatcher_message::DispatcherMessage;
 use console::style;
@@ -339,19 +339,31 @@ pub trait ProtocolHandler {
         )))
     }
 
-    /// Reacts to a monitor news for one of the protocol's transactions. The returned disposition tells the caller what
-    /// to do with the reaction and the news: `Success` commits the reaction and acks the news, and `NoOp` discards the
-    /// reaction and acks the news. `Retry(RetryReason::NewsNotReady { retry_after })` discards the reaction, acks the
-    /// news and queues it, so it is handed to the protocol again after `retry_after`, or after a default delay when it is
-    /// `None`, without blocking other news. Retries are unlimited, and a retried news is no longer in order with other
-    /// news. `Fail`, or `Retry` with any other reason, is not expected here and is treated like `NoOp`. A fatal error
-    /// stops the node, and any other error is reported and the news is queued like a retry with the default delay.
+    /// Reacts to a monitor news for one of the protocol's transactions or outputs. `tx_id` is the transaction the news is
+    /// about, or the spent output's txid when `vout` is set (a SpendingUtxo subscription). `kind` is what happened:
+    /// - `Transaction { status, due_to_reorg }`: the transaction was found or its status changed. For a spent output,
+    ///   `status` is the spender's.
+    /// - `UnreachableTx`: the transaction was mined before the first block the indexer read. Its subscription was
+    ///   dropped, so nothing more about it will come.
+    /// - `ProbablyUnreachableUTXO`: the node says the output is already spent, but its spender is in no block the indexer
+    ///   holds and the output is older than all of them. Either it was spent before the indexed window, and the spender
+    ///   will never be reported, or it was spent in a block the indexer has not read yet, and the spender will come as a
+    ///   `Transaction` news once it does. Nothing tells the two apart, so the subscription stays and the protocol decides
+    ///   whether to keep waiting or cancel it.
+    ///
+    /// The returned disposition tells the caller what to do with the reaction and the news: `Success` commits the reaction
+    /// and acks the news, and `NoOp` discards the reaction and acks the news. `Retry(RetryReason::NewsNotReady { .. })`
+    /// discards the reaction, acks the news and queues it, so it is handed to the protocol again after `retry_after`, or
+    /// after a default delay when it is `None`, without blocking other news. Retries are unlimited, and a retried news is
+    /// no longer in order with other news. `Fail`, or `Retry` with any other reason, is not expected here and is treated
+    /// like `NoOp`. A fatal error stops the node, and any other error is reported and the news is queued like a retry with
+    /// the default delay.
     /// News comes in the order the monitor decided it, but the monitor can be several blocks ahead when it is handled.
     fn notify_news<BC: BitcoinCoordinatorApi>(
         &self,
         _tx_id: Txid,
         _vout: Option<u32>,
-        _tx_status: TransactionStatus,
+        _kind: NewsKind,
         _context: String,
         _program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {

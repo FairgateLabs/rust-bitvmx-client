@@ -22,7 +22,7 @@ use crate::{
     },
 };
 use bitcoin::{OutPoint, Transaction, Txid};
-use bitcoin_coordinator::{MonitorTarget, TransactionStatus};
+use bitcoin_coordinator::{MonitorTarget, NewsKind};
 use bitvmx_broker::identification::identifier::PubkHash as PubKeyHash;
 use serde::{
     de::Error as _, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer,
@@ -964,22 +964,24 @@ impl Program {
         &self,
         tx_id: Txid,
         vout: Option<u32>,
-        tx_status: TransactionStatus,
+        kind: NewsKind,
         context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
         let disposition =
             self.protocol
-                .notify_news(tx_id, vout, tx_status.clone(), context, program_context)?;
+                .notify_news(tx_id, vout, kind.clone(), context, program_context)?;
 
-        // Send transaction notification to L2 channel, only when the protocol kept its reaction
-        if disposition == ResultDisposition::Success && vout.is_none() {
-            let name = self.protocol.get_transaction_name_by_id(tx_id)?;
-            program_context.broker_channel.send_service(
-                &program_context.components_config.l2,
-                OutgoingBitVMXApiMessages::Transaction(self.program_id, tx_status, Some(name))
-                    .to_string()?,
-            )?;
+        // Send transaction notification to L2 channel, only for a transaction's own news and when the protocol kept its reaction
+        if let NewsKind::Transaction { status, .. } = kind {
+            if disposition == ResultDisposition::Success && vout.is_none() {
+                let name = self.protocol.get_transaction_name_by_id(tx_id)?;
+                program_context.broker_channel.send_service(
+                    &program_context.components_config.l2,
+                    OutgoingBitVMXApiMessages::Transaction(self.program_id, status, Some(name))
+                        .to_string()?,
+                )?;
+            }
         }
 
         Ok(disposition)
@@ -1724,12 +1726,16 @@ mod tests {
             .is_err());
         assert!(env.coordinator_mock().dispatched().is_empty());
 
-        let status = TransactionStatus::NotFound;
+        let kind = NewsKind::Transaction {
+            txid,
+            status: bitcoin_coordinator::TransactionStatus::NotFound,
+            due_to_reorg: false,
+        };
         program
             .notify_news(
                 txid,
                 Some(0),
-                status,
+                kind,
                 Context::ProgramId(program_id).to_string().unwrap(),
                 &env.context,
             )

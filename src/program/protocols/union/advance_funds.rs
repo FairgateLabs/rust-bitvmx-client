@@ -3,7 +3,7 @@ use crate::types::ResultDisposition;
 use std::collections::HashMap;
 
 use bitcoin::{PublicKey, ScriptBuf, Transaction, Txid};
-use bitcoin_coordinator::TransactionStatus;
+use bitcoin_coordinator::{NewsKind, TransactionStatus};
 use protocol_builder::{
     graph::graph::GraphOptions,
     scripts::op_return_script,
@@ -215,10 +215,17 @@ impl ProtocolHandler for AdvanceFundsProtocol {
         &self,
         tx_id: Txid,
         _vout: Option<u32>,
-        tx_status: TransactionStatus,
+        kind: NewsKind,
         _context: String,
         context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
+        // TODO: The unreachable kinds are not handled by this protocol yet.
+        let NewsKind::Transaction {
+            status: tx_status, ..
+        } = kind
+        else {
+            return Ok(ResultDisposition::Success);
+        };
         let tx_name = self.get_transaction_name_by_id(tx_id)?;
         info!(
             "Advance funds protocol received news of transaction: {}, txid: {} with {} confirmations",
