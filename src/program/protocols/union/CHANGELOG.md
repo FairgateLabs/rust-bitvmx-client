@@ -15,13 +15,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
-- Four-byte `WT_INIT_CHALLENGE_TX` / `OP_COSIGN_TX` OP_RETURN markers:
-  ASCII `WT` / `OP`, followed by the WT and OP's original committee indices as uint8.
+- Four-byte protocol OP_RETURN markers: `WS` for `WT_INIT_CHALLENGE_TX`, `OS` for
+  `OP_COSIGN_TX`, `WW` for WT claim success, and `OW` for OP claim success, followed
+  by the WT and OP's original committee indices as uint8 (WT index always first).
   Outputs hold zero satoshis; committees larger than 256 members are rejected.
 - `FullPenalizationProtocol` persists `DISPUTE_TX_MERKLE_TREE`, containing the ordered
   txids already saved by every DisputeCore and their OpenZeppelin-compatible Merkle root.
   Iterate WTs in committee order, then other operators in committee order, inserting
-  WT_INIT_CHALLENGE before OP_COSIGN. This matches `StandardMerkleTree.of(values,
+  WS, OS, WW, then OW for each pair. This matches `StandardMerkleTree.of(values,
   ["bytes32"], { sortLeaves: false })`: leaves double-Keccak-hash each txid's display-order
   bytes, parents Keccak-hash sorted sibling pairs, and the complete binary tree uses no
   duplicated padding nodes. Roots use EVM `0x`-prefixed hex with no byte reversal.
@@ -52,6 +53,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   examples, and a unit test pins it.
 
 ### Changed
+- ClaimGate accepts zero-satoshi OP_RETURNs through its existing `Vec<OutputType>`
+  parameter and funds spendable additional outputs by their actual values, retaining
+  dust checks. Its reported cost includes generated action outputs and custom amounts.
+  Success transaction enablers remain at vout 0 and speedup outputs remain last.
+- Protocol tags change from WT/OP to WS/OS, and Merkle commitments now include both
+  claim-success txids. Rebuild the affected transaction graphs, signatures, roots and proofs.
 - Replace the `DUST_VALUE` constant with `dust_value()`, which returns `OutputType::generic_dust_limit(None).to_sat()`
   from the protocol builder. The value stays at 540 sats, as the Union Bridge contracts require; a unit test
   pins it. Code that imported `DUST_VALUE` (also re-exported through `rust-bitvmx-client-types`) must call

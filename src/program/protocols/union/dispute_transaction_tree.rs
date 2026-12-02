@@ -1,4 +1,4 @@
-//! Commitment to the prebuilt WT_INIT_CHALLENGE and OP_COSIGN transactions.
+//! Commitment to WT_INIT_CHALLENGE, OP_COSIGN and both claim-success transactions.
 
 use bitcoin::{hashes::Hash, Txid};
 use serde::{Deserialize, Serialize};

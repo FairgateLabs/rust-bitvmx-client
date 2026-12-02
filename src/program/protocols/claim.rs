@@ -55,6 +55,8 @@ impl ClaimGate {
         format!("{}_{}", claim_name, CLAIM_GATE_SUCCESS)
     }
 
+    /// Cost estimate for dust-valued action outputs. `new` also accounts for the
+    /// actual values of any additional outputs supplied through `outputs`.
     pub fn cost(
         amount_fee: u64,
         amount_dust: u64,
@@ -94,6 +96,48 @@ impl ClaimGate {
         add_exclusive_success: bool,
         exclusive_success_vout: Option<usize>,
     ) -> Result<Self, BitVMXError> {
+        // Additional success outputs carry their own amounts. Metadata contributes no
+        // satoshis; spendable outputs must still meet the claim gate's dust minimum.
+        let invalid_amount =
+            || BitVMXError::InvalidParameter(format!("Claim gate {claim_name} funding overflow"));
+        let mut success_outputs_value = action_count
+            .checked_mul(amount_dust)
+            .ok_or_else(invalid_amount)?;
+        for output in &outputs {
+            let value = output.get_value_or_err()?.to_sat();
+            let valid = if output.get_script_pubkey().is_op_return() {
+                value == 0
+            } else {
+                value >= amount_dust
+            };
+            if !valid {
+                return Err(BitVMXError::InvalidParameter(format!(
+                    "Claim gate {claim_name} requires zero-valued OP_RETURN outputs and spendable outputs of at least {amount_dust} sats; found {value} sats"
+                )));
+            }
+            success_outputs_value = success_outputs_value
+                .checked_add(value)
+                .ok_or_else(invalid_amount)?;
+        }
+        let funded_value = |fee_count: u64, dust_count: u64| {
+            fee_count
+                .checked_mul(amount_fee)
+                .and_then(|fees| {
+                    dust_count
+                        .checked_mul(amount_dust)
+                        .and_then(|dust| fees.checked_add(dust))
+                })
+                .and_then(|value| value.checked_add(success_outputs_value))
+                .ok_or_else(invalid_amount)
+        };
+        let claim_start_value = funded_value(2, 2)?;
+        let start_output_value = funded_value(1, 1)?;
+        let stop_count = stoppers_pub.len() as u64;
+        let cost = funded_value(
+            2 + stop_count,
+            2 + stop_count + u64::from(add_exclusive_success),
+        )?;
+
         // if exclusive vout will be added create the output for it
         let exclusive_success_vout = if add_exclusive_success {
             let verify_aggregated =
@@ -112,11 +156,8 @@ impl ClaimGate {
         // This transaction will verify onlye the claimer's signature
         // as the claimer is the one who will be able to spend it
         let claim_start_check = scripts::check_signature(claimer.0, claimer.1);
-        let claim_start = OutputType::taproot(
-            amount_fee + amount_fee + ((2 + (outputs.len() as u64 + action_count)) * amount_dust),
-            aggregated,
-            &vec![claim_start_check],
-        )?;
+        let claim_start =
+            OutputType::taproot(claim_start_value, aggregated, &vec![claim_start_check])?;
 
         let vout_idx = protocol.transaction_by_name(from)?.output.len();
         let stx = Self::tx_start(claim_name);
@@ -138,7 +179,7 @@ impl ClaimGate {
         let timeout = scripts::timelock(timelock_blocks, &aggregated, SignMode::Aggregate);
 
         let start_tx_output = OutputType::taproot(
-            amount_fee + ((1 + outputs.len() as u64 + action_count) * amount_dust),
+            start_output_value,
             aggregated,
             &vec![verify_aggregated.clone(), timeout],
         )?;
@@ -222,15 +263,6 @@ impl ClaimGate {
             .collect::<Vec<OutputType>>();
 
         for action in action_outputs.iter().chain(outputs.iter()) {
-            if action.get_value_or_err()?.to_sat() != amount_dust {
-                return Err(BitVMXError::InvalidParameter(format!(
-                    "Error building claimage {}, All claim gates outputs must have DUST={} as amount in output={}",
-                    claim_name,
-                    amount_dust,
-                    action.get_value_or_err()?.to_sat()
-                )));
-            }
-
             protocol.add_transaction_output(&success, action)?;
         }
 
@@ -239,14 +271,6 @@ impl ClaimGate {
 
         // claimer speedup output for the claim start transaction
         pb.add_speedup_output(protocol, &stx, amount_dust, claimer.0)?;
-
-        let cost = Self::cost(
-            amount_fee,
-            amount_dust,
-            stoppers_pub.len() as u8,
-            outputs.len(),
-            add_exclusive_success,
-        );
 
         Ok(Self {
             name: claim_name.to_string(),
@@ -458,4 +482,134 @@ pub fn claim_state_handle<T: ProtocolHandler + WithClaimGateConfig, BC: BitcoinC
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use bitcoin::{
+        secp256k1::{Secp256k1, SecretKey},
+        Amount,
+    };
+
+    const DUST: u64 = 540;
+    const FEE: u64 = 335;
+
+    fn key() -> PublicKey {
+        PublicKey::new(
+            SecretKey::from_slice(&[1; 32])
+                .unwrap()
+                .public_key(&Secp256k1::new()),
+        )
+    }
+
+    fn gate_with_outputs(outputs: Vec<OutputType>) -> Result<(Protocol, ClaimGate), BitVMXError> {
+        let key = key();
+        let mut protocol = Protocol::new("claim-output-values");
+        protocol.add_transaction("ORIGIN")?;
+        let gate = ClaimGate::new(
+            &mut protocol,
+            "ORIGIN",
+            "CLAIM",
+            (&key, SignMode::Single),
+            &key,
+            FEE,
+            DUST,
+            vec![&key],
+            None,
+            6,
+            1,
+            outputs,
+            false,
+            None,
+        )?;
+        Ok((protocol, gate))
+    }
+
+    #[test]
+    fn success_outputs_fund_their_actual_values_and_keep_speedup_last() {
+        let marker = OutputType::segwit_unspendable(
+            scripts::op_return_script(vec![b'W', b'W', 1, 2])
+                .unwrap()
+                .get_script()
+                .clone(),
+        )
+        .unwrap();
+        let payment = OutputType::segwit_key(2 * DUST, &key()).unwrap();
+        let (protocol, gate) = gate_with_outputs(vec![payment, marker]).unwrap();
+        let origin = protocol.transaction_by_name("ORIGIN").unwrap();
+        let start = protocol
+            .transaction_by_name(&ClaimGate::tx_start("CLAIM"))
+            .unwrap();
+        let success = protocol
+            .transaction_by_name(&ClaimGate::tx_success("CLAIM"))
+            .unwrap();
+        let sum = |tx: &bitcoin::Transaction| {
+            tx.output
+                .iter()
+                .map(|output| output.value.to_sat())
+                .sum::<u64>()
+        };
+        assert_eq!(gate.cost, sum(&origin));
+        assert_eq!(origin.output[gate.vout].value.to_sat() - sum(&start), FEE);
+        assert_eq!(start.output[0].value.to_sat() - sum(&success), FEE);
+        assert_eq!(success.output.len(), 4);
+        assert_eq!(success.output[0].value.to_sat(), DUST);
+        assert_eq!(success.output[1].value.to_sat(), 2 * DUST);
+        assert_eq!(success.output[2].value, Amount::ZERO);
+        assert_eq!(
+            success.output[2].script_pubkey.as_bytes(),
+            &[0x6a, 4, b'W', b'W', 1, 2]
+        );
+        assert_eq!(success.output.last().unwrap().value.to_sat(), DUST);
+        assert!(success.output.last().unwrap().script_pubkey.is_p2wpkh());
+    }
+
+    #[test]
+    fn zero_value_metadata_does_not_add_dust_to_funding() {
+        let marker = OutputType::segwit_unspendable(
+            scripts::op_return_script(vec![b'O', b'W', 1, 2])
+                .unwrap()
+                .get_script()
+                .clone(),
+        )
+        .unwrap();
+        let (plain, plain_gate) = gate_with_outputs(vec![]).unwrap();
+        let (tagged, tagged_gate) = gate_with_outputs(vec![marker]).unwrap();
+        assert_eq!(plain_gate.cost, tagged_gate.cost);
+        assert_eq!(plain_gate.cost, ClaimGate::cost(FEE, DUST, 1, 1, false));
+        for name in ["ORIGIN", "CLAIM_START"] {
+            let amounts = |protocol: &Protocol| {
+                protocol
+                    .transaction_by_name(name)
+                    .unwrap()
+                    .output
+                    .iter()
+                    .map(|o| o.value)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(amounts(&plain), amounts(&tagged));
+        }
+    }
+
+    #[test]
+    fn rejects_dust_spendable_outputs_nonzero_metadata_and_overflow() {
+        for amount in [0u64, DUST - 1] {
+            assert!(
+                gate_with_outputs(vec![OutputType::segwit_key(amount, &key()).unwrap()]).is_err()
+            );
+        }
+        let mut nonzero_marker = OutputType::segwit_unspendable(
+            scripts::op_return_script(vec![1])
+                .unwrap()
+                .get_script()
+                .clone(),
+        )
+        .unwrap();
+        nonzero_marker.set_value(Amount::from_sat(1));
+        assert!(gate_with_outputs(vec![nonzero_marker]).is_err());
+        assert!(
+            gate_with_outputs(vec![OutputType::segwit_key(u64::MAX, &key()).unwrap()]).is_err()
+        );
+    }
 }

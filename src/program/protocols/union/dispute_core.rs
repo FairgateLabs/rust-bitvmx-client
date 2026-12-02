@@ -1019,11 +1019,11 @@ impl DisputeCoreProtocol {
             // are part of the transaction before fees, txids and signatures are computed.
             protocol.add_transaction_output(
                 &init_challenge_name,
-                &Self::dispute_transaction_marker(*b"WT", data.member_index, op_index)?,
+                &Self::dispute_transaction_marker(*b"WS", data.member_index, op_index)?,
             )?;
             protocol.add_transaction_output(
                 &op_cosign_name,
-                &Self::dispute_transaction_marker(*b"OP", data.member_index, op_index)?,
+                &Self::dispute_transaction_marker(*b"OS", data.member_index, op_index)?,
             )?;
 
             protocol.add_transaction_output(
@@ -1163,7 +1163,11 @@ impl DisputeCoreProtocol {
             Some(vec![key_pair]),
             settings.claim_gate_timelock,
             1, // Single output to connect to FullPenalization
-            vec![],
+            vec![Self::dispute_transaction_marker(
+                *b"WW",
+                data.member_index,
+                op_index,
+            )?],
             true,
             None,
         )?;
@@ -1187,7 +1191,11 @@ impl DisputeCoreProtocol {
             Some(vec![key_pair]),
             settings.claim_gate_timelock,
             1, // Single output to connect to FullPenalization
-            vec![],
+            vec![Self::dispute_transaction_marker(
+                *b"OW",
+                data.member_index,
+                op_index,
+            )?],
             false,
             wt_claim_gate.exclusive_success_vout,
         )?;
@@ -4420,7 +4428,7 @@ mod tests {
 
     #[test]
     fn dispute_markers_use_four_bytes_and_reject_index_overflow() {
-        for prefix in [*b"WT", *b"OP"] {
+        for prefix in [*b"WS", *b"OS", *b"WW", *b"OW"] {
             let output = DisputeCoreProtocol::dispute_transaction_marker(prefix, 0, 255).unwrap();
             assert_eq!(output.get_value_or_err().unwrap(), Amount::ZERO);
             assert_eq!(
@@ -4512,12 +4520,34 @@ mod tests {
             .create_wt_start_enabler(&mut protocol, &data, &committee, &keys, &committee.settings)
             .unwrap();
         for op_index in 0..2 {
-            for (name, prefix, count) in
-                [(WT_INIT_CHALLENGE_TX, *b"WT", 3), (OP_COSIGN_TX, *b"OP", 2)]
-            {
-                let tx = protocol
-                    .transaction_by_name(&double_indexed_name(name, 2, op_index))
-                    .unwrap();
+            let cases = [
+                (
+                    double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index),
+                    *b"WS",
+                    3,
+                    false,
+                ),
+                (
+                    double_indexed_name(OP_COSIGN_TX, 2, op_index),
+                    *b"OS",
+                    2,
+                    false,
+                ),
+                (
+                    ClaimGate::tx_success(&double_indexed_name(WT_CLAIM_GATE, 2, op_index)),
+                    *b"WW",
+                    3,
+                    true,
+                ),
+                (
+                    ClaimGate::tx_success(&double_indexed_name(OP_CLAIM_GATE, 2, op_index)),
+                    *b"OW",
+                    3,
+                    true,
+                ),
+            ];
+            for (name, prefix, count, is_success) in cases {
+                let tx = protocol.transaction_by_name(&name).unwrap();
                 assert_eq!(tx.output.len(), count);
                 assert!(tx.output[0].script_pubkey.is_p2tr());
                 assert_eq!(tx.output[1].value, Amount::ZERO);
@@ -4525,9 +4555,23 @@ mod tests {
                     tx.output[1].script_pubkey.as_bytes(),
                     &[0x6a, 4, prefix[0], prefix[1], 2, op_index as u8]
                 );
-                if name == WT_INIT_CHALLENGE_TX {
+                if count == 3 {
                     assert_eq!(tx.output.last().unwrap().value.to_sat(), SPEEDUP_VALUE);
                     assert!(tx.output.last().unwrap().script_pubkey.is_p2wpkh());
+                }
+                if is_success {
+                    let minimum_fee = protocol_builder::graph::estimate::estimate_min_relay_fee(
+                        &tx,
+                        &name,
+                        &protocol.inputs(&name).unwrap(),
+                        1,
+                        5,
+                    )
+                    .unwrap();
+                    assert!(
+                        CLAIM_GATE_FEE >= minimum_fee,
+                        "{name}: {CLAIM_GATE_FEE} < {minimum_fee}"
+                    );
                 }
             }
         }

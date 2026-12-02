@@ -143,6 +143,10 @@ The payload is persisted during build and can also be read with
 `GetVar(program_id, "merkle_tree")`. Proofs use OpenZeppelin's standard leaf hash
 `keccak256(bytes.concat(keccak256(abi.encode(txid))))` and sorted sibling hashing;
 no direction bits are required. All proofs reuse the tree nodes computed during build.
+For each WT/operator pair, the commitment includes `WT_INIT_CHALLENGE_TX` (`WS`),
+`OP_COSIGN_TX` (`OS`), WT claim success (`WW`), and OP claim success (`OW`), in that order.
+Each transaction's four-byte OP_RETURN payload is its two ASCII tag bytes followed by
+the WT index and OP index as uint8.
 
 #### Transaction Management
 

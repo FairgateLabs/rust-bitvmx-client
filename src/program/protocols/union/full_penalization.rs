@@ -324,6 +324,18 @@ impl FullPenalizationProtocol {
                 };
                 txids.push(wt_utxos[op_index].as_ref().ok_or_else(missing)?.0);
                 txids.push(op_utxos[op_index].as_ref().ok_or_else(missing)?.0);
+                // Per WT/OP pair: WS, OS, WW, OW. Success txids are already persisted
+                // by DisputeCore as the output-0 UTXOs consumed by the disablers.
+                for key in [
+                    WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO,
+                    OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO,
+                ] {
+                    let utxo = context
+                        .globals
+                        .get_var_or_err(&pid, &double_indexed_name(key, wt_index, op_index))?
+                        .utxo()?;
+                    txids.push(utxo.0);
+                }
             }
         }
         DisputeTransactionTree::new(txids)
@@ -1805,7 +1817,7 @@ mod tests {
             0,
             dir.storage(),
         ));
-        let txid = |wt, op, kind| Txid::from_byte_array([1 + wt * 8 + op * 2 + kind; 32]);
+        let txid = |wt, op, kind| Txid::from_byte_array([1 + wt * 16 + op * 4 + kind; 32]);
         for wt in 0..4 {
             let pid = get_dispute_core_pid(committee_id, &committee.members[wt].take_key);
             for (key, kind) in [(WT_INIT_CHALLENGE_UTXOS, 0), (OP_COSIGN_UTXOS, 1)] {
@@ -1827,19 +1839,58 @@ mod tests {
                     )
                     .unwrap();
             }
+            for op in [0, 2] {
+                if wt == op {
+                    continue;
+                }
+                for (key, kind) in [
+                    (WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, 2),
+                    (OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, 3),
+                ] {
+                    env.context
+                        .globals
+                        .set_var(
+                            &pid,
+                            &double_indexed_name(key, wt, op),
+                            VariableTypes::Utxo((txid(wt as u8, op as u8, kind), 0, None, None)),
+                        )
+                        .unwrap();
+                }
+            }
         }
         let tree = handler
             .build_dispute_transaction_tree(&env.context, &committee, committee_id)
             .unwrap();
         let expected: Vec<_> = [(0, 2), (1, 0), (1, 2), (2, 0), (3, 0), (3, 2)]
             .into_iter()
-            .flat_map(|(wt, op)| [txid(wt, op, 0), txid(wt, op, 1)])
+            .flat_map(|(wt, op)| (0..4).map(move |kind| txid(wt, op, kind)))
             .collect();
         assert_eq!(tree.txids(), expected);
         assert_eq!(
             tree.root(),
             DisputeTransactionTree::new(expected).unwrap().root()
         );
+
+        // Every success transaction must be present; a partial commitment is invalid.
+        let success_pid = get_dispute_core_pid(committee_id, &committee.members[0].take_key);
+        let success_key = double_indexed_name(OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, 0, 2);
+        let success_utxo = env
+            .context
+            .globals
+            .get_var_or_err(&success_pid, &success_key)
+            .unwrap();
+        env.context
+            .globals
+            .unset_var(&success_pid, &success_key)
+            .unwrap();
+        assert!(matches!(
+            handler.build_dispute_transaction_tree(&env.context, &committee, committee_id),
+            Err(BitVMXError::VariableNotFound(..))
+        ));
+        env.context
+            .globals
+            .set_var(&success_pid, &success_key, success_utxo)
+            .unwrap();
 
         // Incomplete DisputeCore state must fail instead of producing a partial commitment.
         let pid = get_dispute_core_pid(committee_id, &committee.members[0].take_key);
