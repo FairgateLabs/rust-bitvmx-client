@@ -323,13 +323,17 @@ impl AdvanceFundsRegistered {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UnionTxType {
     CancelUserTake,
     ReimbursementKickoff,
     OperatorTake,
     WtStartEnabler,
     OpInitialDeposit,
+    WtInitChallenge,
+    OpCosign,
+    WtClaimSuccess,
+    OpClaimSuccess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

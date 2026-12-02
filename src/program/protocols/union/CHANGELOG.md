@@ -15,6 +15,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- Owner-only L2 `UnionSPVNotification` events for dispute-tree transactions:
+  `WtInitChallenge` and `WtClaimSuccess` are sent by the pair's WT;
+  `OpCosign` and `OpClaimSuccess` are sent by its operator. Other members keep
+  processing protocol news without sending these events. These pair-wide events
+  use `slot_index: 0`, matching existing notifications without a slot.
 - Four-byte protocol OP_RETURN markers: `WS` for `WT_INIT_CHALLENGE_TX`, `OS` for
   `OP_COSIGN_TX`, `WW` for WT claim success, and `OW` for OP claim success, followed
   by the WT and OP's original committee indices as uint8 (WT index always first).

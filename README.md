@@ -148,6 +148,16 @@ For each WT/operator pair, the commitment includes `WT_INIT_CHALLENGE_TX` (`WS`)
 Each transaction's four-byte OP_RETURN payload is its two ASCII tag bytes followed by
 the WT index and OP index as uint8.
 
+When these transactions are observed, only their owner sends L2 a
+`Variable(dispute_core_id, "union_spv_notification", String(json))` containing a
+`UnionSPVNotification`. The WT sends `WtInitChallenge` (`WS`) and `WtClaimSuccess`
+(`WW`); the operator sends `OpCosign` (`OS`) and `OpClaimSuccess` (`OW`). Ownership
+uses the pair's original committee indices, including when an operator acts as a WT.
+The payload includes the txid, committee ID and Bitcoin SPV proof when available.
+These pair-wide events use `slot_index: 0`, following the existing convention for
+notifications without a slot. Claim-gate start and stop transactions do not emit
+these notifications.
+
 #### Transaction Management
 
 | Request Message | Expected Response Message | Notes |

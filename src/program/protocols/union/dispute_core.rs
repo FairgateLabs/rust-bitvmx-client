@@ -610,6 +610,8 @@ impl ProtocolHandler for DisputeCoreProtocol {
             tx_name, tx_id, tx_status.confirmations(), context
         );
 
+        self.send_tree_tx_spv_notification(program_context, tx_id, &tx_name)?;
+
         if tx_name == WT_START_ENABLER_TX {
             self.send_owner_spv_notification(program_context, tx_id, UnionTxType::WtStartEnabler)?;
         } else if tx_name == OP_INITIAL_DEPOSIT_TX {
@@ -2527,6 +2529,39 @@ impl DisputeCoreProtocol {
         Ok(Some(self.get_dispatch_height(tx_status, 1)?))
     }
 
+    /// Only the owner of a transaction committed in the dispute transaction tree
+    /// notifies its L2. An operator's transactions live in the WT's dispute core,
+    /// so ownership is determined by the transaction's pair indices.
+    fn send_tree_tx_spv_notification<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_id: Txid,
+        tx_name: &str,
+    ) -> Result<(), BitVMXError> {
+        let (owner_index, tx_type) = if tx_name.starts_with(WT_INIT_CHALLENGE_TX) {
+            let (wt_index, _) = extract_double_index(tx_name)?;
+            (wt_index, UnionTxType::WtInitChallenge)
+        } else if tx_name.starts_with(OP_COSIGN_TX) {
+            let (_, op_index) = extract_double_index(tx_name)?;
+            (op_index, UnionTxType::OpCosign)
+        } else if tx_name.starts_with(WT_CLAIM_GATE) && tx_name.ends_with(CLAIM_GATE_SUCCESS) {
+            let (wt_index, _) = extract_index_from_claim_gate(tx_name)?;
+            (wt_index, UnionTxType::WtClaimSuccess)
+        } else if tx_name.starts_with(OP_CLAIM_GATE) && tx_name.ends_with(CLAIM_GATE_SUCCESS) {
+            let (_, op_index) = extract_index_from_claim_gate(tx_name)?;
+            (op_index, UnionTxType::OpClaimSuccess)
+        } else {
+            return Ok(());
+        };
+
+        if owner_index != self.ctx.my_idx {
+            return Ok(());
+        }
+
+        // These transactions apply to the pair rather than a specific slot.
+        self.send_union_spv_notification(context, tx_id, 0, tx_type)
+    }
+
     /// Notifies the L2 about a mined transaction that is not bound to a slot
     /// (e.g. WT_START_ENABLER_TX, OP_INITIAL_DEPOSIT_TX). Only the member owning this
     /// dispute core sends the notification.
@@ -4424,6 +4459,115 @@ mod tests {
         let secp = Secp256k1::new();
         let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
         PublicKey::new(secret.public_key(&secp))
+    }
+
+    #[test]
+    fn tree_tx_notifications_only_reach_the_transaction_owner_l2() {
+        let committee_id = Uuid::new_v4();
+        for my_index in 0..3 {
+            let env = TestProgramContextEnv::new("dispute-tree-notifications").unwrap();
+            let dir = TestStorageDir::new("dispute-tree-notification-protocol");
+            let mut expected = Vec::new();
+            // Member 2 is a dedicated WT; member 0 also acts as WT for member 1.
+            for (wt_index, op_index) in [(2, 0), (0, 1)] {
+                let id = Uuid::new_v4();
+                let handler = DisputeCoreProtocol::new(ProtocolContext::new(
+                    id,
+                    PROGRAM_TYPE_DISPUTE_CORE,
+                    my_index,
+                    dir.storage(),
+                ));
+                let data = DisputeCoreData {
+                    committee_id,
+                    member_index: wt_index,
+                    funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
+                };
+                env.context
+                    .globals
+                    .set_var(
+                        &id,
+                        &DisputeCoreData::name(),
+                        VariableTypes::String(serde_json::to_string(&data).unwrap()),
+                    )
+                    .unwrap();
+
+                let wt_gate = double_indexed_name(WT_CLAIM_GATE, wt_index, op_index);
+                let op_gate = double_indexed_name(OP_CLAIM_GATE, wt_index, op_index);
+                for (index, (name, owner, tx_type)) in [
+                    (
+                        double_indexed_name(WT_INIT_CHALLENGE_TX, wt_index, op_index),
+                        wt_index,
+                        UnionTxType::WtInitChallenge,
+                    ),
+                    (
+                        double_indexed_name(OP_COSIGN_TX, wt_index, op_index),
+                        op_index,
+                        UnionTxType::OpCosign,
+                    ),
+                    (
+                        ClaimGate::tx_success(&wt_gate),
+                        wt_index,
+                        UnionTxType::WtClaimSuccess,
+                    ),
+                    (
+                        ClaimGate::tx_success(&op_gate),
+                        op_index,
+                        UnionTxType::OpClaimSuccess,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let txid = format!("{:064x}", wt_index * 4 + index + 1)
+                        .parse()
+                        .unwrap();
+                    handler
+                        .send_tree_tx_spv_notification(&env.context, txid, &name)
+                        .unwrap();
+                    if owner == my_index {
+                        expected.push((id, txid, tx_type));
+                    }
+                }
+
+                // Gate start/stop and non-tree transactions must not emit tree events.
+                for name in [
+                    ClaimGate::tx_start(&wt_gate),
+                    ClaimGate::tx_stop(&wt_gate, 0),
+                    ClaimGate::tx_start(&op_gate),
+                    ClaimGate::tx_stop(&op_gate, 0),
+                    double_indexed_name(CLAIM_INIT_TX, wt_index, op_index),
+                ] {
+                    handler
+                        .send_tree_tx_spv_notification(
+                            &env.context,
+                            "ff".repeat(32).parse().unwrap(),
+                            &name,
+                        )
+                        .unwrap();
+                }
+            }
+
+            let messages = env.l2_messages().unwrap();
+            assert_eq!(messages.len(), expected.len(), "member {my_index}");
+            for (message, (id, txid, tx_type)) in messages.into_iter().zip(expected) {
+                let OutgoingBitVMXApiMessages::Variable(
+                    program_id,
+                    name,
+                    VariableTypes::String(json),
+                ) = message
+                else {
+                    panic!("unexpected L2 message: {message:?}");
+                };
+                assert_eq!(program_id, id);
+                assert_eq!(name, UnionSPVNotification::name());
+                let notification: UnionSPVNotification = serde_json::from_str(&json).unwrap();
+                assert_eq!(notification.txid, txid);
+                assert_eq!(notification.committee_id, committee_id);
+                assert_eq!(notification.tx_type, tx_type);
+                assert_eq!(notification.slot_index, 0);
+                assert!(notification.spv_proof.is_none());
+            }
+        }
     }
 
     #[test]
