@@ -245,7 +245,7 @@ impl DisputeChannelSetup {
                 let journal_size_input = journal_size.to_le_bytes().to_vec();
                 info!("journal_size_input: {:?}", journal_size_input);
 
-                let elf_id = "45148234a42db1e547e5aab4a96a2c1a83da1db5a187bddd6bd69c42932e5a9c"; // Placeholder for the actual ELF ID of the verifier
+                let elf_id = "96a1d998c90d6c6d85badd6cfe32f216e547361efdc8fc4164e466af246a6429"; // Placeholder for the actual ELF ID of the verifier
                 let elf_id_input = hex::decode(elf_id).unwrap();
 
                 let operator_id_hex =
@@ -266,7 +266,7 @@ impl DisputeChannelSetup {
                 let journal_size_input = journal_size.to_le_bytes().to_vec();
                 info!("journal_size_input: {:?}", journal_size_input);
 
-                let elf_id = "311021d9b7a1a876e7fa25caabaa0ebc9c944782d530521059113caefa0b81d1"; // Placeholder for the actual ELF ID of the verifier
+                let elf_id = "18950ec7d14fbd3d37f37ee75fc1df78558010d32efbf7a3f7e863cce00bb771"; // Placeholder for the actual ELF ID of the verifier
                 let elf_id_input = hex::decode(elf_id).unwrap();
 
                 // Fake data generation. DO NOT USE IN PRODUCTION.
