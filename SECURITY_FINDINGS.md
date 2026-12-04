@@ -11,7 +11,7 @@
 | Item | Value |
 |---|---|
 | Repository | `rust-bitvmx-client` (crate `bitvmx-client` 0.8.11) |
-| Commit | `09faf704` (`dev`) |
+| Commit | `90caf91a` (`dev`) |
 | Build | Every BitVMX repository at its `dev` head, linked through the workspace `paths` overrides: key-manager `deebc9a`, protocol-builder `74a3dc3`, storage-backend `979a888`, broker `7f34c6d` |
 | Date | 2026-12-04 |
 
@@ -257,10 +257,10 @@ authenticates.
 |---|---|
 | Severity | Low |
 | Status | CONFIRMED (reading) |
-| Location | `.cargo/audit.toml`; `Cargo.toml:23` |
+| Location | `.cargo/audit.toml`; `Cargo.toml:24` |
 
 **Description.** The suppression of RUSTSEC-2023-0071 (`rsa`, Marvin timing attack) says `rsa` is
-"pulled in transitively via `bitvmx-broker`". It is a direct dependency (`Cargo.toml:23`, used in
+"pulled in transitively via `bitvmx-broker`". It is a direct dependency (`Cargo.toml:24`, used in
 `src/helper.rs`, `src/comms_helper.rs`, `src/signature_verifier.rs` and `src/bitvmx/api.rs`), and
 `Decrypt` exposes RSA decryption on the node API.
 
