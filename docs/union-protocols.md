@@ -1,6 +1,6 @@
 # Union protocols
 
-This document describes the role, setup requirements, automatic dispatch hooks, and shared-variable interfaces of the Union protocols. It intentionally does not document each transaction's inputs, outputs, or scripts.
+This document describes the role, setup requirements, automatic dispatch hooks, shared-variable interfaces, and L2 messages of the Union protocols. It intentionally does not document each transaction's inputs, outputs, or scripts.
 
 The examples under `examples/union` are the reference for orchestration. Protocol IDs are deterministic, so every participant must use the same committee ID, member ordering, and slot numbering.
 
@@ -8,11 +8,11 @@ The examples under `examples/union` are the reference for orchestration. Protoco
 
 | Protocol | Contents |
 | --- | --- |
-| [DisputeCoreProtocol](#disputecoreprotocol) | [Purpose](#purpose) · [Setup](#setup) · [Required variables](#variables-required-before-setup) · [Runtime variables](#variables-received-while-running) · [Produced variables](#variables-produced-for-other-protocols) · [Dispatch hooks](#automatic-dispatch-hooks) |
+| [DisputeCoreProtocol](#disputecoreprotocol) | [Purpose](#purpose) · [Setup](#setup) · [Required variables](#variables-required-before-setup) · [Runtime variables](#variables-received-while-running) · [Produced variables](#variables-produced-for-other-protocols) · [Pegout cosigning](#pegout-id-cosigning) · [Markers and L2 notifications](#transaction-markers-and-owner-notifications) · [Dispatch hooks](#automatic-dispatch-hooks) |
 | [AcceptPegin](#acceptpegin) | [Purpose](#purpose-1) · [Setup](#setup-1) · [Required variables](#variables-required-before-setup-1) · [Runtime variables](#variables-received-while-running-1) · [Produced variables and notifications](#variables-and-notifications-produced-for-other-components) · [Dispatch hooks](#automatic-dispatch-hooks-1) |
 | [UserTake](#usertake) | [Purpose](#purpose-2) · [Setup](#setup-2) · [Required variables](#variables-required-before-setup-2) · [Validation and failure reporting](#validation-and-failure-reporting) · [Produced variables and notifications](#variables-and-notifications-produced-for-other-components-1) · [Dispatch hooks](#automatic-dispatch-hooks-2) |
 | [AdvanceFunds](#advancefunds) | [Purpose](#purpose-3) · [Setup](#setup-3) · [Required variables](#variables-required-before-setup-3) · [Optional variables](#optional-variables-received-while-running) · [Produced variables](#variables-produced-for-other-protocols-and-future-advances) · [Contract registration](#contract-registration-versus-protocol-local-data) · [L2 notifications](#notifications-produced-for-l2) · [Dispatch hooks](#automatic-dispatch-hooks-3) |
-| [FullPenalization](#fullpenalization) | [Purpose](#purpose-4) · [Setup](#setup-4) · [Required variables](#variables-required-before-setup-4) · [Runtime variables](#variables-received-while-running-2) · [Produced variables](#variables-produced-for-other-protocols-1) · [Dispatch hooks](#automatic-dispatch-hooks-4) · [Implementation note](#current-implementation-note) |
+| [FullPenalization](#fullpenalization) | [Purpose](#purpose-4) · [Setup](#setup-4) · [Required variables](#variables-required-before-setup-4) · [Runtime variables](#variables-received-while-running-2) · [Produced variables](#variables-produced-for-other-protocols-1) · [Merkle commitment and L2 message](#transaction-commitment-and-l2-message) · [Dispatch hooks](#automatic-dispatch-hooks-4) · [Implementation note](#current-implementation-note) |
 | [RejectPegin](#rejectpegin) | [Purpose](#purpose-5) · [Setup](#setup-5) · [Required variables](#variables-required-before-setup-5) · [Produced variables and notifications](#variables-and-notifications-produced-for-other-components-2) · [Dispatch hooks](#automatic-dispatch-hooks-5) |
 | [DRP / dispute channel](#drp) | [Purpose](#purpose-6) · [Roles](#roles-and-participants) · [Setup](#setup-6) · [Required variables](#variables-required-before-setup-6) · [Verifier inputs](#union-verifier-inputs) · [Runtime variables](#variables-received-while-running-3) · [Produced notifications](#variables-and-notifications-produced-for-other-protocols) · [Dispatch hooks](#automatic-dispatch-hooks-6) · [Example limitations](#current-example-limitations) |
 
@@ -129,6 +129,38 @@ During setup, dispute core stores references to its generated covenant outputs. 
 Dispute core also stores the corresponding Winternitz public keys and later-captured witnesses in its own scope so DRP can resolve inputs 4 and 5 through the `program_input_prev_*` references.
 
 Some values such as generated slot/pegout keys, `MY_IDX`, speedup keys, and `REVEAL_IN_PROGRESS` are internal setup or state-machine data. They are not external configuration. `OP_COSIGN_UTXOS` is currently stored as an internal setup artifact and has no cross-protocol reader.
+
+### Pegout ID cosigning
+
+Pegout IDs are cosigned through Winternitz witnesses. Each slot leaf in
+`WT_START_ENABLER_TX` verifies the operator's pegout signature with the same
+`PEGOUT_ID_KEY_<slot>` used by `REIMBURSEMENT_KICKOFF_TX_<slot>`, then requires
+the WT to sign that same 32-byte value. `OP_COSIGN_TX` verifies the WT's released
+witness and requires the operator to cosign the same value. Setup already generates
+separate WT and OP cosigning keys for its eight 4-byte words; these word signatures
+also supply the pegout ID input to the dispute resolution protocol.
+
+### Transaction markers and owner notifications
+
+The transactions included in the [Merkle commitment](#transaction-commitment-and-l2-message)
+carry a four-byte OP_RETURN payload: two ASCII tag bytes followed by the WT index
+and OP index as uint8, always in that order.
+
+| Transaction | Tag | Owner | `UnionTxType` |
+| --- | --- | --- | --- |
+| `WT_INIT_CHALLENGE_TX` | `WS` | WT | `WtInitChallenge` |
+| `OP_COSIGN_TX` | `OS` | Operator | `OpCosign` |
+| WT claim success | `WW` | WT | `WtClaimSuccess` |
+| OP claim success | `OW` | Operator | `OpClaimSuccess` |
+
+When these transactions are observed, only their owner sends L2 a
+`Variable(dispute_core_id, "union_spv_notification", String(json))` containing a
+`UnionSPVNotification`. Ownership uses the pair's original committee indices,
+including when an operator acts as a WT. The payload includes the txid, committee ID,
+transaction type, and Bitcoin SPV proof when available.
+These pair-wide events use `slot_index: 0`, following the existing convention for
+notifications without a slot. Claim-gate start and stop transactions do not emit
+these notifications.
 
 ### Automatic dispatch hooks
 
@@ -539,13 +571,31 @@ When a disabler directory is observed, full penalization stores one `PenalizedMe
 
 These markers are not slot-scoped. Penalization applies to the member across the committee's packet of slots, and a later write for the same member replaces the previous stored record.
 
-Full penalization sends no direct L2 notification and does not publish SPV proofs.
+### Transaction commitment and L2 message
+
+`FullPenalization` setup completion sends L2
+`Variable(program_id, "merkle_tree", String(json))`. The JSON payload is a `MerkleTree`:
+
+| Field | Content |
+| --- | --- |
+| `committee_id` | Committee UUID |
+| `merkle_root` | 32-byte Keccak root as `0x`-prefixed hex |
+| `proofs` | Map from txid (Bitcoin display hex without `0x`) to its array of sibling hashes (`0x`-prefixed hex), from leaf to root |
+
+The payload is persisted during build and can also be read with
+`GetVar(program_id, "merkle_tree")`. Proofs use OpenZeppelin's standard leaf hash
+`keccak256(bytes.concat(keccak256(abi.encode(txid))))` and sorted sibling hashing;
+no direction bits are required. All proofs reuse the tree nodes computed during build.
+For each WT/operator pair, the commitment includes `WT_INIT_CHALLENGE_TX` (`WS`),
+`OP_COSIGN_TX` (`OS`), WT claim success (`WW`), and OP claim success (`OW`), in that order.
+The transaction tags and owner-specific SPV notifications are described in
+[Transaction markers and owner notifications](#transaction-markers-and-owner-notifications).
 
 ### Automatic dispatch hooks
 
 | Hook | Automatic behavior |
 | --- | --- |
-| Setup completed | Logs completion only. It does not dispatch a penalization transaction. |
+| Setup completed | Sends L2 the persisted Merkle root and txid-to-proof map. It does not dispatch a penalization transaction. |
 | WT stopper consumer observed | Only the owning WT dispatches its matching claim-start transaction in its own dispute core. The consumer spends the WT's input-not-revealed enabler and the corresponding `CLAIM_INIT_TX` WT stopper, preventing the operator from using that stopper to cancel the claim. Its single output holds `SPEEDUP_VALUE` and is locked to the WT's dispute key for CPFP. |
 | Operator-disabler directory observed | Stores `OPERATOR_PENALIZED_<op>`. Every participant other than the penalized operator attempts to dispatch, for every slot, the operator disabler, the path that prevents a later operator-won action, and the lazy-operator disabler. If a lazy disabler cannot be signed because its one-time witness was already used, that item is skipped without aborting the rest of the batch. |
 | Watchtower-disabler directory observed | Stores `WATCHTOWER_PENALIZED_<wt>`. Every participant other than the penalized watchtower attempts to dispatch the watchtower disabler for each operator path covered by that watchtower. |

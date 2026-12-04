@@ -130,33 +130,6 @@ This table shows the mapping between request messages and their expected respons
 | `GetProtocolVisualization(uuid)` | `ProtocolVisualization(uuid, visualization)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Get protocol visualization; returns `NotFound` when the program is absent and `ApiError` for non-fatal visualization failures |
 | `DiscardDispatcherJob(uuid, job_id, reason)` | `JobDiscarded(uuid, job_id)` or `ApiError(uuid, error)` | The configured L2 operator stops automatic retries for an unresolved runtime Garbler/Emulator job. Repeated discard is idempotent; setup and ZKP jobs cannot be discarded through this operation. |
 
-Union `FullPenalization` setup completion also sends L2
-`Variable(program_id, "merkle_tree", String(json))`. The JSON payload is a `MerkleTree`:
-
-| Field | Content |
-|---|---|
-| `committee_id` | Committee UUID |
-| `merkle_root` | 32-byte Keccak root as `0x`-prefixed hex |
-| `proofs` | Map from txid (Bitcoin display hex without `0x`) to its array of sibling hashes (`0x`-prefixed hex), from leaf to root |
-
-The payload is persisted during build and can also be read with
-`GetVar(program_id, "merkle_tree")`. Proofs use OpenZeppelin's standard leaf hash
-`keccak256(bytes.concat(keccak256(abi.encode(txid))))` and sorted sibling hashing;
-no direction bits are required. All proofs reuse the tree nodes computed during build.
-For each WT/operator pair, the commitment includes `WT_INIT_CHALLENGE_TX` (`WS`),
-`OP_COSIGN_TX` (`OS`), WT claim success (`WW`), and OP claim success (`OW`), in that order.
-Each transaction's four-byte OP_RETURN payload is its two ASCII tag bytes followed by
-the WT index and OP index as uint8.
-
-When these transactions are observed, only their owner sends L2 a
-`Variable(dispute_core_id, "union_spv_notification", String(json))` containing a
-`UnionSPVNotification`. The WT sends `WtInitChallenge` (`WS`) and `WtClaimSuccess`
-(`WW`); the operator sends `OpCosign` (`OS`) and `OpClaimSuccess` (`OW`). Ownership
-uses the pair's original committee indices, including when an operator acts as a WT.
-The payload includes the txid, committee ID and Bitcoin SPV proof when available.
-These pair-wide events use `slot_index: 0`, following the existing convention for
-notifications without a slot. Claim-gate start and stop transactions do not emit
-these notifications.
 
 #### Transaction Management
 

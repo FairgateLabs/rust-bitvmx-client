@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- Script-execution tests for the existing pegout-ID cosigning chain, including
+  rejection of an operator signature from another slot key and mismatches in any
+  of the eight pegout words at either WT or OP cosigning stage.
 - Owner-only L2 `UnionSPVNotification` events for dispute-tree transactions:
   `WtInitChallenge` and `WtClaimSuccess` are sent by the pair's WT;
   `OpCosign` and `OpClaimSuccess` are sent by its operator. Other members keep

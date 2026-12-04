@@ -895,7 +895,7 @@ impl DisputeCoreProtocol {
                 let op_pegout_id_key =
                     keys[op_index].get_winternitz(&indexed_name(PEGOUT_ID_KEY, slot))?;
 
-                // Validate OP signature and WT slot_id Winternitz signature
+                // Verify the OP's slot and pegout witnesses and the WT's matching cosignatures.
                 let mut s = scripts::init_challenge_script(
                     wt_dispute_key,
                     self.get_sign_mode(data.member_index),
