@@ -130,6 +130,7 @@ This table shows the mapping between request messages and their expected respons
 | `GetProtocolVisualization(uuid)` | `ProtocolVisualization(uuid, visualization)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Get protocol visualization; returns `NotFound` when the program is absent and `ApiError` for non-fatal visualization failures |
 | `DiscardDispatcherJob(uuid, job_id, reason)` | `JobDiscarded(uuid, job_id)` or `ApiError(uuid, error)` | The configured L2 operator stops automatic retries for an unresolved runtime Garbler/Emulator job. Repeated discard is idempotent; setup and ZKP jobs cannot be discarded through this operation. |
 
+
 #### Transaction Management
 
 | Request Message | Expected Response Message | Notes |

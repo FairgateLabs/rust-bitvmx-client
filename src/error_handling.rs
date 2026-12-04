@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use bitcoin_coordinator::config::settings::{CPFP_TRANSACTION_CONTEXT, RBF_TRANSACTION_CONTEXT};
-use bitcoincore_rpc::{jsonrpc, Error as BitcoinRpcError};
+use bitvmx_bitcoin_rpc::errors::BitcoinClientError;
 use bitvmx_broker::{
     identification::{errors::IdentificationError, identifier::Identifier},
     retry::RetryPolicyError,
@@ -138,10 +138,10 @@ pub fn classify(error: &(dyn Error + 'static)) -> Severity {
             return Severity::Fatal;
         }
 
-        if matches!(
-            error.downcast_ref::<BitcoinRpcError>(),
-            Some(BitcoinRpcError::JsonRpc(jsonrpc::Error::Transport(_)))
-        ) {
+        if error
+            .downcast_ref::<BitcoinClientError>()
+            .is_some_and(BitcoinClientError::is_node_unreachable)
+        {
             return Severity::BitcoinNodeUnreachable;
         }
     }
@@ -202,7 +202,7 @@ pub(crate) fn try_send_error_report(
 mod tests {
     use super::*;
     use bitcoin_coordinator::errors::BitcoinCoordinatorError;
-    use bitvmx_bitcoin_rpc::errors::BitcoinClientError;
+    use bitvmx_bitcoin_rpc::jsonrpc;
     use bitvmx_broker::storage::BrokerStorageError;
     use bitvmx_wallet::wallet::errors::WalletError;
     use uuid::Uuid;
@@ -321,11 +321,11 @@ mod tests {
         );
     }
 
-    fn unreachable_node() -> BitcoinRpcError {
-        BitcoinRpcError::JsonRpc(jsonrpc::Error::Transport(Box::new(std::io::Error::new(
+    fn unreachable_node() -> jsonrpc::Error {
+        jsonrpc::Error::Transport(Box::new(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "connection refused",
-        ))))
+        )))
     }
 
     #[test]
@@ -369,11 +369,11 @@ mod tests {
     fn rpc_rejection_is_not_an_outage() {
         let error = BitVMXError::BitcoinCoordinatorError(
             BitcoinCoordinatorError::BitcoinClientError(BitcoinClientError::RpcError(
-                BitcoinRpcError::JsonRpc(jsonrpc::Error::Rpc(jsonrpc::error::RpcError {
+                jsonrpc::Error::Rpc(jsonrpc::error::RpcError {
                     code: -8,
                     message: "rejected".to_string(),
                     data: None,
-                })),
+                }),
             )),
         );
         assert_eq!(classify(&error), Severity::Other);

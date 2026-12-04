@@ -1283,8 +1283,7 @@ mod tests {
     #[test]
     fn test_setup_rpc_outage_propagates_without_failing_setup() {
         use bitcoin_coordinator::errors::BitcoinCoordinatorError;
-        use bitcoincore_rpc::{jsonrpc, Error as BitcoinRpcError};
-        use bitvmx_bitcoin_rpc::errors::BitcoinClientError;
+        use bitvmx_bitcoin_rpc::{errors::BitcoinClientError, jsonrpc};
 
         let env = TestProgramContextEnv::new("program-setup-rpc-outage").unwrap();
         let dir = TestStorageDir::new("program-setup-rpc-outage-storage");
@@ -1293,10 +1292,10 @@ mod tests {
         program.save().unwrap();
         let error = BitVMXError::BitcoinCoordinatorError(
             BitcoinCoordinatorError::BitcoinClientError(BitcoinClientError::RpcError(
-                BitcoinRpcError::JsonRpc(jsonrpc::Error::Transport(Box::new(std::io::Error::new(
+                jsonrpc::Error::Transport(Box::new(std::io::Error::new(
                     std::io::ErrorKind::ConnectionRefused,
                     "connection refused",
-                )))),
+                ))),
             )),
         );
 

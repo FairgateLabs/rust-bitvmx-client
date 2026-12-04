@@ -23,6 +23,7 @@ use crate::{
                 dispute_core_claim_gate::{
                     ClaimGateAction, CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
                 },
+                dispute_transaction_tree::validate_member_count,
                 scripts,
                 types::*,
             },
@@ -161,7 +162,7 @@ enum DisputeCoreTxType {
         slot_index: usize,
         block_height: Option<u32>,
     },
-    Stopper {
+    WtStopperConsumer {
         wt_index: usize,
         op_index: usize,
         slot_index: usize,
@@ -230,11 +231,11 @@ impl DisputeCoreTxType {
             DisputeCoreTxType::InputNotRevealed { slot_index, .. } => {
                 indexed_name(INPUT_NOT_REVEALED_TX, *slot_index)
             }
-            DisputeCoreTxType::Stopper {
+            DisputeCoreTxType::WtStopperConsumer {
                 wt_index,
                 op_index,
                 slot_index,
-            } => triple_indexed_name(STOPPER_TX, *wt_index, *op_index, *slot_index),
+            } => triple_indexed_name(WT_STOPPER_CONSUMER_TX, *wt_index, *op_index, *slot_index),
             DisputeCoreTxType::TwoDisputePenalization {
                 slot_index_prev,
                 slot_index_curr,
@@ -445,6 +446,8 @@ impl ProtocolHandler for DisputeCoreProtocol {
         let committee = self.committee(context)?;
         let dispute_core_data = self.dispute_core_data(context)?;
 
+        validate_member_count(committee.members.len())?;
+
         self.set_requested_confirmations(context, committee.settings.pegin_confirmations)?;
         self.validate_keys(&keys, context, dispute_core_data.committee_id)?;
 
@@ -606,6 +609,8 @@ impl ProtocolHandler for DisputeCoreProtocol {
             "DisputeCoreProtocol received news of transaction: {}, txid: {} with {} confirmations. Context: {}",
             tx_name, tx_id, tx_status.confirmations(), context
         );
+
+        self.send_tree_tx_spv_notification(program_context, tx_id, &tx_name)?;
 
         if tx_name == WT_START_ENABLER_TX {
             self.send_owner_spv_notification(program_context, tx_id, UnionTxType::WtStartEnabler)?;
@@ -890,7 +895,7 @@ impl DisputeCoreProtocol {
                 let op_pegout_id_key =
                     keys[op_index].get_winternitz(&indexed_name(PEGOUT_ID_KEY, slot))?;
 
-                // Validate OP signature and WT slot_id Winternitz signature
+                // Verify the OP's slot and pegout witnesses and the WT's matching cosignatures.
                 let mut s = scripts::init_challenge_script(
                     wt_dispute_key,
                     self.get_sign_mode(data.member_index),
@@ -1012,6 +1017,17 @@ impl DisputeCoreProtocol {
                 None,
             )?;
 
+            // Keep the spendable output at vout 0 and the WT speedup last. These markers
+            // are part of the transaction before fees, txids and signatures are computed.
+            protocol.add_transaction_output(
+                &init_challenge_name,
+                &Self::dispute_transaction_marker(*b"WS", data.member_index, op_index)?,
+            )?;
+            protocol.add_transaction_output(
+                &op_cosign_name,
+                &Self::dispute_transaction_marker(*b"OS", data.member_index, op_index)?,
+            )?;
+
             protocol.add_transaction_output(
                 &init_challenge_name,
                 &OutputType::segwit_key(SPEEDUP_VALUE, &wt_speedup_key)?,
@@ -1071,6 +1087,29 @@ impl DisputeCoreProtocol {
         ))
     }
 
+    fn dispute_transaction_marker(
+        prefix: [u8; 2],
+        wt_index: usize,
+        op_index: usize,
+    ) -> Result<OutputType, BitVMXError> {
+        let index_byte = |index| {
+            u8::try_from(index).map_err(|_| {
+                BitVMXError::InvalidParameter(format!(
+                    "Dispute transaction member index {index} does not fit in uint8"
+                ))
+            })
+        };
+        let payload = vec![
+            prefix[0],
+            prefix[1],
+            index_byte(wt_index)?,
+            index_byte(op_index)?,
+        ];
+        Ok(OutputType::segwit_unspendable(
+            op_return_script(payload)?.get_script().clone(),
+        )?)
+    }
+
     /// Creates CLAIM_INIT_TX_<wt>_<op>, spending a WT_START_ENABLER_TX output locked to the
     /// dispute aggregated key. It holds the WT and OP claim gates plus the two stopper outputs
     /// consumed by OP_NO_COSIGN_TX and WT_NO_CHALLENGE_TX, and ends with a speedup output for the
@@ -1126,7 +1165,11 @@ impl DisputeCoreProtocol {
             Some(vec![key_pair]),
             settings.claim_gate_timelock,
             1, // Single output to connect to FullPenalization
-            vec![],
+            vec![Self::dispute_transaction_marker(
+                *b"WW",
+                data.member_index,
+                op_index,
+            )?],
             true,
             None,
         )?;
@@ -1150,7 +1193,11 @@ impl DisputeCoreProtocol {
             Some(vec![key_pair]),
             settings.claim_gate_timelock,
             1, // Single output to connect to FullPenalization
-            vec![],
+            vec![Self::dispute_transaction_marker(
+                *b"OW",
+                data.member_index,
+                op_index,
+            )?],
             false,
             wt_claim_gate.exclusive_success_vout,
         )?;
@@ -1559,7 +1606,8 @@ impl DisputeCoreProtocol {
                 OutputType::segwit_key(AmountType::Auto, keys[i].get_public(SPEEDUP_KEY)?)?;
             protocol.add_transaction_output(&challenge, &speedup_output)?;
 
-            // INPUT_NOT_REVEALED outputs are enablers for each member's STOPPER_TX and are therefore locked with member dispute keys.
+            // These outputs enable each member's WT_STOPPER_CONSUMER_TX, so lock them
+            // with the member dispute keys.
             protocol.add_transaction_output(
                 &input_not_revealed,
                 &OutputType::segwit_key(AmountType::Auto, &committee.members[i].dispute_key)?,
@@ -2481,6 +2529,39 @@ impl DisputeCoreProtocol {
         Ok(Some(self.get_dispatch_height(tx_status, 1)?))
     }
 
+    /// Only the owner of a transaction committed in the dispute transaction tree
+    /// notifies its L2. An operator's transactions live in the WT's dispute core,
+    /// so ownership is determined by the transaction's pair indices.
+    fn send_tree_tx_spv_notification<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_id: Txid,
+        tx_name: &str,
+    ) -> Result<(), BitVMXError> {
+        let (owner_index, tx_type) = if tx_name.starts_with(WT_INIT_CHALLENGE_TX) {
+            let (wt_index, _) = extract_double_index(tx_name)?;
+            (wt_index, UnionTxType::WtInitChallenge)
+        } else if tx_name.starts_with(OP_COSIGN_TX) {
+            let (_, op_index) = extract_double_index(tx_name)?;
+            (op_index, UnionTxType::OpCosign)
+        } else if tx_name.starts_with(WT_CLAIM_GATE) && tx_name.ends_with(CLAIM_GATE_SUCCESS) {
+            let (wt_index, _) = extract_index_from_claim_gate(tx_name)?;
+            (wt_index, UnionTxType::WtClaimSuccess)
+        } else if tx_name.starts_with(OP_CLAIM_GATE) && tx_name.ends_with(CLAIM_GATE_SUCCESS) {
+            let (_, op_index) = extract_index_from_claim_gate(tx_name)?;
+            (op_index, UnionTxType::OpClaimSuccess)
+        } else {
+            return Ok(());
+        };
+
+        if owner_index != self.ctx.my_idx {
+            return Ok(());
+        }
+
+        // These transactions apply to the pair rather than a specific slot.
+        self.send_union_spv_notification(context, tx_id, 0, tx_type)
+    }
+
     /// Notifies the L2 about a mined transaction that is not bound to a slot
     /// (e.g. WT_START_ENABLER_TX, OP_INITIAL_DEPOSIT_TX). Only the member owning this
     /// dispute core sends the notification.
@@ -2878,8 +2959,8 @@ impl DisputeCoreProtocol {
         tx_status: &TransactionStatus,
     ) -> Result<(), BitVMXError> {
         // INPUT_NOT_REVEALED_TX belongs to the challenged operator's dispute core. Every other
-        // committee member acts as a verifier and dispatches CLAIM_INIT_TX plus the STOPPER_TX
-        // for its watchtower/operator/slot tuple.
+        // committee member acts as a verifier and dispatches CLAIM_INIT_TX plus the
+        // WT_STOPPER_CONSUMER_TX for its watchtower/operator/slot tuple.
         if self.is_my_dispute_core(context)? {
             return Ok(());
         }
@@ -2907,7 +2988,7 @@ impl DisputeCoreProtocol {
 
         self.dispatch(
             context,
-            DisputeCoreTxType::Stopper {
+            DisputeCoreTxType::WtStopperConsumer {
                 wt_index,
                 op_index,
                 slot_index: extract_index(tx_name, INPUT_NOT_REVEALED_TX)?,
@@ -3507,7 +3588,7 @@ impl DisputeCoreProtocol {
                     self.two_dispute_penalization_tx(slot_index_prev, slot_index_curr)?;
                 (tx, speedup)
             }
-            DisputeCoreTxType::Stopper { .. }
+            DisputeCoreTxType::WtStopperConsumer { .. }
             | DisputeCoreTxType::PenalizationStopOperatorWon { .. }
             | DisputeCoreTxType::PenalizationOperatorLazyDisabler { .. }
             | DisputeCoreTxType::PenalizationWatchtowerDisabler { .. }
@@ -4371,12 +4452,276 @@ impl DisputeCoreProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{TestProgramContextEnv, TestStorageDir};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
 
     fn test_key(byte: u8) -> PublicKey {
         let secp = Secp256k1::new();
         let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
         PublicKey::new(secret.public_key(&secp))
+    }
+
+    #[test]
+    fn tree_tx_notifications_only_reach_the_transaction_owner_l2() {
+        let committee_id = Uuid::new_v4();
+        for my_index in 0..3 {
+            let env = TestProgramContextEnv::new("dispute-tree-notifications").unwrap();
+            let dir = TestStorageDir::new("dispute-tree-notification-protocol");
+            let mut expected = Vec::new();
+            // Member 2 is a dedicated WT; member 0 also acts as WT for member 1.
+            for (wt_index, op_index) in [(2, 0), (0, 1)] {
+                let id = Uuid::new_v4();
+                let handler = DisputeCoreProtocol::new(ProtocolContext::new(
+                    id,
+                    PROGRAM_TYPE_DISPUTE_CORE,
+                    my_index,
+                    dir.storage(),
+                ));
+                let data = DisputeCoreData {
+                    committee_id,
+                    member_index: wt_index,
+                    funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
+                };
+                env.context
+                    .globals
+                    .set_var(
+                        &id,
+                        &DisputeCoreData::name(),
+                        VariableTypes::String(serde_json::to_string(&data).unwrap()),
+                    )
+                    .unwrap();
+
+                let wt_gate = double_indexed_name(WT_CLAIM_GATE, wt_index, op_index);
+                let op_gate = double_indexed_name(OP_CLAIM_GATE, wt_index, op_index);
+                for (index, (name, owner, tx_type)) in [
+                    (
+                        double_indexed_name(WT_INIT_CHALLENGE_TX, wt_index, op_index),
+                        wt_index,
+                        UnionTxType::WtInitChallenge,
+                    ),
+                    (
+                        double_indexed_name(OP_COSIGN_TX, wt_index, op_index),
+                        op_index,
+                        UnionTxType::OpCosign,
+                    ),
+                    (
+                        ClaimGate::tx_success(&wt_gate),
+                        wt_index,
+                        UnionTxType::WtClaimSuccess,
+                    ),
+                    (
+                        ClaimGate::tx_success(&op_gate),
+                        op_index,
+                        UnionTxType::OpClaimSuccess,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let txid = format!("{:064x}", wt_index * 4 + index + 1)
+                        .parse()
+                        .unwrap();
+                    handler
+                        .send_tree_tx_spv_notification(&env.context, txid, &name)
+                        .unwrap();
+                    if owner == my_index {
+                        expected.push((id, txid, tx_type));
+                    }
+                }
+
+                // Gate start/stop and non-tree transactions must not emit tree events.
+                for name in [
+                    ClaimGate::tx_start(&wt_gate),
+                    ClaimGate::tx_stop(&wt_gate, 0),
+                    ClaimGate::tx_start(&op_gate),
+                    ClaimGate::tx_stop(&op_gate, 0),
+                    double_indexed_name(CLAIM_INIT_TX, wt_index, op_index),
+                ] {
+                    handler
+                        .send_tree_tx_spv_notification(
+                            &env.context,
+                            "ff".repeat(32).parse().unwrap(),
+                            &name,
+                        )
+                        .unwrap();
+                }
+            }
+
+            let messages = env.l2_messages().unwrap();
+            assert_eq!(messages.len(), expected.len(), "member {my_index}");
+            for (message, (id, txid, tx_type)) in messages.into_iter().zip(expected) {
+                let OutgoingBitVMXApiMessages::Variable(
+                    program_id,
+                    name,
+                    VariableTypes::String(json),
+                ) = message
+                else {
+                    panic!("unexpected L2 message: {message:?}");
+                };
+                assert_eq!(program_id, id);
+                assert_eq!(name, UnionSPVNotification::name());
+                let notification: UnionSPVNotification = serde_json::from_str(&json).unwrap();
+                assert_eq!(notification.txid, txid);
+                assert_eq!(notification.committee_id, committee_id);
+                assert_eq!(notification.tx_type, tx_type);
+                assert_eq!(notification.slot_index, 0);
+                assert!(notification.spv_proof.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn dispute_markers_use_four_bytes_and_reject_index_overflow() {
+        for prefix in [*b"WS", *b"OS", *b"WW", *b"OW"] {
+            let output = DisputeCoreProtocol::dispute_transaction_marker(prefix, 0, 255).unwrap();
+            assert_eq!(output.get_value_or_err().unwrap(), Amount::ZERO);
+            assert_eq!(
+                output.get_script_pubkey().as_bytes(),
+                &[0x6a, 4, prefix[0], prefix[1], 0, 255]
+            );
+            assert!(DisputeCoreProtocol::dispute_transaction_marker(prefix, 256, 0).is_err());
+            assert!(DisputeCoreProtocol::dispute_transaction_marker(prefix, 0, 256).is_err());
+        }
+    }
+
+    #[test]
+    fn challenge_and_cosign_graph_outputs_include_markers() {
+        let env = TestProgramContextEnv::new("dispute-marker-outputs").unwrap();
+        let dir = TestStorageDir::new("dispute-marker-protocol");
+        let handler = DisputeCoreProtocol::new(ProtocolContext::new(
+            Uuid::new_v4(),
+            PROGRAM_TYPE_DISPUTE_CORE,
+            2,
+            dir.storage(),
+        ));
+        let committee = Committee {
+            members: (0..3)
+                .map(|i| MemberData {
+                    role: if i == 2 {
+                        ParticipantRole::Verifier
+                    } else {
+                        ParticipantRole::Prover
+                    },
+                    take_key: test_key(i + 1),
+                    dispute_key: test_key(i + 4),
+                })
+                .collect(),
+            take_aggregated_key: test_key(7),
+            dispute_aggregated_key: test_key(8),
+            packet_size: 1,
+            stream_denomination: 100_000,
+            settings: PacketSettings::default(),
+        };
+        let wots = |size| {
+            PublicKeyType::Winternitz(
+                env.context
+                    .key_manager
+                    .next_winternitz(size, WinternitzType::HASH160)
+                    .unwrap(),
+            )
+        };
+        let mut keys = Vec::new();
+        for member_index in 0..3 {
+            let mut mapping = vec![(
+                SPEEDUP_KEY.to_string(),
+                PublicKeyType::Public(test_key(9 + member_index as u8)),
+            )];
+            if member_index < 2 {
+                mapping.push((indexed_name(SLOT_ID_KEY, 0), wots(4)));
+                mapping.push((indexed_name(PEGOUT_ID_KEY, 0), wots(32)));
+                mapping.push((OP_COSIGN_SLOT_KEY.to_string(), wots(4)));
+                for word in 0..PEGOUT_ID_KEY_WORDS {
+                    mapping.push((
+                        double_indexed_name(OP_COSIGN_PEGOUT_ID_KEY, member_index, word),
+                        wots(4),
+                    ));
+                }
+            } else {
+                for op_index in 0..2 {
+                    mapping.push((indexed_name(WT_COSIGN_SLOT_KEY, op_index), wots(4)));
+                    for word in 0..PEGOUT_ID_KEY_WORDS {
+                        mapping.push((
+                            double_indexed_name(WT_COSIGN_PEGOUT_ID_KEY, op_index, word),
+                            wots(4),
+                        ));
+                    }
+                    mapping.push((
+                        get_dispute_pair_key_name(2, op_index),
+                        PublicKeyType::Public(test_key(12 + op_index as u8)),
+                    ));
+                }
+            }
+            keys.push(ParticipantKeys::new(mapping, vec![]).unwrap());
+        }
+        let data = DisputeCoreData {
+            committee_id: Uuid::new_v4(),
+            member_index: 2,
+            funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
+        };
+        let mut protocol = Protocol::new("dispute-marker-outputs");
+        protocol.add_transaction(WT_START_ENABLER_TX).unwrap();
+        handler
+            .create_wt_start_enabler(&mut protocol, &data, &committee, &keys, &committee.settings)
+            .unwrap();
+        for op_index in 0..2 {
+            let cases = [
+                (
+                    double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index),
+                    *b"WS",
+                    3,
+                    false,
+                ),
+                (
+                    double_indexed_name(OP_COSIGN_TX, 2, op_index),
+                    *b"OS",
+                    2,
+                    false,
+                ),
+                (
+                    ClaimGate::tx_success(&double_indexed_name(WT_CLAIM_GATE, 2, op_index)),
+                    *b"WW",
+                    3,
+                    true,
+                ),
+                (
+                    ClaimGate::tx_success(&double_indexed_name(OP_CLAIM_GATE, 2, op_index)),
+                    *b"OW",
+                    3,
+                    true,
+                ),
+            ];
+            for (name, prefix, count, is_success) in cases {
+                let tx = protocol.transaction_by_name(&name).unwrap();
+                assert_eq!(tx.output.len(), count);
+                assert!(tx.output[0].script_pubkey.is_p2tr());
+                assert_eq!(tx.output[1].value, Amount::ZERO);
+                assert_eq!(
+                    tx.output[1].script_pubkey.as_bytes(),
+                    &[0x6a, 4, prefix[0], prefix[1], 2, op_index as u8]
+                );
+                if count == 3 {
+                    assert_eq!(tx.output.last().unwrap().value.to_sat(), SPEEDUP_VALUE);
+                    assert!(tx.output.last().unwrap().script_pubkey.is_p2wpkh());
+                }
+                if is_success {
+                    let minimum_fee = protocol_builder::graph::estimate::estimate_min_relay_fee(
+                        &tx,
+                        &name,
+                        &protocol.inputs(&name).unwrap(),
+                        1,
+                        5,
+                    )
+                    .unwrap();
+                    assert!(
+                        CLAIM_GATE_FEE >= minimum_fee,
+                        "{name}: {CLAIM_GATE_FEE} < {minimum_fee}"
+                    );
+                }
+            }
+        }
+        assert!(protocol
+            .transaction_by_name(&double_indexed_name(WT_INIT_CHALLENGE_TX, 2, 2))
+            .is_err());
     }
 
     /// Guards the hard coded CLAIM_INIT_TX output layout against the order in which

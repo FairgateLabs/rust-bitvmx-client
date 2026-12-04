@@ -1,6 +1,6 @@
 use bitcoin::{consensus::encode::FromHexError, network::ParseNetworkError, Witness};
 use bitcoin_coordinator::{errors::BitcoinCoordinatorError, IndexerError};
-use bitcoincore_rpc::bitcoin::{key::ParsePublicKeyError, sighash::SighashTypeParseError};
+use bitcoin::{key::ParsePublicKeyError, sighash::SighashTypeParseError};
 use bitvmx_broker::{
     identification::errors::IdentificationError, retry::RetryPolicyError, rpc::errors::BrokerError,
 };

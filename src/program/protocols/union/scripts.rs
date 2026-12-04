@@ -19,6 +19,9 @@ use crate::program::protocols::union::{
     },
 };
 
+#[cfg(test)]
+mod tests;
+
 pub fn verify_winternitz(
     pubkey: &PublicKey,
     sign_mode: SignMode,
