@@ -791,7 +791,6 @@ dependencies = [
  "bitcoin-script-riscv",
  "bitcoin-script-stack",
  "bitcoin-scriptexec",
- "bitcoincore-rpc",
  "bitcoind",
  "bitvmx-bitcoin-rpc",
  "bitvmx-broker",
