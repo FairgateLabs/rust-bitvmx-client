@@ -3,7 +3,7 @@ use crate::types::ResultDisposition;
 use std::collections::HashMap;
 
 use bitcoin::{hashes::Hash, OutPoint, PublicKey, Sequence, Transaction, Txid};
-use bitcoin_coordinator::{MonitorTarget, NewsKind, TransactionStatus};
+use bitcoin_coordinator::{MonitorTarget, TransactionStatus};
 use bitcoin_script_stack::stack::StackTracker;
 use console::style;
 use key_manager::{key_type::BitcoinKeyType, winternitz::WinternitzType};
@@ -219,17 +219,10 @@ impl ProtocolHandler for SlotProtocol {
         &self,
         tx_id: Txid,
         vout: Option<u32>,
-        kind: NewsKind,
+        tx_status: TransactionStatus,
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        // TODO: The unreachable kinds are not handled by this protocol yet.
-        let NewsKind::Transaction {
-            status: tx_status, ..
-        } = kind
-        else {
-            return Ok(ResultDisposition::Success);
-        };
         let name = self.get_transaction_name_by_id(tx_id)?;
         info!(
             "Program {}: Transaction {}:{:?} has been seen on-chain {}",

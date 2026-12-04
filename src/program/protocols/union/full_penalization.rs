@@ -4,7 +4,7 @@ use core::convert::Into;
 use std::{collections::HashMap, vec};
 
 use bitcoin::{PublicKey, Transaction, Txid};
-use bitcoin_coordinator::NewsKind;
+use bitcoin_coordinator::TransactionStatus;
 use key_manager::winternitz::WinternitzType;
 use protocol_builder::{
     graph::graph::GraphOptions,
@@ -169,17 +169,10 @@ impl ProtocolHandler for FullPenalizationProtocol {
         &self,
         tx_id: Txid,
         _vout: Option<u32>,
-        kind: NewsKind,
+        tx_status: TransactionStatus,
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        // TODO: The unreachable kinds are not handled by this protocol yet.
-        let NewsKind::Transaction {
-            status: tx_status, ..
-        } = kind
-        else {
-            return Ok(ResultDisposition::Success);
-        };
         let tx_name = self.get_transaction_name_by_id(tx_id)?;
         info!(
             "FullPenalizationProtocol received news of transaction: {}, txid: {} with {} confirmations",

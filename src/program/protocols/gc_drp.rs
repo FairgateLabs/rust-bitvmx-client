@@ -3,7 +3,7 @@ use crate::types::ResultDisposition;
 use std::collections::HashMap;
 
 use bitcoin::{script::read_scriptint, PublicKey, ScriptBuf, Transaction, Txid, XOnlyPublicKey};
-use bitcoin_coordinator::{NewsKind, TransactionStatus};
+use bitcoin_coordinator::TransactionStatus;
 use bitcoin_script::script;
 use bitcoin_script_stack::stack::StackTracker;
 use bitvmx_job_dispatcher_types::garbled_messages::{GCJobEvaluationResult, GarbledJobType};
@@ -462,17 +462,10 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
         &self,
         tx_id: Txid,
         vout: Option<u32>,
-        kind: NewsKind,
+        tx_status: TransactionStatus,
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        // TODO: The unreachable kinds are not handled by this protocol yet.
-        let NewsKind::Transaction {
-            status: tx_status, ..
-        } = kind
-        else {
-            return Ok(ResultDisposition::Success);
-        };
         let name = self.get_transaction_name_by_id(tx_id)?;
         let TransactionStatus::Confirmed {
             block_height: current_height,

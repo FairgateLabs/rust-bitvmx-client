@@ -3,7 +3,7 @@ use crate::types::ResultDisposition;
 use std::collections::HashMap;
 
 use bitcoin::{PublicKey, Transaction, Txid};
-use bitcoin_coordinator::NewsKind;
+use bitcoin_coordinator::TransactionStatus;
 use protocol_builder::types::output::SpeedupData;
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -66,7 +66,7 @@ impl ProtocolHandler for PairwisePenalizationProtocol {
         &self,
         _tx_id: Txid,
         _vout: Option<u32>,
-        _kind: NewsKind,
+        _tx_status: TransactionStatus,
         _context: String,
         _program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {

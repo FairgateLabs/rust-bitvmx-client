@@ -36,7 +36,7 @@ use crate::{
     },
 };
 use bitcoin::{Amount, PublicKey, Transaction, Txid};
-use bitcoin_coordinator::{MonitorTarget, NewsKind, TransactionStatus};
+use bitcoin_coordinator::{MonitorTarget, TransactionStatus};
 use bitcoin_scriptexec::scriptint_vec;
 use core::result::Result::Ok;
 use key_manager::winternitz::{WinternitzPublicKey, WinternitzType};
@@ -594,17 +594,10 @@ impl ProtocolHandler for DisputeCoreProtocol {
         &self,
         tx_id: Txid,
         _vout: Option<u32>,
-        kind: NewsKind,
+        tx_status: TransactionStatus,
         context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        // TODO: The unreachable kinds are not handled by this protocol yet.
-        let NewsKind::Transaction {
-            status: tx_status, ..
-        } = kind
-        else {
-            return Ok(ResultDisposition::Success);
-        };
         info!("Notified of transaction: {}. Context: {}", tx_id, context);
 
         let tx_name = self.get_transaction_name_by_id(tx_id)?;

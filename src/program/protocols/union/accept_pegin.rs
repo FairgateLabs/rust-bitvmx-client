@@ -30,7 +30,7 @@ use crate::{
     types::{OutgoingBitVMXApiMessages, ProgramContext, PROGRAM_TYPE_DISPUTE_CORE},
 };
 use bitcoin::{hex::FromHex, PublicKey, Transaction, Txid};
-use bitcoin_coordinator::NewsKind;
+use bitcoin_coordinator::TransactionStatus;
 use key_manager::key_type::BitcoinKeyType;
 use protocol_builder::{
     builder::{Protocol, ProtocolBuilder},
@@ -338,17 +338,10 @@ impl ProtocolHandler for AcceptPegInProtocol {
         &self,
         tx_id: Txid,
         _vout: Option<u32>,
-        kind: NewsKind,
+        tx_status: TransactionStatus,
         _context: String,
         context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        // TODO: The unreachable kinds are not handled by this protocol yet.
-        let NewsKind::Transaction {
-            status: tx_status, ..
-        } = kind
-        else {
-            return Ok(ResultDisposition::Success);
-        };
         let tx_name = self.get_transaction_name_by_id(tx_id)?;
         info!(
             "Accept Pegin protocol for slot {} received news of transaction: {}, txid: {} with {} confirmations",

@@ -1,7 +1,7 @@
 use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use bitcoin::script::read_scriptint;
 use bitcoin::{PublicKey, Transaction, Txid};
-use bitcoin_coordinator::{NewsKind, TransactionStatus};
+use bitcoin_coordinator::{types::CoordinatorNews, MonitorNews, TransactionStatus};
 use bitcoin_scriptexec::scriptint_vec;
 use bitvmx_job_dispatcher::dispatcher_message::DispatcherMessage;
 use console::style;
@@ -100,6 +100,22 @@ impl From<(u32, bool)> for LeafToSign {
             leaf_identification: tuple.1,
         }
     }
+}
+
+/// An error about a transaction or output a protocol owns, handed to `notify_error_news`.
+#[derive(Clone, Debug)]
+pub enum ErrorNews {
+    /// The txid, or the outpoint for a SpendingUtxo subscription, is in `target`. The kind is one of:
+    /// - `UnreachableTx`: the transaction was mined before the first block the indexer read. Its subscription was dropped,
+    ///   so nothing more about it will come.
+    /// - `ProbablyUnreachableUTXO`: the node says the output is already spent, but its spender is in no block the indexer
+    ///   holds and the output is older than all of them. Either it was spent before the indexed window, and the spender
+    ///   will never be reported, or it was spent in a block the indexer has not read yet, and the spender will come
+    ///   through `notify_news` once it does. Nothing tells the two apart, so the subscription stays and the protocol
+    ///   decides whether to keep waiting or cancel it.
+    Monitor(MonitorNews),
+    /// `DispatchError` or `TransactionStuckInMempool` for a transaction the protocol dispatched.
+    Coordinator(CoordinatorNews),
 }
 
 #[enum_dispatch]
@@ -339,17 +355,9 @@ pub trait ProtocolHandler {
         )))
     }
 
-    /// Reacts to a monitor news for one of the protocol's transactions or outputs. `tx_id` is the transaction the news is
-    /// about, or the spent output's txid when `vout` is set (a SpendingUtxo subscription). `kind` is what happened:
-    /// - `Transaction { status, due_to_reorg }`: the transaction was found or its status changed. For a spent output,
-    ///   `status` is the spender's.
-    /// - `UnreachableTx`: the transaction was mined before the first block the indexer read. Its subscription was
-    ///   dropped, so nothing more about it will come.
-    /// - `ProbablyUnreachableUTXO`: the node says the output is already spent, but its spender is in no block the indexer
-    ///   holds and the output is older than all of them. Either it was spent before the indexed window, and the spender
-    ///   will never be reported, or it was spent in a block the indexer has not read yet, and the spender will come as a
-    ///   `Transaction` news once it does. Nothing tells the two apart, so the subscription stays and the protocol decides
-    ///   whether to keep waiting or cancel it.
+    /// Reacts to a monitor news for one of the protocol's transactions or outputs: the transaction was found or its status
+    /// changed. `tx_id` is the transaction the news is about, or the spent output's txid when `vout` is set (a SpendingUtxo
+    /// subscription), and then `tx_status` is the spender's. Errors about them come through `notify_error_news`.
     ///
     /// The returned disposition tells the caller what to do with the reaction and the news: `Success` commits the reaction
     /// and acks the news, and `NoOp` discards the reaction and acks the news. `Retry(RetryReason::NewsNotReady { .. })`
@@ -363,12 +371,21 @@ pub trait ProtocolHandler {
         &self,
         _tx_id: Txid,
         _vout: Option<u32>,
-        _kind: NewsKind,
+        _tx_status: TransactionStatus,
         _context: String,
         _program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
         // Default implementation: nothing to do for protocols that don't need to handle news
         Ok(ResultDisposition::Success)
+    }
+
+    /// Reacts to an error about one of the protocol's transactions or outputs.
+    fn notify_error_news<BC: BitcoinCoordinatorApi>(
+        &self,
+        _error_news: ErrorNews,
+        _program_context: &ProgramContext<BC>,
+    ) -> Result<(), BitVMXError> {
+        Ok(())
     }
 
     fn notify_external_news<BC: BitcoinCoordinatorApi>(

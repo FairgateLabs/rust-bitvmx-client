@@ -8,7 +8,7 @@ pub mod tx_news;
 use std::{collections::HashMap, vec};
 
 use bitcoin::{PublicKey, ScriptBuf, Transaction, Txid};
-use bitcoin_coordinator::NewsKind;
+use bitcoin_coordinator::TransactionStatus;
 use bitcoin_script_riscv::riscv::{
     instruction_mapping::create_verification_script_mapping,
     script_utils::{
@@ -414,17 +414,10 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         &self,
         tx_id: Txid,
         vout: Option<u32>,
-        kind: NewsKind,
+        tx_status: TransactionStatus,
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        // TODO: The unreachable kinds are not handled by this protocol yet.
-        let NewsKind::Transaction {
-            status: tx_status, ..
-        } = kind
-        else {
-            return Ok(ResultDisposition::Success);
-        };
         tx_news::handle_tx_news(&self, tx_id, vout, tx_status, program_context)?;
         Ok(ResultDisposition::Success)
     }

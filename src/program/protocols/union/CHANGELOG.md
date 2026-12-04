@@ -62,10 +62,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   should be `NoOp` or `Retry(RetryReason::NewsNotReady { retry_after })` instead, and whether
   `DisputeCoreProtocol::notify_external_news` should also return a disposition. A retried news comes back later
   and out of order with other news.
-- `notify_news` receives a `NewsKind` instead of a `TransactionStatus`, following the client `ProtocolHandler`
-  change, so it also gets `UnreachableTx`, `ProbablyUnreachableUTXO` and `due_to_reorg`. Every Union protocol
-  ignores the unreachable kinds for now and returns `Success` (TODO in each `notify_news`), and none uses
-  `due_to_reorg`. Pending: decide per protocol what to do in those cases.
+- The client `ProtocolHandler` gained `notify_error_news`, which hands a protocol `UnreachableTx` and
+  `ProbablyUnreachableUTXO` from the monitor, and `DispatchError` and `TransactionStuckInMempool` from the coordinator,
+  for its transactions and outputs. No Union protocol implements it yet, so the default ignores them. Pending: decide
+  per protocol what to do in those cases.
 
 ### Removed
 
