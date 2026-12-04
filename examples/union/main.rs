@@ -65,9 +65,9 @@ pub const NETWORK: Network = Network::Regtest;
 pub const STREAM_DENOMINATION: u64 = 100_000;
 
 // Challenge tests settings
-const GROTH16_PROOF: &str = "391c2bcb0ce5ee75955a9f934e6fe3f8741df14c24e5aa3047967350299a331df71c0b8404abd565633d37910b29e014b624b9899fa527d085e729e283e7650475bd3e656c62d1dd87125db42326522d09f93c74600e32bb685f23f75425a2aa04eb448e3a8cca6181eebcdf6a96d1a216ea93c11b61f6424928ecf2a6992e95";
+const GROTH16_PROOF: &str = "9920feef6ebc40e90477493e5c63e85eaf2a30acedc1eab650756777e3ded5a68a2da80f87163d65282bee67a0939e16d0db68617db6534cb79849467f48470551299af71d10899067e87f282a53aad5bb04e2ef8b0dccc8bbf1d0faa4a82010b51fadf240621e2b22a276d098d07ec2f61a2b364f918bde9016aad8dd829ba2";
 const PEGOUT_ID_CHALLENGED: &str =
-    "da4ecdaa161ab0bd912d53d26f632aab38ad114d092187d12bd422ccc1504d5f";
+    "c0fa6e8e79ec89544b173f6f17f30c4c8acfa14d4abf519d41c587ae35cc995c";
 const SLOT_ID_CHALLENGED: usize = 4; // It should be set in the journal
 
 // Fixed pegout ID used for testing (equivalent to bytes32(uint256(1)) in Solidity)
@@ -1405,7 +1405,7 @@ fn set_drp_input(
                     VariableTypes::WinternitzPubKey(pub_key),
                 )?;
 
-                let proof = "bb95aed6bc21f863c163de106478ccd0cfb4d5ac8867babcad8d9a1c628c2085f2e8d8e72d80f6c5af2368fd771b91de1cd7599db1f4aa86cbf7a71c3eb8a20181dfa283ea17881478abf468135bb88f234d19a93468524661a60889a3c409027e46211e6c5ec8c4e3eb3b17ccaa12db5123a116f9e1bcf1358c078141a71fad";
+                let proof = "95cfdd232b91f19d503f5fbfed38fe37f168078a48e9ddff6a9f09678d8533052dca75754e3fe355a03fe3c641ba5635af4187818743703d246f1abe597f7b19ea2c5249a6cd8e88ef4bcf3ba580f6bb6270458d2a8f8c05c77926ac7b6d04ac652b5a03ad8645dbf54900b64d1203e638c4d9fb169c03e807d25e757f9cf326";
                 let proof_input = hex::decode(proof).unwrap();
 
                 // Operator is the only one that set the proof input.
