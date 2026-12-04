@@ -3,6 +3,7 @@ pub mod advance_funds;
 pub mod common;
 pub mod dispute_core;
 pub mod dispute_core_claim_gate;
+pub mod dispute_transaction_tree;
 pub mod errors;
 pub mod full_penalization;
 pub mod macros;
