@@ -77,4 +77,18 @@ version = "2.5.9"
 [[allow.exact]]
 crate = "form_urlencoded"
 version = "1.2.3"
+
+# serde publishes its facade, core, and derive crates in lockstep; keep the
+# exception limited to the versions currently recorded in Cargo.lock.
+[[allow.exact]]
+crate = "serde"
+version = "1.0.230"
+
+[[allow.exact]]
+crate = "serde_core"
+version = "1.0.230"
+
+[[allow.exact]]
+crate = "serde_derive"
+version = "1.0.230"
 ```
