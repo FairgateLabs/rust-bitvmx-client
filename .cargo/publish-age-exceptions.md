@@ -91,4 +91,13 @@ version = "1.0.230"
 [[allow.exact]]
 crate = "serde_derive"
 version = "1.0.230"
+
+# Security fixes for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and
+# RUSTSEC-2026-0659; keep the exception limited to this version.
+# https://rustsec.org/advisories/RUSTSEC-2026-0649
+# https://rustsec.org/advisories/RUSTSEC-2026-0650
+# https://rustsec.org/advisories/RUSTSEC-2026-0659
+[[allow.exact]]
+crate = "serde_json"
+version = "1.0.157"
 ```
