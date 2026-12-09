@@ -562,6 +562,52 @@ fn test_const_fail_input() -> Result<()> {
     Ok(())
 }
 
+/// EMU-003: the prover lies about a never-written read and claims it was last written at step 0.
+///
+/// Step 9 of hello-world-uninitialized reads the uninitialized word 0xa0001004 (really 0). The
+/// prover reports the value 0x11111100 with `last_step = 0` instead of `LAST_STEP_INIT`. Nothing
+/// is ever written at step 0, but no challenge leaf can prove that (the static data leaves need
+/// `LAST_STEP_INIT`, `future_read` needs `last_step > step`), and the verifier can't run a read
+/// value search towards step 0.
+///
+/// The EXECUTE leaves reject a trace with a read `last_step` of 0, so the prover can't publish its
+/// final trace and the verifier wins. Without that check the prover's EXECUTE succeeds, the
+/// verifier has no challenge it can win, and the lying prover wins.
+#[ignore]
+#[test]
+fn challenge_read_last_step_zero_prover() -> Result<()> {
+    let main_config = ConfigResult {
+        fail_config_prover: Some(FailConfiguration::new_fail_reads(FailReads::new(
+            None,
+            Some(&vec![
+                "9".to_string(),
+                "0xa0001004".to_string(),
+                "0x11111100".to_string(),
+                "0xa0001004".to_string(),
+                "0".to_string(),
+            ]),
+        ))),
+        fail_config_verifier: None,
+        force_challenge: ForceChallenge::No,
+        force_condition: ForceCondition::ValidInputWrongStepOrHash,
+    };
+
+    let fail_config = ForceFailConfiguration {
+        prover_force_second_nary: false,
+        fail_input_tx: None,
+        main: main_config,
+        read: ConfigResult::default(),
+    };
+
+    test_all_aux(
+        Mode::Regtest,
+        Some("../BitVMX-CPU/docker-riscv32/riscv32/build/hello-world-uninitialized.yaml".to_string()),
+        vec![InputType::hello_world()],
+        Some(ForcedChallenges::Personalized(fail_config)),
+        Some(Verifier),
+    )
+}
+
 #[ignore]
 #[test]
 fn test_previous_input() -> Result<()> {

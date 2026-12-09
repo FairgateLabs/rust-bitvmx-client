@@ -949,10 +949,12 @@ impl ProtocolHandler for DisputeResolutionProtocol {
 
         // Last transaction of the protocol, so the remaining amount would be burned as fee.
         // Send it to the verifier, who is the party that reaches this transaction.
-        protocol.add_transaction_output(
+        //TODO: We should recover but the TO needs to burn a little more fees that the original tx,
+        // otherwise it could remain in the mempool without being mined but blocking the TO tx
+        /*protocol.add_transaction_output(
             VERIFIER_FINAL,
             &OutputType::segwit_key(AmountType::Recover, verifier_speedup_pub)?,
-        )?;
+        )?;*/
 
         claim_verifier.add_claimer_win_connection(&mut protocol, VERIFIER_FINAL)?;
         // Sizes every connector output marked Auto by walking the graph backwards. The funding output stays fixed.
@@ -1134,10 +1136,16 @@ impl DisputeResolutionProtocol {
                 stack.drop(stripped);
                 let stripped = stack.move_var_sub_n(stackvars["prover_read_pc_micro"], 0);
                 stack.drop(stripped);
+                // EMU-003: nothing is ever written at step 0 (the initial state), and the
+                // emulator reports unused reads with LAST_STEP_INIT, so a read last_step of 0
+                // is always a lie. No challenge leaf can prove it, so reject it here: every
+                // EXECUTE leaf shares this script, and the trace can't be published with it.
                 let last_step_1 = stack.move_var(stackvars["prover_read_1_last_step"]);
-                stack.drop(last_step_1);
+                let zero = stack.number_u64(0);
+                stack.equality(last_step_1, true, zero, true, false, true);
                 let last_step_2 = stack.move_var(stackvars["prover_read_2_last_step"]);
-                stack.drop(last_step_2);
+                let zero = stack.number_u64(0);
+                stack.equality(last_step_2, true, zero, true, false, true);
                 let step_hash = stack.move_var(stackvars["prover_step_hash_tk"]);
                 stack.drop(step_hash);
                 let next_hash = stack.move_var(stackvars["prover_next_hash_tk"]);
