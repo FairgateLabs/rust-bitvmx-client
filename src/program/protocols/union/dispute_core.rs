@@ -69,6 +69,7 @@ pub const SLOT_ID_KEY: &str = "SLOT_ID_KEY";
 const SLOT_ID_KEYS: &str = "SLOT_ID_KEYS";
 const PEGOUT_ID_KEYS: &str = "PEGOUT_ID_KEYS";
 const MEMBERS_SLOT_ID_KEYS: &str = "MEMBERS_SLOT_ID_KEYS";
+const MEMBERS_PEGOUT_ID_KEYS: &str = "MEMBERS_PEGOUT_ID_KEYS";
 const INIT_CHALLENGE_SLOT: &str = "INIT_CHALLENGE_SLOT";
 const CLAIM_INIT_MINED: &str = "CLAIM_INIT_MINED";
 const WT_START_ENABLER_DISPATCHED: &str = "WT_START_ENABLER_DISPATCHED";
@@ -4114,19 +4115,17 @@ impl DisputeCoreProtocol {
         Ok(keys)
     }
 
-    fn members_slot_id_keys<BC: BitcoinCoordinatorApi>(
+    fn saved_members_keys<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
         committee_id: Uuid,
+        saved_var: &str,
     ) -> Result<Vec<Vec<WinternitzPublicKey>>, BitVMXError> {
-        match context
-            .globals
-            .get_var(&committee_id, MEMBERS_SLOT_ID_KEYS)?
-        {
+        match context.globals.get_var(&committee_id, saved_var)? {
             Some(var) => {
-                let members_slot_id_keys: Vec<Vec<WinternitzPublicKey>> =
+                let members_keys: Vec<Vec<WinternitzPublicKey>> =
                     serde_json::from_str(&var.string()?)?;
-                Ok(members_slot_id_keys)
+                Ok(members_keys)
             }
             None => Ok(vec![]),
         }
@@ -4138,7 +4137,6 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
         committee_id: Uuid,
     ) -> Result<(), BitVMXError> {
-        // TODO: Add pegout id key validation
         let committee = self.committee(context)?;
 
         if keys.len() != committee.members.len() {
@@ -4149,18 +4147,52 @@ impl DisputeCoreProtocol {
             )));
         }
 
-        let mut saved_keys = self.members_slot_id_keys(context, committee_id)?;
+        // A mismatch fails this core's setup, without blaming the prover that sent it
+        self.validate_committee_wide_keys(
+            keys,
+            context,
+            committee_id,
+            &committee,
+            SLOT_ID_KEY,
+            MEMBERS_SLOT_ID_KEYS,
+        )?;
+        self.validate_committee_wide_keys(
+            keys,
+            context,
+            committee_id,
+            &committee,
+            PEGOUT_ID_KEY,
+            MEMBERS_PEGOUT_ID_KEYS,
+        )?;
+
+        Ok(())
+    }
+
+    /// Checks that each prover's `key_name` keys match the ones saved under `saved_var`.
+    fn validate_committee_wide_keys<BC: BitcoinCoordinatorApi>(
+        &self,
+        keys: &[ParticipantKeys],
+        context: &ProgramContext<BC>,
+        committee_id: Uuid,
+        committee: &Committee,
+        key_name: &str,
+        saved_var: &str,
+    ) -> Result<(), BitVMXError> {
+        let mut saved_keys = self.saved_members_keys(context, committee_id, saved_var)?;
 
         // If no keys are saved yet, save the current ones
-        if saved_keys.len() == 0 {
+        if saved_keys.is_empty() {
             for member_index in 0..committee.members.len() {
                 let mut member_keys: Vec<WinternitzPublicKey> = vec![];
                 if committee.members[member_index].role == ParticipantRole::Prover {
                     for slot_index in 0..committee.packet_size as usize {
-                        info!("Saving key for member {} slot {}", member_index, slot_index);
+                        info!(
+                            "Saving {} for member {} slot {}",
+                            key_name, member_index, slot_index
+                        );
                         member_keys.push(
                             keys[member_index]
-                                .get_winternitz(&indexed_name(SLOT_ID_KEY, slot_index))?
+                                .get_winternitz(&indexed_name(key_name, slot_index))?
                                 .clone(),
                         );
                     }
@@ -4170,7 +4202,7 @@ impl DisputeCoreProtocol {
 
             context.globals.set_var(
                 &committee_id,
-                MEMBERS_SLOT_ID_KEYS,
+                saved_var,
                 VariableTypes::String(serde_json::to_string(&saved_keys)?),
             )?;
             return Ok(());
@@ -4178,7 +4210,8 @@ impl DisputeCoreProtocol {
 
         if saved_keys.len() != committee.members.len() {
             return Err(BitVMXError::InvalidParameter(format!(
-                "Saved keys length {} does not match committee members length {}",
+                "Saved {} length {} does not match committee members length {}",
+                key_name,
                 saved_keys.len(),
                 committee.members.len()
             )));
@@ -4189,7 +4222,8 @@ impl DisputeCoreProtocol {
             if committee.members[member_index].role == ParticipantRole::Prover {
                 if saved_keys[member_index].len() != committee.packet_size as usize {
                     return Err(BitVMXError::InvalidParameter(format!(
-                        "Saved keys length for member {} does not match committee packet size: {} vs {}",
+                        "Saved {} length for member {} does not match committee packet size: {} vs {}",
+                        key_name,
                         member_index,
                         saved_keys[member_index].len(),
                         committee.packet_size
@@ -4198,21 +4232,21 @@ impl DisputeCoreProtocol {
 
                 for slot_index in 0..committee.packet_size as usize {
                     info!(
-                        "Comparing key for member {} slot {}",
-                        member_index, slot_index
+                        "Comparing {} for member {} slot {}",
+                        key_name, member_index, slot_index
                     );
-                    let current_key: &WinternitzPublicKey = keys[member_index]
-                        .get_winternitz(&indexed_name(SLOT_ID_KEY, slot_index))?;
+                    let current_key: &WinternitzPublicKey =
+                        keys[member_index].get_winternitz(&indexed_name(key_name, slot_index))?;
                     let saved_key = &saved_keys[member_index][slot_index];
                     if current_key != saved_key {
                         return Err(BitVMXError::InvalidParameter(format!(
-                            "Key mismatch for member {} slot {}: current key {} does not match saved key {}",
+                            "{} mismatch for member {} slot {}: current key {} does not match saved key {}",
+                            key_name,
                             member_index,
                             slot_index,
                             hex::encode(current_key.to_bytes()),
                             hex::encode(saved_key.to_bytes())
-                        ))
-                    );
+                        )));
                     }
                 }
             }
@@ -4811,6 +4845,167 @@ mod tests {
                 .unwrap()
                 .get_script_pubkey(),
             "OP speedup follows the WT speedup"
+        );
+    }
+
+    /// Two provers (members 0 and 1) and a dedicated watchtower (member 2).
+    fn union_committee(packet_size: u32) -> Committee {
+        Committee {
+            members: (0..3)
+                .map(|i| MemberData {
+                    role: if i == 2 {
+                        ParticipantRole::Verifier
+                    } else {
+                        ParticipantRole::Prover
+                    },
+                    take_key: test_key(i + 1),
+                    dispute_key: test_key(i + 4),
+                })
+                .collect(),
+            take_aggregated_key: test_key(7),
+            dispute_aggregated_key: test_key(8),
+            packet_size,
+            stream_denomination: 100_000,
+            settings: PacketSettings::default(),
+        }
+    }
+
+    fn dispute_core(
+        env: &TestProgramContextEnv,
+        dir: &TestStorageDir,
+        committee_id: Uuid,
+        owner: usize,
+    ) -> DisputeCoreProtocol {
+        let id = Uuid::new_v4();
+        let data = DisputeCoreData {
+            committee_id,
+            member_index: owner,
+            funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
+        };
+        env.context
+            .globals
+            .set_var(
+                &id,
+                &DisputeCoreData::name(),
+                VariableTypes::String(serde_json::to_string(&data).unwrap()),
+            )
+            .unwrap();
+        DisputeCoreProtocol::new(ProtocolContext::new(
+            id,
+            PROGRAM_TYPE_DISPUTE_CORE,
+            2,
+            dir.storage(),
+        ))
+    }
+
+    fn set_committee(env: &TestProgramContextEnv, committee_id: Uuid, committee: &Committee) {
+        env.context
+            .globals
+            .set_var(
+                &committee_id,
+                &Committee::name(),
+                VariableTypes::String(serde_json::to_string(committee).unwrap()),
+            )
+            .unwrap();
+    }
+
+    fn wots(env: &TestProgramContextEnv, size: usize) -> PublicKeyType {
+        PublicKeyType::Winternitz(
+            env.context
+                .key_manager
+                .next_winternitz(size, WinternitzType::HASH160)
+                .unwrap(),
+        )
+    }
+
+    fn committee_wide_keys(
+        env: &TestProgramContextEnv,
+        committee: &Committee,
+    ) -> Vec<Vec<(String, PublicKeyType)>> {
+        committee
+            .members
+            .iter()
+            .map(|member| {
+                let mut keys = vec![];
+                if member.role == ParticipantRole::Prover {
+                    for slot in 0..committee.packet_size as usize {
+                        keys.push((indexed_name(SLOT_ID_KEY, slot), wots(env, 2)));
+                        keys.push((
+                            indexed_name(PEGOUT_ID_KEY, slot),
+                            wots(env, PEGOUT_ID_KEY_WORDS * 4),
+                        ));
+                    }
+                }
+                keys
+            })
+            .collect()
+    }
+
+    fn participant_keys(declared: &[Vec<(String, PublicKeyType)>]) -> Vec<ParticipantKeys> {
+        declared
+            .iter()
+            .map(|keys| ParticipantKeys::new(keys.clone(), vec![]).unwrap())
+            .collect()
+    }
+
+    fn replace_key(
+        declared: &[Vec<(String, PublicKeyType)>],
+        member: usize,
+        name: &str,
+        key: PublicKeyType,
+    ) -> Vec<Vec<(String, PublicKeyType)>> {
+        let mut declared = declared.to_vec();
+        let entry = declared[member]
+            .iter_mut()
+            .find(|(key_name, _)| key_name == name)
+            .unwrap();
+        entry.1 = key;
+        declared
+    }
+
+    /// A prover must declare the same pegout id keys in every dispute core.
+    #[test]
+    fn dispute_cores_reject_a_prover_declaring_another_pegout_id_key() {
+        let env = TestProgramContextEnv::new("dispute-pegout-id-keys").unwrap();
+        let dir = TestStorageDir::new("dispute-pegout-id-keys-protocol");
+        let committee_id = Uuid::new_v4();
+        let committee = union_committee(2);
+        set_committee(&env, committee_id, &committee);
+        let declared = committee_wide_keys(&env, &committee);
+
+        // The first core saves the committee-wide keys, the next one finds the same keys
+        let honest = participant_keys(&declared);
+        for owner in [0, 1] {
+            dispute_core(&env, &dir, committee_id, owner)
+                .validate_keys(&honest, &env.context, committee_id)
+                .unwrap();
+        }
+
+        // Prover 0 declares another pegout id key for slot 1 in the watchtower's core
+        let pegout_id_key = indexed_name(PEGOUT_ID_KEY, 1);
+        let other_key = wots(&env, PEGOUT_ID_KEY_WORDS * 4);
+        let modified = participant_keys(&replace_key(&declared, 0, &pegout_id_key, other_key));
+        let result = dispute_core(&env, &dir, committee_id, 2).validate_keys(
+            &modified,
+            &env.context,
+            committee_id,
+        );
+        assert!(
+            matches!(&result, Err(BitVMXError::InvalidParameter(message)) if message.contains(PEGOUT_ID_KEY)),
+            "{result:?}"
+        );
+
+        // Slot id keys stay checked the same way
+        let slot_id_key = indexed_name(SLOT_ID_KEY, 0);
+        let modified = participant_keys(&replace_key(&declared, 1, &slot_id_key, wots(&env, 2)));
+        let result = dispute_core(&env, &dir, committee_id, 2).validate_keys(
+            &modified,
+            &env.context,
+            committee_id,
+        );
+        assert!(
+            matches!(&result, Err(BitVMXError::InvalidParameter(message)) if message.contains(SLOT_ID_KEY)),
+            "{result:?}"
         );
     }
 }
