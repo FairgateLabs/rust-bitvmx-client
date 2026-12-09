@@ -106,7 +106,8 @@ introduce breaking changes between versions.
       `notify_news`. The subscription stays, and the protocol decides whether to keep waiting or cancel it.
   - `Coordinator(CoordinatorNews)`: `DispatchError` or `TransactionStuckInMempool`, also sent to L2 as error reports
     as before. `SpeedupDispatchError` and `MaxFeeRateReached` are not sent to programs, since they carry the speedup's
-    txid and the coordinator's `RBF`/`CPFP` context, not the program's.
+    txid and the coordinator's `RBF`/`CPFP` context, not the program's. The program is notified before the error report is sent, so a failure there rolls the step back without sending the report twice.
+- `ErrorReportKind` gains `TransactionUnreachable { txid }` and `UtxoProbablyUnreachable { txid, vout }`.
 
 ## 0.8.7
 

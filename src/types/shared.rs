@@ -241,6 +241,16 @@ pub enum ErrorReportKind {
     TransactionStuckInMempool {
         txid: Txid,
     },
+    /// The transaction was mined before the first block the indexer read, so nothing more about it will come.
+    TransactionUnreachable {
+        txid: Txid,
+    },
+    /// The output is spent, but its spender is in no indexed block: spent before the indexed window, or in a block not
+    /// read yet, and then the spender is still reported. The subscription stays.
+    UtxoProbablyUnreachable {
+        txid: Txid,
+        vout: u32,
+    },
     FeeRateTooHigh {
         estimated: u64,
         max: u64,
