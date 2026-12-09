@@ -109,6 +109,11 @@ const OP_COSIGN_INIT_CHALLENGE_INDEX: usize = 0;
 const OP_COSIGN_TX_TIMELOCK_LEAF: usize = 0;
 
 const COSIGN_SLOT_SIZE: usize = 4;
+/// Message sizes in bytes of the Winternitz keys declared in a dispute core.
+const SLOT_ID_SIZE: usize = 2; // u16 slot id
+const PEGOUT_ID_WORD_SIZE: usize = 4;
+const PEGOUT_ID_SIZE: usize = PEGOUT_ID_KEY_WORDS * PEGOUT_ID_WORD_SIZE;
+const CHALLENGE_SIZE: usize = 1;
 
 enum DisputeCoreTxType {
     WtStartEnabler {
@@ -379,7 +384,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
                     PublicKeyType::Winternitz(
                         context
                             .key_manager
-                            .next_winternitz(4, WinternitzType::HASH160)?,
+                            .next_winternitz(PEGOUT_ID_WORD_SIZE, WinternitzType::HASH160)?,
                     ),
                 ));
             }
@@ -399,7 +404,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
                 PublicKeyType::Winternitz(
                     context
                         .key_manager
-                        .next_winternitz(1, WinternitzType::HASH160)?,
+                        .next_winternitz(CHALLENGE_SIZE, WinternitzType::HASH160)?,
                 ),
             ));
         }
@@ -422,9 +427,10 @@ impl ProtocolHandler for DisputeCoreProtocol {
                             double_indexed_name(WT_COSIGN_PEGOUT_ID_KEY, member_index, word)
                                 .to_string(),
                             PublicKeyType::Winternitz(
-                                context
-                                    .key_manager
-                                    .next_winternitz(4, WinternitzType::HASH160)?,
+                                context.key_manager.next_winternitz(
+                                    PEGOUT_ID_WORD_SIZE,
+                                    WinternitzType::HASH160,
+                                )?,
                             ),
                         ));
                     }
@@ -4025,7 +4031,7 @@ impl DisputeCoreProtocol {
                 slot_id_keys.push(PublicKeyType::Winternitz(
                     context
                         .key_manager
-                        .next_winternitz(2, WinternitzType::HASH160)?, // Sign 2 bytes of u16 slot id.
+                        .next_winternitz(SLOT_ID_SIZE, WinternitzType::HASH160)?, // Sign 2 bytes of u16 slot id.
                 ));
             }
 
@@ -4062,7 +4068,7 @@ impl DisputeCoreProtocol {
                 pegout_id_keys.push(PublicKeyType::Winternitz(
                     context
                         .key_manager
-                        .next_winternitz(PEGOUT_ID_KEY_WORDS * 4, WinternitzType::HASH160)?,
+                        .next_winternitz(PEGOUT_ID_SIZE, WinternitzType::HASH160)?,
                 ));
             }
 
@@ -4131,6 +4137,53 @@ impl DisputeCoreProtocol {
         }
     }
 
+    /// Winternitz keys, and their sizes in bytes, that a member declares in a dispute core.
+    fn expected_winternitz_keys(
+        committee: &Committee,
+        member_index: usize,
+        core_owner: usize,
+    ) -> Vec<(String, usize)> {
+        let packet_size = committee.packet_size as usize;
+        let mut keys = vec![];
+
+        if committee.members[member_index].role == ParticipantRole::Prover {
+            for slot_index in 0..packet_size {
+                keys.push((indexed_name(PEGOUT_ID_KEY, slot_index), PEGOUT_ID_SIZE));
+                keys.push((indexed_name(SLOT_ID_KEY, slot_index), SLOT_ID_SIZE));
+            }
+            for word in 0..PEGOUT_ID_KEY_WORDS {
+                keys.push((
+                    double_indexed_name(OP_COSIGN_PEGOUT_ID_KEY, member_index, word),
+                    PEGOUT_ID_WORD_SIZE,
+                ));
+            }
+            keys.push((OP_COSIGN_SLOT_KEY.to_string(), COSIGN_SLOT_SIZE));
+        }
+
+        for slot_index in 0..packet_size {
+            keys.push((indexed_name(CHALLENGE_KEY, slot_index), CHALLENGE_SIZE));
+        }
+
+        if member_index == core_owner {
+            for (prover_index, member) in committee.members.iter().enumerate() {
+                if member.role == ParticipantRole::Prover {
+                    keys.push((
+                        indexed_name(WT_COSIGN_SLOT_KEY, prover_index),
+                        COSIGN_SLOT_SIZE,
+                    ));
+                    for word in 0..PEGOUT_ID_KEY_WORDS {
+                        keys.push((
+                            double_indexed_name(WT_COSIGN_PEGOUT_ID_KEY, prover_index, word),
+                            PEGOUT_ID_WORD_SIZE,
+                        ));
+                    }
+                }
+            }
+        }
+
+        keys
+    }
+
     fn validate_keys<BC: BitcoinCoordinatorApi>(
         &self,
         keys: &Vec<ParticipantKeys>,
@@ -4145,6 +4198,24 @@ impl DisputeCoreProtocol {
                 keys.len(),
                 committee.members.len()
             )));
+        }
+
+        // Every Winternitz key must have the size its name implies
+        let core_owner = self.dispute_core_data(context)?.member_index;
+        for (member_index, member_keys) in keys.iter().enumerate() {
+            for (name, message_size) in
+                Self::expected_winternitz_keys(&committee, member_index, core_owner)
+            {
+                member_keys
+                    .get_winternitz(&name)?
+                    .validate_for(message_size, WinternitzType::HASH160)
+                    .map_err(|error| {
+                        BitVMXError::InvalidParameter(format!(
+                            "Winternitz key {} of member {}: {}",
+                            name, member_index, error
+                        ))
+                    })?;
+            }
         }
 
         // A mismatch fails this core's setup, without blaming the prover that sent it
@@ -4870,11 +4941,45 @@ mod tests {
         }
     }
 
+    /// The context of committee member `my_idx`, with the committee and its dispute pair keys.
+    fn committee_node(
+        name: &str,
+        committee_id: Uuid,
+        committee: &Committee,
+        my_idx: usize,
+    ) -> TestProgramContextEnv {
+        let env = TestProgramContextEnv::new(&format!("{name}-{my_idx}")).unwrap();
+        env.context
+            .globals
+            .set_var(
+                &committee_id,
+                &Committee::name(),
+                VariableTypes::String(serde_json::to_string(committee).unwrap()),
+            )
+            .unwrap();
+        let is_prover = |index: usize| committee.members[index].role == ParticipantRole::Prover;
+        for other in 0..committee.members.len() {
+            if other != my_idx && (is_prover(my_idx) || is_prover(other)) {
+                env.context
+                    .globals
+                    .set_var(
+                        &committee_id,
+                        &get_dispute_pair_key_name(my_idx, other),
+                        VariableTypes::PubKey(test_key(20 + other as u8)),
+                    )
+                    .unwrap();
+            }
+        }
+        env
+    }
+
+    /// Member `my_idx`'s handler for the dispute core of `committee_id` owned by `owner`.
     fn dispute_core(
         env: &TestProgramContextEnv,
         dir: &TestStorageDir,
         committee_id: Uuid,
         owner: usize,
+        my_idx: usize,
     ) -> DisputeCoreProtocol {
         let id = Uuid::new_v4();
         let data = DisputeCoreData {
@@ -4893,119 +4998,195 @@ mod tests {
         DisputeCoreProtocol::new(ProtocolContext::new(
             id,
             PROGRAM_TYPE_DISPUTE_CORE,
-            2,
+            my_idx,
             dir.storage(),
         ))
     }
 
-    fn set_committee(env: &TestProgramContextEnv, committee_id: Uuid, committee: &Committee) {
-        env.context
-            .globals
-            .set_var(
-                &committee_id,
-                &Committee::name(),
-                VariableTypes::String(serde_json::to_string(committee).unwrap()),
+    /// Three members of one committee, each with its own context and key manager.
+    struct CommitteeNodes {
+        committee_id: Uuid,
+        nodes: Vec<TestProgramContextEnv>,
+        dir: TestStorageDir,
+    }
+
+    impl CommitteeNodes {
+        fn new(name: &str, committee: &Committee) -> Self {
+            let committee_id = Uuid::new_v4();
+            let nodes = (0..committee.members.len())
+                .map(|my_idx| committee_node(name, committee_id, committee, my_idx))
+                .collect();
+            let dir = TestStorageDir::new(&format!("{name}-protocol"));
+            Self {
+                committee_id,
+                nodes,
+                dir,
+            }
+        }
+
+        /// The keys every member declares, with `generate_keys`, in the core owned by `owner`.
+        fn declarations(&mut self, owner: usize) -> Vec<ParticipantKeys> {
+            let (committee_id, dir) = (self.committee_id, &self.dir);
+            self.nodes
+                .iter_mut()
+                .enumerate()
+                .map(|(my_idx, env)| {
+                    let handler = dispute_core(env, dir, committee_id, owner, my_idx);
+                    ParticipantKeys::from(handler.generate_keys(&mut env.context).unwrap())
+                })
+                .collect()
+        }
+
+        /// Validates `keys` for the core owned by `owner` as `my_idx` does in `build`.
+        fn validate(
+            &self,
+            my_idx: usize,
+            owner: usize,
+            keys: &Vec<ParticipantKeys>,
+        ) -> Result<(), BitVMXError> {
+            let env = &self.nodes[my_idx];
+            dispute_core(env, &self.dir, self.committee_id, owner, my_idx).validate_keys(
+                keys,
+                &env.context,
+                self.committee_id,
             )
-            .unwrap();
-    }
+        }
 
-    fn wots(env: &TestProgramContextEnv, size: usize) -> PublicKeyType {
-        PublicKeyType::Winternitz(
-            env.context
+        fn new_wots(&self, my_idx: usize, message_size: usize) -> WinternitzPublicKey {
+            self.nodes[my_idx]
+                .context
                 .key_manager
-                .next_winternitz(size, WinternitzType::HASH160)
-                .unwrap(),
-        )
+                .next_winternitz(message_size, WinternitzType::HASH160)
+                .unwrap()
+        }
     }
 
-    fn committee_wide_keys(
-        env: &TestProgramContextEnv,
-        committee: &Committee,
-    ) -> Vec<Vec<(String, PublicKeyType)>> {
-        committee
-            .members
-            .iter()
-            .map(|member| {
-                let mut keys = vec![];
-                if member.role == ParticipantRole::Prover {
-                    for slot in 0..committee.packet_size as usize {
-                        keys.push((indexed_name(SLOT_ID_KEY, slot), wots(env, 2)));
-                        keys.push((
-                            indexed_name(PEGOUT_ID_KEY, slot),
-                            wots(env, PEGOUT_ID_KEY_WORDS * 4),
-                        ));
-                    }
-                }
-                keys
-            })
-            .collect()
+    fn set_wots(keys: &mut [ParticipantKeys], member: usize, name: &str, key: WinternitzPublicKey) {
+        assert!(keys[member]
+            .mapping
+            .insert(name.to_string(), PublicKeyType::Winternitz(key))
+            .is_some());
     }
 
-    fn participant_keys(declared: &[Vec<(String, PublicKeyType)>]) -> Vec<ParticipantKeys> {
-        declared
-            .iter()
-            .map(|keys| ParticipantKeys::new(keys.clone(), vec![]).unwrap())
-            .collect()
+    /// Edits a key through its serialized form.
+    fn edited_key(
+        key: &WinternitzPublicKey,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> WinternitzPublicKey {
+        let mut value = serde_json::to_value(key).unwrap();
+        edit(&mut value);
+        serde_json::from_value(value).unwrap()
     }
 
-    fn replace_key(
-        declared: &[Vec<(String, PublicKeyType)>],
-        member: usize,
-        name: &str,
-        key: PublicKeyType,
-    ) -> Vec<Vec<(String, PublicKeyType)>> {
-        let mut declared = declared.to_vec();
-        let entry = declared[member]
-            .iter_mut()
-            .find(|(key_name, _)| key_name == name)
-            .unwrap();
-        entry.1 = key;
-        declared
+    fn assert_rejected(result: Result<(), BitVMXError>, expected: &str) {
+        assert!(
+            matches!(&result, Err(BitVMXError::InvalidParameter(message)) if message.contains(expected)),
+            "expected an error about {expected}, got {result:?}"
+        );
     }
 
     /// A prover must declare the same pegout id keys in every dispute core.
     #[test]
     fn dispute_cores_reject_a_prover_declaring_another_pegout_id_key() {
-        let env = TestProgramContextEnv::new("dispute-pegout-id-keys").unwrap();
-        let dir = TestStorageDir::new("dispute-pegout-id-keys-protocol");
-        let committee_id = Uuid::new_v4();
         let committee = union_committee(2);
-        set_committee(&env, committee_id, &committee);
-        let declared = committee_wide_keys(&env, &committee);
+        let mut nodes = CommitteeNodes::new("dispute-pegout-id-keys", &committee);
 
-        // The first core saves the committee-wide keys, the next one finds the same keys
-        let honest = participant_keys(&declared);
+        // Member 2 checks every core; the first saves the committee-wide keys
         for owner in [0, 1] {
-            dispute_core(&env, &dir, committee_id, owner)
-                .validate_keys(&honest, &env.context, committee_id)
-                .unwrap();
+            let honest = nodes.declarations(owner);
+            nodes.validate(2, owner, &honest).unwrap();
         }
 
         // Prover 0 declares another pegout id key for slot 1 in the watchtower's core
-        let pegout_id_key = indexed_name(PEGOUT_ID_KEY, 1);
-        let other_key = wots(&env, PEGOUT_ID_KEY_WORDS * 4);
-        let modified = participant_keys(&replace_key(&declared, 0, &pegout_id_key, other_key));
-        let result = dispute_core(&env, &dir, committee_id, 2).validate_keys(
-            &modified,
-            &env.context,
-            committee_id,
-        );
-        assert!(
-            matches!(&result, Err(BitVMXError::InvalidParameter(message)) if message.contains(PEGOUT_ID_KEY)),
-            "{result:?}"
-        );
+        let mut keys = nodes.declarations(2);
+        let other_key = nodes.new_wots(0, PEGOUT_ID_SIZE);
+        set_wots(&mut keys, 0, &indexed_name(PEGOUT_ID_KEY, 1), other_key);
+        assert_rejected(nodes.validate(2, 2, &keys), PEGOUT_ID_KEY);
 
         // Slot id keys stay checked the same way
-        let slot_id_key = indexed_name(SLOT_ID_KEY, 0);
-        let modified = participant_keys(&replace_key(&declared, 1, &slot_id_key, wots(&env, 2)));
-        let result = dispute_core(&env, &dir, committee_id, 2).validate_keys(
-            &modified,
-            &env.context,
-            committee_id,
-        );
-        assert!(
-            matches!(&result, Err(BitVMXError::InvalidParameter(message)) if message.contains(SLOT_ID_KEY)),
-            "{result:?}"
-        );
+        let mut keys = nodes.declarations(2);
+        let other_key = nodes.new_wots(1, SLOT_ID_SIZE);
+        set_wots(&mut keys, 1, &indexed_name(SLOT_ID_KEY, 0), other_key);
+        assert_rejected(nodes.validate(2, 2, &keys), SLOT_ID_KEY);
+    }
+
+    /// Every node accepts the keys every member generates, in every core.
+    #[test]
+    fn dispute_cores_accept_the_keys_members_generate() {
+        let mut all_provers = union_committee(2);
+        for member in all_provers.members.iter_mut() {
+            member.role = ParticipantRole::Prover;
+        }
+        for (name, committee, owners) in [
+            (
+                "dispute-honest-keys-all-provers",
+                all_provers,
+                vec![0, 1, 2],
+            ),
+            (
+                "dispute-honest-keys-mixed",
+                union_committee(3),
+                vec![2, 0, 1],
+            ),
+        ] {
+            let mut nodes = CommitteeNodes::new(name, &committee);
+            for owner in owners {
+                let honest = nodes.declarations(owner);
+                for my_idx in 0..committee.members.len() {
+                    nodes
+                        .validate(my_idx, owner, &honest)
+                        .unwrap_or_else(|error| {
+                            panic!("{name}: owner {owner}, node {my_idx}: {error:?}")
+                        });
+                }
+            }
+        }
+    }
+
+    /// Winternitz keys of another size or shape are rejected, even in the first core a node checks.
+    #[test]
+    fn dispute_cores_reject_winternitz_keys_of_the_wrong_shape() {
+        let committee = union_committee(1);
+        let pegout_id_key = indexed_name(PEGOUT_ID_KEY, 0);
+        let malformations: [fn(&CommitteeNodes, &WinternitzPublicKey) -> WinternitzPublicKey; 4] = [
+            |_, key| {
+                edited_key(key, |value| {
+                    let hashes = value["hashes"].as_array_mut().unwrap();
+                    hashes.push(hashes[0].clone());
+                    value["extra_data"]["checksum_size"] = serde_json::json!(5);
+                })
+            },
+            |_, key| {
+                edited_key(key, |value| {
+                    value["hashes"].as_array_mut().unwrap().truncate(10);
+                })
+            },
+            |nodes, _| nodes.new_wots(0, PEGOUT_ID_SIZE - 1),
+            |nodes, _| {
+                nodes.nodes[0]
+                    .context
+                    .key_manager
+                    .next_winternitz(PEGOUT_ID_SIZE, WinternitzType::SHA256)
+                    .unwrap()
+            },
+        ];
+
+        for (case, malformed) in malformations.iter().enumerate() {
+            // A new committee each time: no core has saved the committee-wide keys yet
+            let mut nodes = CommitteeNodes::new(&format!("dispute-key-shapes-{case}"), &committee);
+            let mut keys = nodes.declarations(0);
+            let declared = keys[0].get_winternitz(&pegout_id_key).unwrap().clone();
+            set_wots(&mut keys, 0, &pegout_id_key, malformed(&nodes, &declared));
+            assert_rejected(
+                nodes.validate(2, 0, &keys),
+                &format!("Winternitz key {pegout_id_key}"),
+            );
+        }
+
+        // A missing key is rejected as well
+        let mut nodes = CommitteeNodes::new("dispute-key-shapes-missing", &committee);
+        let mut keys = nodes.declarations(1);
+        keys[2].mapping.remove(&indexed_name(CHALLENGE_KEY, 0));
+        assert!(nodes.validate(2, 1, &keys).is_err());
     }
 }
