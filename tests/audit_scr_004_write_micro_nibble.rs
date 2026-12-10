@@ -10,6 +10,9 @@
 //! as `execute_script` does: `build_trace_vars`, `get_reverse_and_strip_scripts`, the
 //! instruction script from the mapping and `verify_winternitz_signatures_aux`. They run the leaf
 //! with real Schnorr and Winternitz signatures.
+//!
+//! SCR-007 item 7: the same strip script drops the high nibble of each verifier selection byte.
+//! It must be zero as well (`join_selection_bits`, shared with the challenge-step leaves).
 
 use std::collections::HashMap;
 
@@ -24,7 +27,10 @@ use bitcoin::{
 use bitcoin_script_riscv::riscv::instruction_mapping::{
     create_verification_script_mapping, get_key_from_opcode, InstructionMapping,
 };
-use bitvmx_client::program::protocols::dispute::{build_trace_vars, DisputeResolutionProtocol};
+use bitcoin_script_stack::stack::StackTracker;
+use bitvmx_client::program::protocols::dispute::{
+    build_trace_vars, join_selection_bits, DisputeResolutionProtocol,
+};
 use bitvmx_cpu_definitions::trace::TraceRWStep;
 use emulator::{
     constants::REGISTERS_BASE_ADDRESS, decision::nary_search::NArySearchType,
@@ -365,4 +371,80 @@ fn scr004_execute_leaf_rejects_non_zero_read_pc_micro_high_nibble() {
             "step {step} ({instruction}): read pc micro 0x{value:02x}"
         );
     }
+}
+
+/// SCR-007 item 7: a non-zero high nibble in any verifier selection byte is rejected by the
+/// EXECUTE leaf; the honest selection is accepted.
+#[test]
+fn scr007_execute_leaf_rejects_non_zero_selection_bits_high_nibble() {
+    let definition = ProgramDefinition::from_config(PROGRAM).unwrap();
+    let trace = run_program(&definition);
+    let mapping = create_verification_script_mapping(REGISTERS_BASE_ADDRESS);
+    let rounds = definition.nary_def().total_rounds();
+    for step in STEPS {
+        let t = trace.iter().find(|t| t.step_number == step).unwrap();
+        let instruction = get_key_from_opcode(t.read_pc.opcode, t.read_pc.pc.get_micro()).unwrap();
+        let leaf = execute_leaf(&definition, &mapping, &instruction);
+        let honest = messages(&definition, t);
+        assert!(sign_and_run(&leaf, &honest), "step {step}: honest rejected");
+        for round in 1..rounds + 1 {
+            let var = format!("verifier_selection_bits_{round}");
+            for high in [0x10u8, 0xf0] {
+                let mut m = honest.clone();
+                let value = m[&var][0] | high;
+                m.insert(var.clone(), vec![value]);
+                let accepted = sign_and_run(&leaf, &m);
+                println!(
+                    "step {step} ({instruction}): {var} 0x{value:02x} -> accepted = {accepted}"
+                );
+                assert!(
+                    !accepted,
+                    "step {step} ({instruction}): {var} 0x{value:02x} accepted"
+                );
+            }
+        }
+    }
+}
+
+/// `join_selection_bits` alone (it also builds the read-value strip and the challenge-step
+/// leaves): it joins the low nibbles and fails on any non-zero high nibble.
+#[test]
+fn scr007_join_selection_bits_checks_high_nibbles() {
+    fn run(bytes: &[u8]) -> bool {
+        let mut stack = StackTracker::new();
+        let mut vars = HashMap::new();
+        for (i, b) in bytes.iter().enumerate() {
+            stack.number((b >> 4) as u32);
+            stack.number((b & 0xf) as u32);
+            let name = format!("sel_{}", i + 1);
+            let var = stack.join_in_stack(2, None, Some(&name));
+            vars.insert(name, var);
+        }
+        let joined = join_selection_bits(&mut stack, &vars, "sel_", bytes.len() as u8, "joined");
+        for b in bytes {
+            stack.number((b & 0xf) as u32);
+        }
+        let expected = stack.join_in_stack(bytes.len() as u32, None, Some("expected"));
+        stack.equals(joined, true, expected, true);
+        stack.op_true();
+        stack.run().success
+    }
+    assert!(run(&[0x03, 0x00, 0x07, 0x01]));
+    assert!(!run(&[0x13, 0x00, 0x07, 0x01]));
+    assert!(!run(&[0x03, 0x00, 0x07, 0xf1]));
+    assert!(!run(&[0x03, 0x80, 0x07, 0x01]));
+    // control: a wrong low nibble fails the comparison, so the joined value is the low nibbles
+    let mut stack = StackTracker::new();
+    let mut vars = HashMap::new();
+    stack.number(0);
+    stack.number(5);
+    vars.insert(
+        "sel_1".to_string(),
+        stack.join_in_stack(2, None, Some("sel_1")),
+    );
+    let joined = join_selection_bits(&mut stack, &vars, "sel_", 1, "joined");
+    let wrong = stack.number(6);
+    stack.equals(joined, true, wrong, true);
+    stack.op_true();
+    assert!(!stack.run().success);
 }

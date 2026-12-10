@@ -15,7 +15,7 @@ use bitcoin_script_riscv::riscv::{
         is_lower_than, var_to_decisions_in_altstack, verify_challenge_step, StackTables,
     },
 };
-use bitcoin_script_stack::stack::StackTracker;
+use bitcoin_script_stack::stack::{StackTracker, StackVariable};
 use emulator::{
     constants::REGISTERS_BASE_ADDRESS, decision::nary_search::NArySearchType,
     loader::program_definition::ProgramDefinition,
@@ -76,6 +76,26 @@ pub const GET_HASHES_AND_STEP: &str = "GET_HASHES_AND_STEP";
 pub const CHALLENGE_READ: &str = "CHALLENGE_READ"; // For the second N-ary search
 pub const TIMELOCK_BLOCKS_KEY: &str = "TIMELOCK_BLOCKS";
 pub const VERIFIER_FINAL: &str = "VERIFIER_FINAL";
+
+/// Joins the low nibbles of the verifier's selections `{prefix}1` ..= `{prefix}{rounds}` into
+/// one variable of `rounds` nibbles. Each selection is signed as a byte but only its low nibble
+/// is used, so the high nibble must be zero (SCR-007 item 7, as SCR-004 does for the micro).
+pub fn join_selection_bits(
+    stack: &mut StackTracker,
+    stackvars: &HashMap<String, StackVariable>,
+    prefix: &str,
+    rounds: u8,
+    name: &str,
+) -> StackVariable {
+    for i in 1..rounds + 1 {
+        let var = stackvars[&format!("{prefix}{i}")];
+        let high = stack.move_var_sub_n(var, 0);
+        let zero = stack.number(0);
+        stack.equals(high, true, zero, true);
+        stack.move_var_sub_n(var, 0);
+    }
+    stack.join_in_stack(rounds as u32, None, Some(name))
+}
 
 pub fn build_trace_vars(rounds: u8) -> Vec<(String, usize)> {
     let mut vars = vec![
@@ -1153,13 +1173,13 @@ impl DisputeResolutionProtocol {
                 stack.drop(step_hash);
                 let next_hash = stack.move_var(stackvars["prover_next_hash_tk"]);
                 stack.drop(next_hash);
-                for i in 1..rounds + 1 {
-                    let selection_bits_0 = stack
-                        .move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                    stack.drop(selection_bits_0);
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                }
-                let selection = stack.join_in_stack(rounds as u32, None, Some("selection_bits"));
+                let selection = join_selection_bits(
+                    &mut stack,
+                    &stackvars,
+                    "verifier_selection_bits_",
+                    rounds,
+                    "selection_bits",
+                );
                 verify_challenge_step(
                     &mut stack,
                     stackvars["prover_conflict_step_tk"],
@@ -1176,13 +1196,13 @@ impl DisputeResolutionProtocol {
                 stack.drop(step_hash);
                 let next_hash = stack.move_var(stackvars["prover_next_hash_tk2"]);
                 stack.drop(next_hash);
-                for i in 1..rounds + 1 {
-                    let selection_bits_0 = stack
-                        .move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-                    stack.drop(selection_bits_0);
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-                }
-                let selection = stack.join_in_stack(rounds as u32, None, Some("selection_bits"));
+                let selection = join_selection_bits(
+                    &mut stack,
+                    &stackvars,
+                    "verifier_selection_bits2_",
+                    rounds,
+                    "selection_bits",
+                );
                 // stack.drop(selection);
                 verify_challenge_step(
                     &mut stack,
@@ -1246,13 +1266,13 @@ impl DisputeResolutionProtocol {
         if nary_search_type == NArySearchType::ConflictStep {
             let tables = &StackTables::new(&mut stack, false, false, 0b111, 0b111, 0);
 
-            for i in 1..rounds + 1 {
-                let selection_bits_0 =
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                stack.drop(selection_bits_0);
-                stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-            }
-            let selection = stack.join_in_stack(rounds as u32, None, Some("selection_bits"));
+            let selection = join_selection_bits(
+                &mut stack,
+                &stackvars,
+                "verifier_selection_bits_",
+                rounds,
+                "selection_bits",
+            );
 
             // Convert the last step to the same format as the selection bits to be able to compare them.
             var_to_decisions_in_altstack(
@@ -1274,25 +1294,20 @@ impl DisputeResolutionProtocol {
             stack.op_verify(); // verify(last_step <= selection)
             tables.drop(&mut stack);
         } else {
-            for i in 1..rounds + 1 {
-                let selection_bits_0 =
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                stack.drop(selection_bits_0);
-                stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-            }
-
-            let selection_first_nary =
-                stack.join_in_stack(rounds as u32, None, Some("selection_bits_1"));
-
-            for i in 1..rounds + 1 {
-                let selection_bits_0 =
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-                stack.drop(selection_bits_0);
-                stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-            }
-
-            let selection_second_nary =
-                stack.join_in_stack(rounds as u32, None, Some("selection_bits_2"));
+            let selection_first_nary = join_selection_bits(
+                &mut stack,
+                &stackvars,
+                "verifier_selection_bits_",
+                rounds,
+                "selection_bits_1",
+            );
+            let selection_second_nary = join_selection_bits(
+                &mut stack,
+                &stackvars,
+                "verifier_selection_bits2_",
+                rounds,
+                "selection_bits_2",
+            );
             // The prover can challenge only if the selected step in the second nary search is greater than the one in the first nary search.
             // Note that this time the prover can't challenge if the selected step is the same in both searches, the verifier has to challenge
             // if in the second nary search the prover changed the hash of the selected step in the first nary search.
