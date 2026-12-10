@@ -233,6 +233,7 @@ A `Request`-scoped report is delivered to whoever issued that request, not to L2
 | `TransactionDispatchFailed { txid }` | Dispatch retries exhausted; the transaction will never confirm. |
 | `SpeedupDispatchFailed { txid }` | A CPFP/RBF speedup could not be dispatched. |
 | `TransactionStuckInMempool { txid }` | A transaction has sat in the mempool past its threshold. |
+| `SpeedupFailed { txid }` | The coordinator cannot speed up this transaction: its CPFP failed to build or kept being rejected. It stays dispatched without acceleration. |
 | `TransactionUnreachable { txid }` | A watched transaction was mined before the first block the indexer read. Its subscription is dropped, so nothing more about it will come. |
 | `UtxoProbablyUnreachable { txid, vout }` | A watched output is spent, but its spender is in no block the indexer holds: it was spent before the indexed window, or in a block not read yet, and then the spender is still reported. The subscription stays. |
 | `FeeRateTooHigh { estimated, max }` | The estimated fee rate exceeded the configured cap; nothing was dispatched. |

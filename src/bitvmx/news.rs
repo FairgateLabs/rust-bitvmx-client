@@ -478,6 +478,26 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                     &self.program_context.broker_channel,
                 )?;
             }
+            // Unlike SpeedupDispatchError, the txid and context are the program's own transaction, so it goes to the owner.
+            CoordinatorNews::SpeedupFailed {
+                parent_txid,
+                parent_context,
+            } => {
+                warn!(
+                    "Speedup failed for {:?} {:?}; it stays dispatched without acceleration",
+                    parent_txid, parent_context
+                );
+                // The owner goes first: if it fails the step rolls back and the news comes again, and no report was sent yet.
+                self.route_error_news_to_owner(
+                    ErrorNews::Coordinator(coordinator_news.clone()),
+                    parent_context,
+                )?;
+                self.reporter.coordinator_news(
+                    Some(parent_context.as_str()),
+                    ErrorReportKind::SpeedupFailed { txid: *parent_txid },
+                    &self.program_context.broker_channel,
+                )?;
+            }
             CoordinatorNews::MaxFeeRateReached {
                 txid,
                 effective_fee_rate,

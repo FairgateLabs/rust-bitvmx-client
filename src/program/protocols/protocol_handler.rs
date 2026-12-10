@@ -114,7 +114,7 @@ pub enum ErrorNews {
     ///   through `notify_news` once it does. Nothing tells the two apart, so the subscription stays and the protocol
     ///   decides whether to keep waiting or cancel it.
     Monitor(MonitorNews),
-    /// `DispatchError` or `TransactionStuckInMempool` for a transaction the protocol dispatched.
+    /// `DispatchError`, `TransactionStuckInMempool` or `SpeedupFailed` for a transaction the protocol dispatched.
     Coordinator(CoordinatorNews),
 }
 

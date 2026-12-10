@@ -241,6 +241,11 @@ pub enum ErrorReportKind {
     TransactionStuckInMempool {
         txid: Txid,
     },
+    /// The coordinator cannot speed up this transaction: its CPFP failed to build or kept being rejected. The transaction
+    /// stays dispatched without acceleration.
+    SpeedupFailed {
+        txid: Txid,
+    },
     /// The transaction was mined before the first block the indexer read, so nothing more about it will come.
     TransactionUnreachable {
         txid: Txid,
