@@ -77,7 +77,7 @@ pub const CHALLENGE_READ: &str = "CHALLENGE_READ"; // For the second N-ary searc
 pub const TIMELOCK_BLOCKS_KEY: &str = "TIMELOCK_BLOCKS";
 pub const VERIFIER_FINAL: &str = "VERIFIER_FINAL";
 
-pub(super) fn build_trace_vars(rounds: u8) -> Vec<(String, usize)> {
+pub fn build_trace_vars(rounds: u8) -> Vec<(String, usize)> {
     let mut vars = vec![
         ("prover_write_address".to_string(), 4),
         ("prover_write_value".to_string(), 4),
@@ -1108,7 +1108,7 @@ impl DisputeResolutionProtocol {
         stack.get_script()
     }
 
-    fn get_reverse_and_strip_scripts(
+    pub fn get_reverse_and_strip_scripts(
         vars: &Vec<(String, usize)>,
         program_definitions: &ProgramDefinition,
         nary_search_type: NArySearchType,
@@ -1132,10 +1132,13 @@ impl DisputeResolutionProtocol {
                 stack.drop(prover_continue);
                 let step_n = stack.move_var(stackvars["prover_step_number"]);
                 stack.drop(step_n);
-                let stripped = stack.move_var_sub_n(stackvars["prover_write_micro"], 0);
-                stack.drop(stripped);
-                let stripped = stack.move_var_sub_n(stackvars["prover_read_pc_micro"], 0);
-                stack.drop(stripped);
+                // SCR-004: the micro is signed as a byte but the instruction scripts use one
+                // nibble. The step hash covers the whole byte, so the high nibble must be zero.
+                for micro in ["prover_write_micro", "prover_read_pc_micro"] {
+                    let high = stack.move_var_sub_n(stackvars[micro], 0);
+                    let zero = stack.number(0);
+                    stack.equals(high, true, zero, true);
+                }
                 // EMU-003: nothing is ever written at step 0 (the initial state), and the
                 // emulator reports unused reads with LAST_STEP_INIT, so a read last_step of 0
                 // is always a lie. No challenge leaf can prove it, so reject it here: every
