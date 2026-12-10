@@ -91,14 +91,6 @@ pub const ADDRESSES_SECTIONS_CHALLENGE: [(&str, usize); 5] = [
     ("prover_mem_witness", 1),
     ("prover_read_pc_address", 4),
 ];
-pub const ROM_CHALLENGE: [(&str, usize); 6] = [
-    ("prover_read_1_address", 4),
-    ("prover_read_1_value", 4),
-    ("prover_read_1_last_step", 8),
-    ("prover_read_2_address", 4),
-    ("prover_read_2_value", 4),
-    ("prover_read_2_last_step", 8),
-];
 pub const INITIALIZED_CHALLENGE: [(&str, usize); 7] = [
     ("prover_read_1_address", 4),
     ("prover_read_1_value", 4),
@@ -171,7 +163,9 @@ pub const EQUIVOCATION_RESIGN_CHALLENGE2: [(&str, usize); 3] = [
     ("prover_write_step_tk2", 8),
 ];
 
-pub const CHALLENGES: [(&str, &'static [(&str, usize)]); 14] = [
+// There is no "rom" challenge: read-only data (e.g. `.rodata`) is covered by the "initialized"
+// chunk leaves (EMU-014).
+pub const CHALLENGES: [(&str, &'static [(&str, usize)]); 13] = [
     ("entry_point", &ENTRY_POINT_CHALLENGE),
     ("program_counter", &PROGRAM_COUNTER_CHALLENGE),
     ("halt", &HALT_CHALLENGE),
@@ -180,7 +174,6 @@ pub const CHALLENGES: [(&str, &'static [(&str, usize)]); 14] = [
     ("addresses_sections", &ADDRESSES_SECTIONS_CHALLENGE),
     ("input", &INPUT_CHALLENGE),
     ("opcode", &OPCODE_CHALLENGE),
-    ("rom", &ROM_CHALLENGE),
     ("initialized", &INITIALIZED_CHALLENGE),
     ("uninitialized", &UNINITIALIZED_CHALLENGE),
     ("future_read", &FUTURE_READ_CHALLENGE),
@@ -232,8 +225,6 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
 
     let mut challenge_leaf_script = vec![];
 
-    let mut challenge_current_leaf = 0;
-
     let nary_def = program_definitions.nary_def();
     let rounds = nary_def.total_rounds();
     let nary = nary_def.nary;
@@ -276,7 +267,7 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                 context.globals.set_var(
                     id,
                     &format!("challenge_leaf_start_{}", challenge_name),
-                    VariableTypes::Number(challenge_current_leaf),
+                    VariableTypes::Number(challenge_leaf_script.len() as u32),
                 )?;
 
                 match *challenge_name {
@@ -296,7 +287,6 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                             )?;
                             challenge_leaf_script.push(winternitz_check);
                         }
-                        challenge_current_leaf += chunks.len() as u32;
                     }
                     "input" => {
                         let base_addr = program
@@ -356,7 +346,6 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                                             address,
                                         )?);
                                     }
-                                    challenge_current_leaf += *words as u32;
                                 }
 
                                 ProgramInputType::ProverPrev(words, offset) => {
@@ -406,7 +395,6 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                                             address,
                                         )?);
                                     }
-                                    challenge_current_leaf += *words as u32;
                                 }
                                 ProgramInputType::Const(words, offset) => {
                                     for j in *offset..*offset + *words {
@@ -422,33 +410,8 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                                             &word,
                                         )?);
                                     }
-                                    challenge_current_leaf += *words as u32;
                                 }
                             }
-                        }
-                    }
-                    "rom" => {
-                        if let Some(rodata) = program.find_section_by_name(".rodata") {
-                            let rodata_words = rodata.data.len() as u32;
-                            let base_addr = rodata.start;
-                            let step = 4; //TODO: make this configurable
-                            for i in (0..rodata_words).step_by(step) {
-                                let address = base_addr + i;
-                                let value = program.read_mem(address, false)?;
-                                let mut scripts = vec![reverse_script.clone()];
-                                stack = StackTracker::new();
-                                rom_challenge(&mut stack, address, value);
-                                scripts.push(stack.get_script());
-                                let winternitz_check = scripts::verify_winternitz_signatures_aux(
-                                    aggregated,
-                                    &names_and_keys,
-                                    sign_mode,
-                                    true,
-                                    Some(scripts),
-                                )?;
-                                challenge_leaf_script.push(winternitz_check);
-                            }
-                            challenge_current_leaf += rodata_words / step as u32 + 1;
                         }
                     }
                     "initialized" => {
@@ -475,7 +438,6 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                             )?;
                             challenge_leaf_script.push(winternitz_check);
                         }
-                        challenge_current_leaf += chunks.len() as u32;
                     }
                     "equivocation_resign" => {
                         for kind in [EquivocationKind::StepHash, EquivocationKind::NextHash] {
@@ -521,14 +483,11 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                                             Some(scripts),
                                         )?;
                                     challenge_leaf_script.push(winternitz_check);
-
-                                    challenge_current_leaf += 1;
                                 }
                             }
                         }
                     }
                     _ => {
-                        challenge_current_leaf += 1;
                         let mut scripts = vec![reverse_script.clone()];
                         stack = StackTracker::new();
 
@@ -635,7 +594,7 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                 context.globals.set_var(
                     id,
                     &format!("challenge_leaf_start_{}", challenge_name),
-                    VariableTypes::Number(challenge_current_leaf),
+                    VariableTypes::Number(challenge_leaf_script.len() as u32),
                 )?;
 
                 match *challenge_name {
@@ -687,14 +646,11 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                                             Some(scripts),
                                         )?;
                                     challenge_leaf_script.push(winternitz_check);
-
-                                    challenge_current_leaf += 1;
                                 }
                             }
                         }
                     }
                     _ => {
-                        challenge_current_leaf += 1;
                         let mut scripts = vec![reverse_script.clone()];
                         stack = StackTracker::new();
                         match *challenge_name {
@@ -936,21 +892,6 @@ pub fn get_challenge_leaf<BC: BitcoinCoordinatorApi>(
         } => {
             name = "addresses_sections";
             info!("Verifier chose {name} challenge");
-        }
-        ChallengeType::RomData {
-            prover_read_1: _,
-            prover_read_2: _,
-            address,
-            input_for_address: _,
-        } => {
-            name = "rom";
-            info!("Verifier chose {name} challenge");
-
-            let base_addr = program
-                .find_section_by_name(".rodata")
-                .ok_or_else(|| BitVMXError::SectionNotFound(".rodata".to_string()))?
-                .start;
-            dynamic_offset = address - base_addr;
         }
         ChallengeType::InitializedData {
             prover_read_1: _,
