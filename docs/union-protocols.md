@@ -140,6 +140,14 @@ witness and requires the operator to cosign the same value. Setup already genera
 separate WT and OP cosigning keys for its eight 4-byte words; these word signatures
 also supply the pegout ID input to the dispute resolution protocol.
 
+`WT_INIT_CHALLENGE_TX` output 0 uses the dispute aggregated key as its internal key, and its key path is
+never signed. Its cosign leaf is `<aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key>
+OP_CHECKSIGVERIFY <Winternitz checks>`, and its timelock leaf is `<csv> OP_CSV OP_DROP <aggregated_key>
+OP_CHECKSIGVERIFY <watchtower_dispute_key> OP_CHECKSIG`. During setup the committee presigns, with MuSig2,
+the cosign leaf only for `OP_COSIGN_TX` and the timelock leaf only for `OP_NO_COSIGN_TX`. At dispatch the
+operator or the watchtower adds its dispute-key signature over the same sighash; the aggregated signature
+goes last in the witness because the leaf checks it first.
+
 ### Transaction markers and owner notifications
 
 The transactions included in the [Merkle commitment](#transaction-commitment-and-l2-message)

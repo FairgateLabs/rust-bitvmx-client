@@ -61,6 +61,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   examples, and a unit test pins it.
 
 ### Changed
+- `WT_INIT_CHALLENGE_TX` output 0 is bound to its presigned spenders. Its internal key is now the
+  dispute aggregated key and its key path is never signed. The cosign leaf is
+  `<aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIGVERIFY <Winternitz checks>`,
+  presigned with MuSig2 only for `OP_COSIGN_TX`. The timelock leaf is
+  `<csv> OP_CSV OP_DROP <aggregated_key> OP_CHECKSIGVERIFY <watchtower_dispute_key> OP_CHECKSIG`,
+  presigned only for `OP_NO_COSIGN_TX`. The operator or the watchtower adds its own signature when
+  dispatching. The output changes, so the txids of `WT_INIT_CHALLENGE_TX`, `OP_COSIGN_TX`,
+  `OP_NO_COSIGN_TX`, `WT_COSIGN_DISABLER_TX` and their descendants change, and committees set up
+  before this change are incompatible.
 - `ACCEPT_PEGIN_TX` user-take enabler (output 1) leaves, in committee order: an operator's leaf is
   `<take_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`, and a watchtower's
   leaf is a single `OP_RETURN`, so leaf index still equals member index. Setup presigns, with MuSig2,

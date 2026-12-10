@@ -5,7 +5,7 @@ use bitcoin::{
     sighash::{Prevouts, SighashCache, TapSighashType},
     taproot::{LeafVersion, TapLeafHash},
     transaction::Version,
-    Amount, Transaction, TxIn, TxOut,
+    Amount, Sequence, Transaction, TxIn, TxOut,
 };
 use bitcoin_scriptexec::{Exec, ExecCtx, ExecutionResult, Options, TxTemplate};
 use key_manager::winternitz::{
@@ -100,14 +100,28 @@ fn execute(script: &ProtocolScript, args: InputArgs, leaf: Option<u32>) -> Execu
 // so the last signer ends on top of the stack.
 fn execute_signed(
     script: &ProtocolScript,
+    args: InputArgs,
+    signers: &[Keypair],
+    leaf: Option<u32>,
+) -> ExecutionResult {
+    execute_signed_with_sequence(script, args, signers, leaf, Sequence::MAX)
+}
+
+// Same as `execute_signed`, with the input sequence that OP_CSV checks.
+fn execute_signed_with_sequence(
+    script: &ProtocolScript,
     mut args: InputArgs,
     signers: &[Keypair],
     leaf: Option<u32>,
+    sequence: Sequence,
 ) -> ExecutionResult {
     let tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn::default()],
+        input: vec![TxIn {
+            sequence,
+            ..TxIn::default()
+        }],
         output: vec![TxOut {
             value: Amount::from_sat(1_000),
             script_pubkey: ScriptBuf::new(),
@@ -207,9 +221,10 @@ fn wt_init_challenge_binds_the_cosigned_pegout_to_the_operator_slot_key() {
 #[test]
 fn op_cosign_requires_the_same_pegout_as_the_watchtower() {
     let keys = CosignKeys::new();
+    let committee = keypair(2);
     let script = cosign_script(
+        &PublicKey::new(committee.public_key()),
         &dispute_key(),
-        SignMode::Single,
         0,
         &keys.op_cosign_slot,
         &keys.wt_slot,
@@ -235,7 +250,7 @@ fn op_cosign_requires_the_same_pegout_as_the_watchtower() {
         }
         push_signature(&mut args, &keys.wt_slot, &slot);
         push_signature(&mut args, &keys.op_cosign_slot, &slot);
-        execute(&script, args, None)
+        execute_signed(&script, args, &[dispute_keypair(), committee], None)
     };
 
     let result = run(&pegout, &pegout);
@@ -248,6 +263,132 @@ fn op_cosign_requires_the_same_pegout_as_the_watchtower() {
             "OP cosigned a different pegout word {word}"
         );
     }
+}
+
+// Witness for the cosign leaf with matching values, signed by `signers` in order
+fn run_cosign_leaf(
+    script: &ProtocolScript,
+    keys: &CosignKeys,
+    signers: &[Keypair],
+) -> ExecutionResult {
+    let slot = 0x1234u32.to_be_bytes();
+    let pegout: Vec<u8> = (0..32).collect();
+    let mut args = InputArgs::new_taproot_script_args(0);
+    for word in (0..PEGOUT_ID_KEY_WORDS).rev() {
+        let value = &pegout[word * 4..word * 4 + 4];
+        push_signature(&mut args, &keys.wt_pegout[word], value);
+        push_signature(&mut args, &keys.op_cosign_pegout[word], value);
+    }
+    push_signature(&mut args, &keys.wt_slot, &slot);
+    push_signature(&mut args, &keys.op_cosign_slot, &slot);
+    execute_signed(script, args, signers, None)
+}
+
+#[test]
+fn op_cosign_requires_the_committee_and_the_operator() {
+    let keys = CosignKeys::new();
+    let committee = keypair(2);
+    let operator = dispute_keypair();
+    let other_operator = keypair(4);
+    let script = cosign_script(
+        &PublicKey::new(committee.public_key()),
+        &PublicKey::new(operator.public_key()),
+        0,
+        &keys.op_cosign_slot,
+        &keys.wt_slot,
+        &keys.op_cosign_pegout.iter().collect(),
+        &keys.wt_pegout.iter().collect(),
+    )
+    .unwrap();
+
+    // Layout the contracts must reproduce:
+    // OP_PUSHBYTES_32 <aggregated x-only> OP_CHECKSIGVERIFY OP_PUSHBYTES_32 <operator x-only> OP_CHECKSIGVERIFY ...
+    let expected_prefix = [
+        &[0x20][..],
+        &committee.x_only_public_key().0.serialize(),
+        &[0xad, 0x20],
+        &operator.x_only_public_key().0.serialize(),
+        &[0xad],
+    ]
+    .concat();
+    assert!(script
+        .get_script()
+        .as_bytes()
+        .starts_with(expected_prefix.as_slice()));
+
+    let result = run_cosign_leaf(&script, &keys, &[operator, committee]);
+    assert!(result.success, "{result:?}");
+    // Every member holds the aggregated signature after setup
+    assert!(
+        !run_cosign_leaf(&script, &keys, &[committee]).success,
+        "committee signature alone"
+    );
+    assert!(
+        !run_cosign_leaf(&script, &keys, &[operator]).success,
+        "operator signature alone"
+    );
+    assert!(
+        !run_cosign_leaf(&script, &keys, &[other_operator, committee]).success,
+        "another operator"
+    );
+    assert!(
+        !run_cosign_leaf(&script, &keys, &[committee, operator]).success,
+        "signatures swapped"
+    );
+}
+
+#[test]
+fn op_no_cosign_requires_the_committee_and_the_watchtower() {
+    let committee = keypair(2);
+    let watchtower = keypair(3);
+    let other_watchtower = keypair(4);
+    let blocks = 10u16;
+    let script = op_no_cosign_timelock_script(
+        blocks,
+        &PublicKey::new(committee.public_key()),
+        &PublicKey::new(watchtower.public_key()),
+    );
+
+    // <blocks> OP_CSV OP_DROP <aggregated> OP_CHECKSIGVERIFY <watchtower> OP_CHECKSIG
+    let expected = [
+        &[0x5a, 0xb2, 0x75, 0x20][..],
+        &committee.x_only_public_key().0.serialize(),
+        &[0xad, 0x20],
+        &watchtower.x_only_public_key().0.serialize(),
+        &[0xac],
+    ]
+    .concat();
+    assert_eq!(script.get_script().as_bytes(), expected.as_slice());
+
+    let run = |signers: &[Keypair], sequence: u32| {
+        execute_signed_with_sequence(
+            &script,
+            InputArgs::new_taproot_script_args(1),
+            signers,
+            None,
+            Sequence::from_consensus(sequence),
+        )
+    };
+
+    let result = run(&[watchtower, committee], blocks as u32);
+    assert!(result.success, "{result:?}");
+    assert!(
+        !run(&[watchtower, committee], blocks as u32 - 1).success,
+        "timelock not enforced"
+    );
+    assert!(!run(&[committee], blocks as u32).success, "committee alone");
+    assert!(
+        !run(&[watchtower], blocks as u32).success,
+        "watchtower alone"
+    );
+    assert!(
+        !run(&[other_watchtower, committee], blocks as u32).success,
+        "another watchtower"
+    );
+    assert!(
+        !run(&[committee, watchtower], blocks as u32).success,
+        "signatures swapped"
+    );
 }
 
 #[test]
