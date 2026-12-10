@@ -11,7 +11,7 @@ use bitcoin_scriptexec::{Exec, ExecCtx, ExecutionResult, Options, TxTemplate};
 use key_manager::winternitz::{
     checksum_length, message_digits_length, to_checksummed_message, Winternitz, WinternitzType,
 };
-use protocol_builder::types::input::InputArgs;
+use protocol_builder::{scripts::build_taproot_spend_info, types::input::InputArgs};
 
 struct CosignKeys {
     op_slot: WinternitzPublicKey,
@@ -58,7 +58,7 @@ fn dispute_key() -> PublicKey {
 }
 
 fn dispute_keypair() -> Keypair {
-    Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[1; 32]).unwrap())
+    keypair(1)
 }
 
 fn push_signature(args: &mut InputArgs, key: &WinternitzPublicKey, message: &[u8]) {
@@ -83,9 +83,27 @@ fn push_signature(args: &mut InputArgs, key: &WinternitzPublicKey, message: &[u8
     ));
 }
 
+fn keypair(secret: u8) -> Keypair {
+    Keypair::from_secret_key(
+        &Secp256k1::new(),
+        &SecretKey::from_slice(&[secret; 32]).unwrap(),
+    )
+}
+
 // Execute the complete tapscript, including a real Schnorr signature and the
 // optional leaf assertion used by WT_START_ENABLER_TX.
-fn execute(script: &ProtocolScript, mut args: InputArgs, leaf: Option<u32>) -> ExecutionResult {
+fn execute(script: &ProtocolScript, args: InputArgs, leaf: Option<u32>) -> ExecutionResult {
+    execute_signed(script, args, &[dispute_keypair()], leaf)
+}
+
+// Same as `execute`, pushing one real Schnorr signature per signer, in order,
+// so the last signer ends on top of the stack.
+fn execute_signed(
+    script: &ProtocolScript,
+    mut args: InputArgs,
+    signers: &[Keypair],
+    leaf: Option<u32>,
+) -> ExecutionResult {
     let tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -108,13 +126,14 @@ fn execute(script: &ProtocolScript, mut args: InputArgs, leaf: Option<u32>) -> E
             TapSighashType::All,
         )
         .unwrap();
-    let signature =
-        Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from(sighash), &dispute_keypair());
-    args.push_taproot_signature(bitcoin::taproot::Signature {
-        signature,
-        sighash_type: TapSighashType::All,
-    })
-    .unwrap();
+    for signer in signers {
+        let signature = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from(sighash), signer);
+        args.push_taproot_signature(bitcoin::taproot::Signature {
+            signature,
+            sighash_type: TapSighashType::All,
+        })
+        .unwrap();
+    }
     if let Some(leaf) = leaf {
         args.push_slice(&bitcoin_scriptexec::scriptint_vec(leaf as i64));
     }
@@ -228,5 +247,95 @@ fn op_cosign_requires_the_same_pegout_as_the_watchtower() {
             !run(&different, &pegout).success,
             "OP cosigned a different pegout word {word}"
         );
+    }
+}
+
+#[test]
+fn cancel_take0_requires_the_committee_and_the_leaf_operator() {
+    let committee = keypair(2);
+    let operator = keypair(3);
+    let other_operator = keypair(4);
+    let script = cancel_take0_script(
+        &PublicKey::new(committee.public_key()),
+        &PublicKey::new(operator.public_key()),
+    )
+    .unwrap();
+
+    // Layout the contracts must reproduce:
+    // OP_PUSHBYTES_32 <aggregated x-only> OP_CHECKSIGVERIFY OP_PUSHBYTES_32 <operator x-only> OP_CHECKSIG
+    let expected = [
+        &[0x20][..],
+        &committee.x_only_public_key().0.serialize(),
+        &[0xad, 0x20],
+        &operator.x_only_public_key().0.serialize(),
+        &[0xac],
+    ]
+    .concat();
+    assert_eq!(script.get_script().as_bytes(), expected.as_slice());
+
+    let run = |signers: &[Keypair]| {
+        execute_signed(
+            &script,
+            InputArgs::new_taproot_script_args(0),
+            signers,
+            None,
+        )
+    };
+
+    let result = run(&[operator, committee]);
+    assert!(result.success, "{result:?}");
+    // Every member holds the aggregated signature after setup
+    assert!(!run(&[committee]).success, "committee signature alone");
+    assert!(
+        !run(&[other_operator, committee]).success,
+        "another operator"
+    );
+    assert!(!run(&[operator]).success, "operator signature alone");
+    assert!(!run(&[committee, operator]).success, "signatures swapped");
+}
+
+#[test]
+fn op_return_leaf_is_unspendable() {
+    let leaf = op_return_leaf();
+    assert_eq!(leaf.get_script().as_bytes(), &[0x6a]);
+    assert!(leaf.skip_signing());
+
+    let result = execute_signed(
+        &leaf,
+        InputArgs::new_taproot_script_args(0),
+        &[dispute_keypair()],
+        None,
+    );
+    assert!(!result.success);
+}
+
+#[test]
+fn operator_leaves_stay_spendable_next_to_repeated_op_returns() {
+    // Committee [operator, watchtower, watchtower, operator]: both watchtowers get the same leaf
+    let secp = Secp256k1::new();
+    let aggregated = PublicKey::new(keypair(2).public_key());
+    let operator_leaf = |secret| {
+        cancel_take0_script(&aggregated, &PublicKey::new(keypair(secret).public_key())).unwrap()
+    };
+    let leaves = vec![
+        operator_leaf(3),
+        op_return_leaf(),
+        op_return_leaf(),
+        operator_leaf(4),
+    ];
+
+    let spend_info =
+        build_taproot_spend_info(&secp, &XOnlyPublicKey::from(aggregated), &leaves).unwrap();
+
+    for leaf in [&leaves[0], &leaves[3]] {
+        let script = leaf.get_script().clone();
+        let control_block = spend_info
+            .control_block(&(script.clone(), LeafVersion::TapScript))
+            .unwrap();
+        assert!(control_block.verify_taproot_commitment(
+            &secp,
+            spend_info.output_key().to_x_only_public_key(),
+            &script
+        ));
     }
 }

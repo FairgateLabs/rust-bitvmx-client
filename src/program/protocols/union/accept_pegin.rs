@@ -14,6 +14,7 @@ use crate::{
                     get_dispute_core_pid, get_operator_output_type, indexed_name,
                     send_dispute_tx_notification, InputSigningInfo,
                 },
+                scripts::{cancel_take0_script, op_return_leaf},
                 types::{
                     dust_value, enabler_value, Committee, DisputeTxType, PacketSettings,
                     PegInAccepted, PegInRequest, UnionSPVNotification, UnionTxType,
@@ -29,7 +30,7 @@ use crate::{
     spv_proof::get_spv_proof,
     types::{OutgoingBitVMXApiMessages, ProgramContext, PROGRAM_TYPE_DISPUTE_CORE},
 };
-use bitcoin::{hex::FromHex, PublicKey, Transaction, Txid};
+use bitcoin::{hex::FromHex, taproot, PublicKey, Transaction, Txid};
 use bitcoin_coordinator::TransactionStatus;
 use key_manager::key_type::BitcoinKeyType;
 use protocol_builder::{
@@ -38,7 +39,7 @@ use protocol_builder::{
     scripts::{op_return_script, timelock, verify_signature, ProtocolScript, SignMode},
     types::{
         connection::{InputSpec, OutputSpec},
-        input::{SighashType, SpendMode},
+        input::{InputArgs, SighashType, SpendMode},
         output::{MessageId, SpeedupData},
         OutputType, Utxo,
     },
@@ -178,11 +179,17 @@ impl ProtocolHandler for AcceptPegInProtocol {
         let mut take0_scripts = vec![];
         let members = self.committee(context, pegin_request.committee_id)?.members;
 
-        for (i, member) in members.iter().enumerate() {
-            take0_scripts.push(verify_signature(
-                &member.dispute_key,
-                self.get_sign_mode(i),
-            )?)
+        // One leaf per member, so leaf index equals member index. Only operators can spend
+        // their leaf, and only through their own CANCEL_TAKE0_TX. Watchtowers get an OP_RETURN.
+        for member in members.iter() {
+            if member.role == ParticipantRole::Prover {
+                take0_scripts.push(cancel_take0_script(
+                    take_aggregated_key,
+                    &member.dispute_key,
+                )?)
+            } else {
+                take0_scripts.push(op_return_leaf())
+            }
         }
 
         // Etake0
@@ -200,12 +207,17 @@ impl ProtocolHandler for AcceptPegInProtocol {
 
             let cancel_name = &indexed_name(CANCEL_TAKE0_TX, op_index);
 
+            // Only the operator's own leaf is presigned for its CANCEL_TAKE0_TX, so no
+            // operator can complete another operator's transaction through its leaf.
             protocol.add_connection(
                 "cancel_take0_conn",
                 ACCEPT_PEGIN_TX,
                 OutputSpec::Last,
                 cancel_name,
-                InputSpec::Auto(SighashType::taproot_all(), SpendMode::ScriptsOnly),
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::Script { leaf: op_index },
+                ),
                 None,
                 None,
             )?;
@@ -788,18 +800,35 @@ impl AcceptPegInProtocol {
         );
 
         let mut protocol: Protocol = self.load_protocol()?;
+        let leaf = self.ctx.my_idx;
+        let missing_signature = || BitVMXError::MissingInputSignature {
+            tx_name: name.to_string(),
+            input_index: 0,
+            script_index: Some(leaf),
+        };
 
-        let args = collect_input_signatures(
-            &mut protocol,
-            name,
-            &vec![InputSigningInfo::ScriptSpend {
-                input_index: 0,
-                script_index: self.ctx.my_idx,
-                winternitz_data: None,
-            }],
-        )?;
+        // Committee signature for the take aggregated key, presigned during setup
+        let aggregated_signature = protocol
+            .input_taproot_script_spend_signature(name, 0, leaf)?
+            .ok_or_else(missing_signature)?;
 
-        let tx = protocol.transaction_to_send(name, &args)?;
+        // Operator signature, made now over the same sighash
+        let sighash = protocol
+            .get_hashed_message(name, 0, leaf as u32)?
+            .ok_or_else(missing_signature)?;
+        let operator_signature = context
+            .key_manager
+            .sign_schnorr_message(&sighash, &self.my_dispute_key(context)?)?;
+
+        // The aggregated signature goes last: it is checked first by the leaf script
+        let mut args = InputArgs::new_taproot_script_args(leaf);
+        args.push_taproot_signature(taproot::Signature {
+            signature: operator_signature,
+            sighash_type: aggregated_signature.sighash_type,
+        })?;
+        args.push_taproot_signature(aggregated_signature)?;
+
+        let tx = protocol.transaction_to_send(name, &[args])?;
         let txid = tx.compute_txid();
 
         let speedup_key = self.my_speedup_key(context)?;
@@ -983,14 +1012,6 @@ impl AcceptPegInProtocol {
         {
             Some(var) => Ok(Some(var.number()?)),
             None => Ok(None),
-        }
-    }
-
-    fn get_sign_mode(&self, index: usize) -> SignMode {
-        if index == self.ctx.my_idx {
-            SignMode::Single
-        } else {
-            SignMode::Skip
         }
     }
 

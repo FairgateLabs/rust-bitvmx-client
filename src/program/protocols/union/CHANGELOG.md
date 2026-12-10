@@ -61,6 +61,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   examples, and a unit test pins it.
 
 ### Changed
+- `ACCEPT_PEGIN_TX` user-take enabler (output 1) leaves, in committee order: an operator's leaf is
+  `<take_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`, and a watchtower's
+  leaf is a single `OP_RETURN`, so leaf index still equals member index. Setup presigns, with MuSig2,
+  only the operator's own leaf of each `CANCEL_TAKE0_TX_<operator>`; the operator adds its signature
+  when dispatching. Watchtowers can no longer spend the enabler, and an operator can spend it only
+  through its own `CANCEL_TAKE0_TX`. The enabler script changes, so the contracts must build the
+  same leaves (CON-06, union-bridge-contracts#196).
 - `verifiers/generic-verifier.elf`, the verifier that Union DRPs run, uses the RISC Zero 3.1.0 groth16 constants
   (GHSA-g6qg-9j8p-7j87) and accepts only proofs made with RISC Zero 3.1.0. `verifiers/union-verifier.yaml` follows
   the 72-byte check fork journal: a 32-byte operator take key, and the key parity, accepted flag, journal version and
