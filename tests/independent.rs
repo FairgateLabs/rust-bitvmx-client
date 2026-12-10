@@ -852,6 +852,118 @@ fn challenge_input_verifier() -> Result<()> {
     test_challenge(ForcedChallenges::Input(Verifier))
 }
 
+/// EMU-013: add-test input `a = 0xff, b = 1, c = 0x100` as little-endian words. The program only
+/// accepts it when it reads the words little-endian, and no word is a palindrome, so the `input`
+/// leaves only work if they compare the committed word in the order the program reads it
+/// (`hello_world`'s `11111111` hides the byte order).
+const EMU013_INPUT: &str = "ff0000000100000000010000";
+
+/// Step 16 of add-test reads input word 0 (address 0xaa000000, the 4 bytes `ff 00 00 00`, read
+/// as 0x000000ff) in `read_2`. The fail config replaces that read with its byte-swapped value.
+fn emu013_byte_swapped_read() -> FailConfiguration {
+    FailConfiguration::new_fail_reads(FailReads::new(
+        None,
+        Some(&vec![
+            "16".to_string(),
+            "0xaa000000".to_string(),
+            "0xff000000".to_string(),
+            "0xaa000000".to_string(),
+            "0xffffffffffffffff".to_string(),
+        ]),
+    ))
+}
+
+/// `lying = Prover`: the prover commits the byte-swapped read of input word 0. The verifier's
+/// `input` challenge must refute it, so the verifier wins.
+/// `lying = Verifier`: the prover is honest, the verifier's emulator sees the byte-swapped read
+/// and forces the `input` challenge on it. The leaf must reject it, so the prover wins.
+fn emu013_challenge_input(
+    lying: ParticipantRole,
+    program: &str,
+    inputs: Vec<InputType>,
+) -> Result<()> {
+    let main = match lying {
+        Prover => ConfigResult {
+            fail_config_prover: Some(emu013_byte_swapped_read()),
+            fail_config_verifier: None,
+            force_challenge: ForceChallenge::No,
+            force_condition: ForceCondition::ValidInputWrongStepOrHash,
+        },
+        Verifier => ConfigResult {
+            fail_config_prover: None,
+            fail_config_verifier: Some(emu013_byte_swapped_read()),
+            force_challenge: ForceChallenge::InputData,
+            force_condition: ForceCondition::ValidInputWrongStepOrHash,
+        },
+    };
+    let fail_config = ForceFailConfiguration {
+        prover_force_second_nary: false,
+        fail_input_tx: None,
+        main,
+        read: ConfigResult::default(),
+    };
+    let winner = lying.opposite();
+    test_all_aux(
+        Mode::Regtest,
+        Some(program.to_string()),
+        inputs,
+        Some(ForcedChallenges::Personalized(fail_config)),
+        Some(winner),
+    )
+}
+
+/// EMU-013, prover input word: a byte-swapped lie about the input is refuted.
+#[ignore]
+#[test]
+fn challenge_input_byte_order_prover() -> Result<()> {
+    emu013_challenge_input(
+        Prover,
+        "./verifiers/add-test.yaml",
+        vec![InputType::Participant(EMU013_INPUT.to_string(), 0, Prover)],
+    )
+}
+
+/// EMU-013, prover input word: the verifier can't win the `input` challenge against an honest
+/// prover.
+#[ignore]
+#[test]
+fn challenge_input_byte_order_verifier() -> Result<()> {
+    emu013_challenge_input(
+        Verifier,
+        "./verifiers/add-test.yaml",
+        vec![InputType::Participant(EMU013_INPUT.to_string(), 0, Prover)],
+    )
+}
+
+/// EMU-013, `Const` input word (words 0 and 1 are const): a byte-swapped lie is refuted.
+#[ignore]
+#[test]
+fn challenge_const_input_byte_order_prover() -> Result<()> {
+    emu013_challenge_input(
+        Prover,
+        "./verifiers/add-test-with-const-pre.yaml",
+        vec![
+            InputType::Const(EMU013_INPUT[..16].to_string(), 0),
+            InputType::Participant(EMU013_INPUT[16..].to_string(), 1, Prover),
+        ],
+    )
+}
+
+/// EMU-013, `Const` input word: the verifier can't win the `input` challenge against an honest
+/// prover.
+#[ignore]
+#[test]
+fn challenge_const_input_byte_order_verifier() -> Result<()> {
+    emu013_challenge_input(
+        Verifier,
+        "./verifiers/add-test-with-const-pre.yaml",
+        vec![
+            InputType::Const(EMU013_INPUT[..16].to_string(), 0),
+            InputType::Participant(EMU013_INPUT[16..].to_string(), 1, Prover),
+        ],
+    )
+}
+
 #[ignore]
 #[test]
 fn challenge_opcode_prover() -> Result<()> {
