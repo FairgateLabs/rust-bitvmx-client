@@ -25,7 +25,7 @@ use bitcoin_scriptexec::{Exec, ExecCtx, ExecutionResult, Options, TxTemplate};
 use bitvmx_client::program::protocols::dispute::challenge::{
     const_input_word_leaf, input_word_leaf, INPUT_CHALLENGE,
 };
-use bitvmx_cpu_definitions::{constants::LAST_STEP_INIT, trace::TraceRead};
+use bitvmx_cpu_definitions::{constants::LAST_STEP_INIT, memory::MemoryWitness, trace::TraceRead};
 use emulator::{
     executor::fetcher::execute_program, loader::program_definition::ProgramDefinition,
     ExecutionResult as EmulatorResult,
@@ -143,6 +143,7 @@ struct InputRead {
     address: u32,
     read_1: TraceRead,
     read_2: TraceRead,
+    mem_witness: MemoryWitness,
 }
 
 /// Runs `add-test.elf` on `input` and returns the program exit code and the initial reads of
@@ -193,6 +194,7 @@ fn run_program(input: &[u8]) -> (u32, u32, Vec<InputRead>) {
                     address: read.address,
                     read_1: step.read_1.clone(),
                     read_2: step.read_2.clone(),
+                    mem_witness: step.mem_witness.clone(),
                 })
                 .collect::<Vec<_>>()
         })
@@ -201,7 +203,7 @@ fn run_program(input: &[u8]) -> (u32, u32, Vec<InputRead>) {
 }
 
 /// The values the leaf's signatures commit to, in `INPUT_CHALLENGE` order (+ `prover_continue`).
-fn read_messages(read_1: &TraceRead, read_2: &TraceRead) -> Vec<Vec<u8>> {
+fn read_messages(read_1: &TraceRead, read_2: &TraceRead, witness: &MemoryWitness) -> Vec<Vec<u8>> {
     vec![
         read_1.address.to_be_bytes().to_vec(),
         read_1.value.to_be_bytes().to_vec(),
@@ -209,6 +211,7 @@ fn read_messages(read_1: &TraceRead, read_2: &TraceRead) -> Vec<Vec<u8>> {
         read_2.address.to_be_bytes().to_vec(),
         read_2.value.to_be_bytes().to_vec(),
         read_2.last_step.to_be_bytes().to_vec(),
+        vec![witness.byte()],
         vec![1], // prover_continue
     ]
 }
@@ -314,7 +317,7 @@ fn emu013_input_leaves_match_emulator_byte_order() {
         let word = INPUT[read.word * 4..read.word * 4 + 4].to_vec();
         for (case, read_1, read_2) in cases(read) {
             let mut messages = vec![word.clone()];
-            messages.extend(read_messages(&read_1, &read_2));
+            messages.extend(read_messages(&read_1, &read_2, &read.mem_witness));
             let verifier_wins = sign_and_run(&leaf, &keys, &messages);
             println!(
                 "input leaf, step {} word {} {:02x?}: {case} -> verifier_wins = {verifier_wins}",
@@ -346,7 +349,11 @@ fn emu013_const_input_leaves_match_emulator_byte_order() {
         )
         .unwrap();
         for (case, read_1, read_2) in cases(read) {
-            let verifier_wins = sign_and_run(&leaf, &keys, &read_messages(&read_1, &read_2));
+            let verifier_wins = sign_and_run(
+                &leaf,
+                &keys,
+                &read_messages(&read_1, &read_2, &read.mem_witness),
+            );
             println!(
                 "const leaf, step {} word {} {:02x?}: {case} -> verifier_wins = {verifier_wins}",
                 read.step, read.word, word

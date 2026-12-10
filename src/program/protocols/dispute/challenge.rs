@@ -73,7 +73,9 @@ pub const TRACE_HASH_ZERO_CHALLENGE: [(&str, usize); 6] = [
     ("prover_next_hash_tk", 20),
     ("prover_conflict_step_tk", 8),
 ];
-pub const INPUT_CHALLENGE: [(&str, usize); 7] = [
+// The read challenges carry the prover's memory witness: a read challenge only applies to a read
+// the witness marks as used (SCR-006).
+pub const INPUT_CHALLENGE: [(&str, usize); 8] = [
     ("prover_program_input", 4),
     ("prover_read_1_address", 4),
     ("prover_read_1_value", 4),
@@ -81,6 +83,7 @@ pub const INPUT_CHALLENGE: [(&str, usize); 7] = [
     ("prover_read_2_address", 4),
     ("prover_read_2_value", 4),
     ("prover_read_2_last_step", 8),
+    ("prover_mem_witness", 1),
 ];
 pub const OPCODE_CHALLENGE: [(&str, usize); 2] =
     [("prover_read_pc_address", 4), ("prover_read_pc_opcode", 4)];
@@ -91,7 +94,7 @@ pub const ADDRESSES_SECTIONS_CHALLENGE: [(&str, usize); 5] = [
     ("prover_mem_witness", 1),
     ("prover_read_pc_address", 4),
 ];
-pub const INITIALIZED_CHALLENGE: [(&str, usize); 7] = [
+pub const INITIALIZED_CHALLENGE: [(&str, usize); 8] = [
     ("prover_read_1_address", 4),
     ("prover_read_1_value", 4),
     ("prover_read_1_last_step", 8),
@@ -99,8 +102,9 @@ pub const INITIALIZED_CHALLENGE: [(&str, usize); 7] = [
     ("prover_read_2_value", 4),
     ("prover_read_2_last_step", 8),
     ("verifier_read_selector", 1),
+    ("prover_mem_witness", 1),
 ];
-pub const UNINITIALIZED_CHALLENGE: [(&str, usize); 7] = [
+pub const UNINITIALIZED_CHALLENGE: [(&str, usize); 8] = [
     ("prover_read_1_address", 4),
     ("prover_read_1_value", 4),
     ("prover_read_1_last_step", 8),
@@ -108,18 +112,20 @@ pub const UNINITIALIZED_CHALLENGE: [(&str, usize); 7] = [
     ("prover_read_2_value", 4),
     ("prover_read_2_last_step", 8),
     ("verifier_read_selector", 1),
+    ("prover_mem_witness", 1),
 ];
-pub const FUTURE_READ_CHALLENGE: [(&str, usize); 4] = [
+pub const FUTURE_READ_CHALLENGE: [(&str, usize); 5] = [
     ("prover_conflict_step_tk", 8),
     ("prover_read_1_last_step", 8),
     ("prover_read_2_last_step", 8),
     ("verifier_read_selector", 1),
+    ("prover_mem_witness", 1),
 ];
 pub const READ_VALUE_NARY_SEARCH_CHALLENGE: [(&str, usize); 1] =
     [("verifier_selection_bits2_1", 1)];
 
 // 2nd n-ary search challenges
-pub const READ_VALUE_CHALLENGE: [(&str, usize); 15] = [
+pub const READ_VALUE_CHALLENGE: [(&str, usize); 16] = [
     ("prover_read_1_address", 4),
     ("prover_read_1_value", 4),
     ("prover_read_1_last_step", 8),
@@ -135,6 +141,7 @@ pub const READ_VALUE_CHALLENGE: [(&str, usize); 15] = [
     ("prover_next_hash_tk2", 20),
     ("prover_write_step_tk2", 8),
     ("prover_conflict_step_tk", 8),
+    ("prover_mem_witness", 1),
 ];
 pub const CORRECT_HASH_CHALLENGE: [(&str, usize); 7] = [
     ("prover_step_hash_tk2", 20),
@@ -857,6 +864,7 @@ pub fn get_challenge_leaf<BC: BitcoinCoordinatorApi>(
             prover_read_2: _,
             address,
             input_for_address: _,
+            prover_mem_witness: _,
         } => {
             name = "input";
             info!("Verifier chose {name} challenge");
@@ -899,6 +907,7 @@ pub fn get_challenge_leaf<BC: BitcoinCoordinatorApi>(
             read_selector,
             chunk_index,
             chunk: _,
+            prover_mem_witness: _,
         } => {
             name = "initialized";
             info!("Verifier chose {name} challenge");
@@ -911,6 +920,7 @@ pub fn get_challenge_leaf<BC: BitcoinCoordinatorApi>(
             prover_read_2: _,
             read_selector,
             sections: _,
+            prover_mem_witness: _,
         } => {
             name = "uninitialized";
             info!("Verifier chose {name} challenge");
@@ -922,6 +932,7 @@ pub fn get_challenge_leaf<BC: BitcoinCoordinatorApi>(
             prover_read_step_2: _,
             read_selector,
             prover_conflict_step_tk: _,
+            prover_mem_witness: _,
         } => {
             name = "future_read";
             info!("Verifier chose {name} challenge");
@@ -997,6 +1008,7 @@ pub fn get_challenge_leaf<BC: BitcoinCoordinatorApi>(
             prover_next_hash: _,
             prover_write_step_tk: _,
             prover_conflict_step_tk: _,
+            prover_mem_witness: _,
         } => {
             name = "read_value";
             info!("Verifier chose {name} challenge");
