@@ -5,6 +5,7 @@ use crate::{
     errors::BitVMXError,
     news_retry_queue::NewsRetryQueue,
     ports::bitcoin_coordinator::BitcoinCoordinatorApi,
+    program::protocols::protocol_handler::ErrorNews,
     types::{
         ErrorReportKind, NoOpReason, OutgoingBitVMXApiMessages, ResultDisposition, RetryReason,
         RSK_PEGIN_TAG,
@@ -37,8 +38,8 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         Ok(())
     }
 
-    /// Sends a transaction news from the monitor to whoever subscribed to it, read from the context: the
-    /// program for a `ProgramId`, or the API requester for a `RequestId`. Returns what to do with the reaction
+    /// Sends a transaction or spent output news from the monitor to whoever subscribed to it, read from the context:
+    /// the program for a `ProgramId`, or the API requester for a `RequestId`. Returns what to do with the reaction
     /// and the news, see `react_to_monitor_news`.
     ///
     /// `spent_vout` is set when the news comes from a SpendingUtxo subscription, and then `tx_id` is the
@@ -62,7 +63,7 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             }
         };
         debug!(
-            "Transaction Found: {:?} {:?} for context: {:?}",
+            "Transaction news: {:?} {:?} for context: {:?}",
             tx_id, tx_status, context
         );
 
@@ -101,6 +102,59 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             _ => {}
         }
         Ok(ResultDisposition::Success)
+    }
+
+    /// Sends an error news to whoever subscribed, read from the context: the program for a `ProgramId`, or an error
+    /// report for a `RequestId`, delivered to the requester. A coordinator error news was already reported to the
+    /// requester by the caller, so it gets nothing more here.
+    fn route_error_news_to_owner(
+        &mut self,
+        error_news: ErrorNews,
+        context_data: &str,
+    ) -> Result<(), BitVMXError> {
+        match Context::from_string(context_data) {
+            Ok(Context::ProgramId(program_id)) => match self.load_program(&program_id)? {
+                Some(program) => program.notify_error_news(error_news, &self.program_context),
+                None => {
+                    warn!(
+                        "route_error_news_to_owner: Program {} not found",
+                        program_id
+                    );
+                    Ok(())
+                }
+            },
+            Ok(Context::RequestId(_, _)) => {
+                let ErrorNews::Monitor(news) = &error_news else {
+                    return Ok(());
+                };
+                let kind = match (&news.target, &news.kind) {
+                    (MonitorTarget::Transaction(txid), NewsKind::UnreachableTx) => {
+                        ErrorReportKind::TransactionUnreachable { txid: *txid }
+                    }
+                    (MonitorTarget::SpendingUtxo(outpoint), NewsKind::ProbablyUnreachableUTXO) => {
+                        ErrorReportKind::UtxoProbablyUnreachable {
+                            txid: outpoint.txid,
+                            vout: outpoint.vout,
+                        }
+                    }
+                    // process_monitor_news only sends the two pairs above here.
+                    _ => return Ok(()),
+                };
+                self.reporter.coordinator_news(
+                    Some(context_data),
+                    kind,
+                    &self.program_context.broker_channel,
+                )
+            }
+            // News is only subscribed with a program or a request context.
+            _ => {
+                warn!(
+                    "Error news with an unroutable context {:?}: {:?}",
+                    context_data, error_news
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Ticks the coordinator and wallet, then processes and acknowledges one batch of pending monitor and coordinator
@@ -286,16 +340,16 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         }
     }
 
-    /// Handles a monitor news, an observation on chain: transactions go to their owner, output pattern
-    /// matches and new blocks go to L2. Returns the owner's disposition for transaction news, and `Success`
-    /// for the rest.
+    /// Handles a monitor news, an observation on chain: transaction and spent news go to their owner,
+    /// output pattern matches and new blocks go to L2. Returns the owner's disposition for the news
+    /// routed to it, and `Success` for the rest.
     fn process_monitor_news(
         &mut self,
         news: &MonitorNews,
     ) -> Result<ResultDisposition, BitVMXError> {
         match (&news.target, &news.kind) {
-            (MonitorTarget::Transaction(_), NewsKind::Transaction { txid, status, .. }) => {
-                //TODO: Handle reorg case with due_to_reorg
+            // TODO: handle due_to_reorg
+            (MonitorTarget::Transaction(txid), NewsKind::Transaction { status, .. }) => {
                 return self.route_tx_news_to_owner(
                     *txid,
                     status.clone(),
@@ -303,14 +357,19 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                     None,
                 );
             }
+            // Consumers expect the spent output's txid and vout. The status is the spender's.
+            // TODO: handle due_to_reorg
             (MonitorTarget::SpendingUtxo(outpoint), NewsKind::Transaction { status, .. }) => {
-                // Consumers expect the spent output's txid and vout. The spender comes inside the status.
                 return self.route_tx_news_to_owner(
                     outpoint.txid,
                     status.clone(),
                     news.context.clone(),
                     Some(outpoint.vout),
                 );
+            }
+            (MonitorTarget::Transaction(_), NewsKind::UnreachableTx)
+            | (MonitorTarget::SpendingUtxo(_), NewsKind::ProbablyUnreachableUTXO) => {
+                self.route_error_news_to_owner(ErrorNews::Monitor(news.clone()), &news.context)?;
             }
             (MonitorTarget::OutputPattern(filter), NewsKind::Transaction { txid, status, .. }) => {
                 if filter.tag == RSK_PEGIN_TAG {
@@ -330,23 +389,6 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                 if self.should_send_new_block_news() {
                     self.notify_l2(&OutgoingBitVMXApiMessages::NewBlock(*hash, *height))?;
                 }
-            }
-            // The transaction was mined before the first block the indexer read, and the monitor dropped the subscription.
-            (MonitorTarget::Transaction(txid), NewsKind::UnreachableTx) => {
-                // TODO: Tell the owner from the context that this transaction will never be reported.
-                warn!(
-                    "Transaction {} is unreachable, its subscription was dropped (context {})",
-                    txid, news.context
-                );
-            }
-            // The output is older than the indexed window and no spender was found. The subscription stays, so a
-            // spender found later is still reported.
-            (MonitorTarget::SpendingUtxo(outpoint), NewsKind::ProbablyUnreachableUTXO) => {
-                // TODO: Tell the owner from the context, so it decides whether to keep waiting or cancel.
-                warn!(
-                    "Spend of {} is probably unreachable, its subscription stays (context {})",
-                    outpoint, news.context
-                );
             }
             // The monitor never produces any other pair, so reaching this is a bug. Acked so it never loops.
             (target, kind) => {
@@ -402,12 +444,19 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                         wallet.cancel_tx(&wallet_tx.tx_node.tx)?;
                     }
                 }
+                // The owner goes first: if it fails the step rolls back and the news comes again, and no report was sent yet.
+                self.route_error_news_to_owner(
+                    ErrorNews::Coordinator(coordinator_news.clone()),
+                    context,
+                )?;
                 self.reporter.coordinator_news(
                     Some(context.as_str()),
                     ErrorReportKind::TransactionDispatchFailed { txid: *txid },
-                    broker_channel,
+                    &self.program_context.broker_channel,
                 )?;
             }
+            // Not sent to a program here or in MaxFeeRateReached: the txid is the speedup's own and the context is the
+            // coordinator's "RBF" or "CPFP", so no program can be correlated.
             CoordinatorNews::SpeedupDispatchError { txid, context } => {
                 error!("Speedup dispatch error: {:?} {:?}", txid, context);
                 self.reporter.coordinator_news(
@@ -418,10 +467,35 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             }
             CoordinatorNews::TransactionStuckInMempool { txid, context } => {
                 warn!("Transaction stuck in mempool: {:?} {:?}", txid, context);
+                // The owner goes first: if it fails the step rolls back and the news comes again, and no report was sent yet.
+                self.route_error_news_to_owner(
+                    ErrorNews::Coordinator(coordinator_news.clone()),
+                    context,
+                )?;
                 self.reporter.coordinator_news(
                     Some(context.as_str()),
                     ErrorReportKind::TransactionStuckInMempool { txid: *txid },
-                    broker_channel,
+                    &self.program_context.broker_channel,
+                )?;
+            }
+            // Unlike SpeedupDispatchError, the txid and context are the program's own transaction, so it goes to the owner.
+            CoordinatorNews::SpeedupFailed {
+                parent_txid,
+                parent_context,
+            } => {
+                warn!(
+                    "Speedup failed for {:?} {:?}; it stays dispatched without acceleration",
+                    parent_txid, parent_context
+                );
+                // The owner goes first: if it fails the step rolls back and the news comes again, and no report was sent yet.
+                self.route_error_news_to_owner(
+                    ErrorNews::Coordinator(coordinator_news.clone()),
+                    parent_context,
+                )?;
+                self.reporter.coordinator_news(
+                    Some(parent_context.as_str()),
+                    ErrorReportKind::SpeedupFailed { txid: *parent_txid },
+                    &self.program_context.broker_channel,
                 )?;
             }
             CoordinatorNews::MaxFeeRateReached {

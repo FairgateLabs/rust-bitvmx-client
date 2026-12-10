@@ -94,6 +94,20 @@ introduce breaking changes between versions.
   Every protocol returns `Success` for now, which keeps the previous behaviour. Choosing the right disposition
   in each protocol's `notify_news` is pending. `notify_external_news` is unchanged; whether it should also return
   a disposition is part of that pending work. The `Transaction` message to L2 is only sent on `Success`.
+- `ProtocolHandler::notify_error_news(error_news: ErrorNews, program_context)` hands a protocol the errors about its
+  transactions and outputs. It returns `Result<(), BitVMXError>`: the news is acked whatever the protocol does, and
+  only an error rolls the step back so the news comes again. The default ignores them. `ErrorNews` is one of:
+  - `Monitor(MonitorNews)`, with the txid or outpoint in `target`:
+    - `UnreachableTx`: the transaction was mined before the first block the indexer read. Its subscription was
+      dropped, so nothing more about it will come.
+    - `ProbablyUnreachableUTXO`: the node says the output is spent, but its spender is in no block the indexer holds
+      and the output is older than all of them. Either it was spent before the indexed window and the spender will
+      never be reported, or it was spent in a block the indexer has not read yet and the spender comes later through
+      `notify_news`. The subscription stays, and the protocol decides whether to keep waiting or cancel it.
+  - `Coordinator(CoordinatorNews)`: `DispatchError` or `TransactionStuckInMempool`, also sent to L2 as error reports
+    as before. `SpeedupDispatchError` and `MaxFeeRateReached` are not sent to programs, since they carry the speedup's
+    txid and the coordinator's `RBF`/`CPFP` context, not the program's. The program is notified before the error report is sent, so a failure there rolls the step back without sending the report twice.
+- `ErrorReportKind` gains `TransactionUnreachable { txid }` and `UtxoProbablyUnreachable { txid, vout }`.
 
 ## 0.8.7
 
