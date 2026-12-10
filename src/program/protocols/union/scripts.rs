@@ -98,9 +98,13 @@ pub fn init_challenge_script(
     )
 }
 
+// Cosign leaf of WT_INIT_CHALLENGE_TX output 0. The committee presigns the aggregated key
+// during setup, binding the leaf to OP_COSIGN_TX. The operator signs on demand when
+// dispatching. Witness (bottom to top): Winternitz signatures, operator signature,
+// aggregated signature.
 pub fn cosign_script(
+    aggregated_key: &PublicKey,
     op_dispute_key: &PublicKey,
-    sign_mode: SignMode,
     op_index: usize,
     op_cosign_slot_id_pubkey: &WinternitzPublicKey,
     wt_cosign_slot_id_pubkey: &WinternitzPublicKey,
@@ -142,13 +146,73 @@ pub fn cosign_script(
         ));
     }
 
-    verify_winternitz_signatures_aux::<String>(
-        op_dispute_key,
-        &keys,
-        sign_mode,
-        true,
-        Some(validate_cosign),
+    // Same body as verify_winternitz_signatures_aux with keep_message, preceded by the
+    // aggregated key check.
+    let script = script!(
+        { XOnlyPublicKey::from(*aggregated_key).serialize().to_vec() }
+        OP_CHECKSIGVERIFY
+
+        { XOnlyPublicKey::from(*op_dispute_key).serialize().to_vec() }
+        OP_CHECKSIGVERIFY
+
+        for (_, key) in &keys {
+            { ots_checksig(key, true)? }
+        }
+        for (_, key) in &keys {
+            for _ in 0..key.message_size()? {
+                OP_FROMALTSTACK
+            }
+        }
+        { validate_cosign }
+        OP_PUSHNUM_1
     )
+    .compile();
+
+    let mut protocol_script = ProtocolScript::new(script, aggregated_key, SignMode::Aggregate);
+    for (i, (name, key)) in keys.iter().enumerate() {
+        protocol_script.add_key(
+            name,
+            key.derivation_index()?,
+            KeyType::winternitz(key)?,
+            i as u32,
+        )?;
+    }
+
+    protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
+    protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
+    for (_, key) in &keys {
+        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key));
+    }
+
+    Ok(protocol_script)
+}
+
+// Timelock leaf of WT_INIT_CHALLENGE_TX output 0. The committee presigns the aggregated
+// key during setup, binding the leaf to OP_NO_COSIGN_TX. The watchtower signs on demand
+// when dispatching. Witness: [watchtower signature, aggregated signature].
+pub fn op_no_cosign_timelock_script(
+    blocks: u16,
+    aggregated_key: &PublicKey,
+    wt_dispute_key: &PublicKey,
+) -> ProtocolScript {
+    let script = script!(
+        { blocks as u32 }
+        OP_CSV
+        OP_DROP
+
+        { XOnlyPublicKey::from(*aggregated_key).serialize().to_vec() }
+        OP_CHECKSIGVERIFY
+
+        { XOnlyPublicKey::from(*wt_dispute_key).serialize().to_vec() }
+        OP_CHECKSIG
+    )
+    .compile();
+
+    let mut protocol_script = ProtocolScript::new(script, aggregated_key, SignMode::Aggregate);
+    protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
+    protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
+
+    protocol_script
 }
 
 fn get_stack_equality_script(words: u32) -> ScriptBuf {

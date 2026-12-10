@@ -932,8 +932,8 @@ impl DisputeCoreProtocol {
 
             let op_cosign_slot_key = keys[op_index].get_winternitz(OP_COSIGN_SLOT_KEY)?;
             let cosign_script = scripts::cosign_script(
+                &committee.dispute_aggregated_key,
                 op_dispute_key,
-                self.get_sign_mode(op_index),
                 op_index,
                 op_cosign_slot_key,
                 wt_cosign_slot_key,
@@ -944,15 +944,18 @@ impl DisputeCoreProtocol {
             let verify_dispute_aggregated =
                 verify_signature(&committee.dispute_aggregated_key, SignMode::Aggregate)?;
 
-            let op_no_cosign_timelock_script = timelock(
+            let op_no_cosign_timelock_script = scripts::op_no_cosign_timelock_script(
                 settings.op_no_cosign_timelock,
+                &committee.dispute_aggregated_key,
                 &wt_dispute_key,
-                self.get_sign_mode(data.member_index),
             );
 
+            // The internal key is the dispute aggregated key and its key path is intentionally
+            // never signed: every spender below uses a script path, whose leaf the committee
+            // presigns for exactly one transaction.
             let init_challenge_output = OutputType::taproot(
                 AmountType::Auto,
-                op_dispute_key,
+                &committee.dispute_aggregated_key,
                 &vec![
                     cosign_script,
                     op_no_cosign_timelock_script,
@@ -2772,30 +2775,39 @@ impl DisputeCoreProtocol {
         }
     }
 
-    fn op_no_cosign_tx(
+    // Input 0 spends the WT_INIT_CHALLENGE timelock leaf: the committee signature presigned
+    // during setup plus the watchtower signature made now. Input 1 (the claim gate stopper)
+    // comes from the presigned signatures.
+    fn op_no_cosign_tx<BC: BitcoinCoordinatorApi>(
         &self,
         name: &str,
+        context: &ProgramContext<BC>,
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {
         info!(id = self.ctx.my_idx, "Loading {} for DisputeCore", name);
 
         let mut protocol = self.load_protocol()?;
+        let (wt_index, _) = extract_double_index(name)?;
+        let dispatcher_dispute_key = self.dispatcher_dispute_key(context, wt_index, name)?;
 
-        let args = collect_input_signatures(
+        let mut args = collect_input_signatures(
             &mut protocol,
             name,
-            &vec![
-                InputSigningInfo::ScriptSpend {
-                    input_index: 0,
-                    script_index: WT_INIT_CHALLENGE_TX_TIMELOCK_LEAF,
-                    winternitz_data: None,
-                },
-                InputSigningInfo::ScriptSpend {
-                    input_index: 1,
-                    script_index: CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
-                    winternitz_data: None,
-                },
-            ],
+            &vec![InputSigningInfo::ScriptSpend {
+                input_index: 1,
+                script_index: CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
+                winternitz_data: None,
+            }],
         )?;
+
+        let timelock_input = self.aggregated_and_member_signature_args(
+            &mut protocol,
+            context,
+            name,
+            0,
+            WT_INIT_CHALLENGE_TX_TIMELOCK_LEAF,
+            &dispatcher_dispute_key,
+        )?;
+        args.insert(0, timelock_input);
 
         let tx = protocol.transaction_to_send(&name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
@@ -2809,7 +2821,7 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {
         info!(id = self.ctx.my_idx, "Loading {} for DisputeCore", name);
-        let protocol = self.load_protocol()?;
+        let mut protocol = self.load_protocol()?;
         let input_index = OP_COSIGN_INIT_CHALLENGE_INDEX;
 
         // This value is saved in handle_wt_init_challenge when OP receives WT_INIT_CHALLENGE tx
@@ -2817,13 +2829,35 @@ impl DisputeCoreProtocol {
         let (_, op_index) = extract_double_index(name)?;
 
         // Prepare signatures
-        let op_dispute_key_signature = protocol
+        let op_dispute_key = self.dispatcher_dispute_key(context, op_index, name)?;
+        let aggregated_signature = protocol
             .input_taproot_script_spend_signature(
                 name,
                 input_index,
                 WT_INIT_CHALLENGE_TX_COSIGN_LEAF,
             )?
-            .unwrap();
+            .ok_or_else(|| BitVMXError::MissingInputSignature {
+                tx_name: name.to_string(),
+                input_index,
+                script_index: Some(WT_INIT_CHALLENGE_TX_COSIGN_LEAF),
+            })?;
+        let sighash = protocol
+            .get_hashed_message(
+                name,
+                input_index as u32,
+                WT_INIT_CHALLENGE_TX_COSIGN_LEAF as u32,
+            )?
+            .ok_or_else(|| BitVMXError::MissingInputSignature {
+                tx_name: name.to_string(),
+                input_index,
+                script_index: Some(WT_INIT_CHALLENGE_TX_COSIGN_LEAF),
+            })?;
+        let op_dispute_key_signature = bitcoin::taproot::Signature {
+            signature: context
+                .key_manager
+                .sign_schnorr_message(&sighash, &op_dispute_key)?,
+            sighash_type: aggregated_signature.sighash_type,
+        };
 
         let script = protocol.get_script_to_spend(
             name,
@@ -2891,7 +2925,9 @@ impl DisputeCoreProtocol {
 
         input_args.push_winternitz_signature(wt_slot_index_signature);
         input_args.push_winternitz_signature(op_slot_index_signature);
+        // The operator signature goes before the aggregated one, which is checked first by the leaf
         input_args.push_taproot_signature(op_dispute_key_signature)?;
+        input_args.push_taproot_signature(aggregated_signature)?;
 
         let tx = protocol.transaction_to_send(&name, &[input_args])?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
@@ -3561,7 +3597,9 @@ impl DisputeCoreProtocol {
             DisputeCoreTxType::ProtocolFunding => self.protocol_funding_tx(context)?,
             DisputeCoreTxType::Challenge { .. } => self.challenge_tx(&tx_name.clone(), context)?,
             DisputeCoreTxType::WatchtowerNoChallenge { .. } => self.wt_no_challenge_tx(&tx_name)?,
-            DisputeCoreTxType::OperatorNoCosign { .. } => self.op_no_cosign_tx(&tx_name)?,
+            DisputeCoreTxType::OperatorNoCosign { .. } => {
+                self.op_no_cosign_tx(&tx_name, context)?
+            }
             DisputeCoreTxType::OperatorCosign { .. } => self.op_cosign_tx(&tx_name, context)?,
             DisputeCoreTxType::WtStartEnabler { wt_index }
             | DisputeCoreTxType::ClaimInit { wt_index, .. } => {
@@ -4221,6 +4259,63 @@ impl DisputeCoreProtocol {
         Ok(())
     }
 
+    // Dispute key of the member that must sign at dispatch. Only that member may dispatch.
+    fn dispatcher_dispute_key<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        member_index: usize,
+        name: &str,
+    ) -> Result<PublicKey, BitVMXError> {
+        if member_index != self.ctx.my_idx {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "{} must be dispatched by member {}, not by member {}",
+                name, member_index, self.ctx.my_idx
+            )));
+        }
+
+        Ok(self.committee(context)?.members[member_index]
+            .dispute_key
+            .clone())
+    }
+
+    // Witness for a leaf presigned with the aggregated key and a member key made now:
+    // [member signature, aggregated signature]. The aggregated signature goes last because
+    // the leaf checks it first.
+    fn aggregated_and_member_signature_args<BC: BitcoinCoordinatorApi>(
+        &self,
+        protocol: &mut Protocol,
+        context: &ProgramContext<BC>,
+        name: &str,
+        input_index: usize,
+        leaf: usize,
+        member_key: &PublicKey,
+    ) -> Result<InputArgs, BitVMXError> {
+        let missing_signature = || BitVMXError::MissingInputSignature {
+            tx_name: name.to_string(),
+            input_index,
+            script_index: Some(leaf),
+        };
+
+        let aggregated_signature = protocol
+            .input_taproot_script_spend_signature(name, input_index, leaf)?
+            .ok_or_else(missing_signature)?;
+        let sighash = protocol
+            .get_hashed_message(name, input_index as u32, leaf as u32)?
+            .ok_or_else(missing_signature)?;
+        let member_signature = context
+            .key_manager
+            .sign_schnorr_message(&sighash, member_key)?;
+
+        let mut args = InputArgs::new_taproot_script_args(leaf);
+        args.push_taproot_signature(bitcoin::taproot::Signature {
+            signature: member_signature,
+            sighash_type: aggregated_signature.sighash_type,
+        })?;
+        args.push_taproot_signature(aggregated_signature)?;
+
+        Ok(args)
+    }
+
     fn get_sign_mode(&self, index: usize) -> SignMode {
         if index == self.ctx.my_idx {
             SignMode::Single
@@ -4454,6 +4549,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{TestProgramContextEnv, TestStorageDir};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{ScriptBuf, XOnlyPublicKey};
 
     fn test_key(byte: u8) -> PublicKey {
         let secp = Secp256k1::new();
@@ -4584,8 +4680,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn challenge_and_cosign_graph_outputs_include_markers() {
+    // Graph of the watchtower 2 start enabler, with operators 0 and 1. The environment and
+    // storage directory are returned so they outlive the protocol.
+    fn wt_start_enabler_fixture() -> (TestProgramContextEnv, TestStorageDir, Protocol, Committee) {
         let env = TestProgramContextEnv::new("dispute-marker-outputs").unwrap();
         let dir = TestStorageDir::new("dispute-marker-protocol");
         let handler = DisputeCoreProtocol::new(ProtocolContext::new(
@@ -4663,6 +4760,13 @@ mod tests {
         handler
             .create_wt_start_enabler(&mut protocol, &data, &committee, &keys, &committee.settings)
             .unwrap();
+
+        (env, dir, protocol, committee)
+    }
+
+    #[test]
+    fn challenge_and_cosign_graph_outputs_include_markers() {
+        let (_env, _dir, protocol, _committee) = wt_start_enabler_fixture();
         for op_index in 0..2 {
             let cases = [
                 (
@@ -4722,6 +4826,115 @@ mod tests {
         assert!(protocol
             .transaction_by_name(&double_indexed_name(WT_INIT_CHALLENGE_TX, 2, 2))
             .is_err());
+    }
+
+    #[test]
+    fn wt_init_challenge_output_is_bound_to_its_presigned_spenders() {
+        let (_env, _dir, protocol, committee) = wt_start_enabler_fixture();
+        let secp = Secp256k1::new();
+        let aggregated = XOnlyPublicKey::from(committee.dispute_aggregated_key).serialize();
+
+        for op_index in 0..2 {
+            let init_challenge = double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index);
+            let script_pubkey = protocol
+                .transaction_by_name(&init_challenge)
+                .unwrap()
+                .output[0]
+                .script_pubkey
+                .clone();
+
+            for (name, leaf) in [
+                (
+                    double_indexed_name(OP_COSIGN_TX, 2, op_index),
+                    WT_INIT_CHALLENGE_TX_COSIGN_LEAF,
+                ),
+                (
+                    double_indexed_name(OP_NO_COSIGN_TX, 2, op_index),
+                    WT_INIT_CHALLENGE_TX_TIMELOCK_LEAF,
+                ),
+            ] {
+                let input = &protocol.inputs(&name).unwrap()[0];
+                assert!(
+                    matches!(input.spend_mode(), SpendMode::Script { leaf: l } if *l == leaf),
+                    "{name}: {}",
+                    input.spend_mode()
+                );
+
+                let OutputType::Taproot {
+                    internal_key,
+                    leaves,
+                    ..
+                } = input.output_type().unwrap()
+                else {
+                    panic!("{name}: not a taproot output");
+                };
+                assert_eq!(*internal_key, committee.dispute_aggregated_key);
+                assert_eq!(leaves.len(), 3);
+
+                // Leaves 0 and 1 check the aggregated key first, leaf 2 is unchanged
+                let x_only = |key: &PublicKey| XOnlyPublicKey::from(*key).serialize();
+                let cosign = leaves[0].get_script().as_bytes();
+                let mut prefix = vec![0x20];
+                prefix.extend_from_slice(&aggregated);
+                prefix.push(0xad);
+                assert!(cosign.starts_with(&prefix), "{name}: cosign leaf");
+                let operator = x_only(&committee.members[op_index].dispute_key);
+                assert_eq!(&cosign[prefix.len() + 1..prefix.len() + 33], &operator);
+                assert_eq!(cosign[prefix.len() + 33], 0xad);
+
+                let timelock = leaves[1].get_script().as_bytes();
+                let watchtower = x_only(&committee.members[2].dispute_key);
+                let mut suffix = vec![0xad, 0x20];
+                suffix.extend_from_slice(&watchtower);
+                suffix.push(0xac);
+                let csv = timelock.windows(2).position(|w| w == [0xb2, 0x75]).unwrap();
+                assert_eq!(
+                    &timelock[csv + 2..],
+                    [&[0x20][..], &aggregated, &suffix].concat().as_slice(),
+                    "{name}: timelock leaf"
+                );
+
+                let mut disabler = vec![0x20];
+                disabler.extend_from_slice(&aggregated);
+                disabler.push(0xac);
+                assert_eq!(leaves[2].get_script().as_bytes(), disabler.as_slice());
+            }
+
+            // No single member key controls the key path
+            let spend_info = protocol
+                .inputs(&double_indexed_name(OP_COSIGN_TX, 2, op_index))
+                .unwrap()[0]
+                .output_type()
+                .unwrap()
+                .get_taproot_spend_info()
+                .unwrap()
+                .unwrap();
+            for member in &committee.members {
+                let member_output = ScriptBuf::new_p2tr(
+                    &secp,
+                    XOnlyPublicKey::from(member.dispute_key),
+                    spend_info.merkle_root(),
+                );
+                assert_ne!(script_pubkey, member_output);
+            }
+
+            // Nothing in the graph spends the output through its key path
+            for name in protocol.transaction_names() {
+                for input in protocol.inputs(&name).unwrap() {
+                    let spends_output = input
+                        .output_type()
+                        .map(|output| output.get_script_pubkey() == &script_pubkey)
+                        .unwrap_or(false);
+                    if spends_output {
+                        assert!(
+                            input.spend_mode().is_script(),
+                            "{name}: {}",
+                            input.spend_mode()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Guards the hard coded CLAIM_INIT_TX output layout against the order in which
