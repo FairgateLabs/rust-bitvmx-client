@@ -932,10 +932,18 @@ impl DisputeCoreProtocol {
             let wt_no_challenge_name =
                 double_indexed_name(WT_NO_CHALLENGE_TX, data.member_index, op_index);
 
+            // The internal key is the dispute aggregated key and its key path is intentionally
+            // never signed: WT_INIT_CHALLENGE_TX can only spend this output through a slot leaf,
+            // which needs the slot and pegout ID signatures that the operator reveals.
             protocol.add_connection(
                 "init_challenge",
                 WT_START_ENABLER_TX,
-                OutputType::taproot(AmountType::Auto, &wt_dispute_key, &scripts)?.into(),
+                OutputType::taproot(
+                    AmountType::Auto,
+                    &committee.dispute_aggregated_key,
+                    &scripts,
+                )?
+                .into(),
                 &init_challenge_name,
                 InputSpec::Auto(SighashType::taproot_all(), SpendMode::ScriptsOnly),
                 None,
@@ -2763,25 +2771,71 @@ impl DisputeCoreProtocol {
         wt_index: usize,
         op_index: usize,
     ) -> Result<(), BitVMXError> {
+        // Leaf i of the spent output is the init challenge script of slot i. These lookups read
+        // this node's own data, so their errors propagate.
         let protocol = self.load_protocol()?;
-        let leaf: (Vec<String>, u32) = self.decode_witness_for_tx(
-            tx_name,
-            WT_INIT_CHALLENGE_COSIGN_INDEX as u32,
-            context,
-            tx_status.tx_or_err()?,
-            None,
-            Some(protocol),
-            None,
-        )?;
+        let mut leaves = vec![];
+        for slot in 0..self.committee(context)?.packet_size {
+            let leaf_script = protocol.get_script_to_spend(
+                tx_name,
+                WT_INIT_CHALLENGE_COSIGN_INDEX as u32,
+                slot,
+            )?;
+            let (names, sizes) = leaf_winternitz_keys(&leaf_script)?;
+            leaves.push((leaf_script, names, sizes));
+        }
+
+        // Find the slot leaf the witness spends by comparing it with the leaf scripts, and decode the
+        // Winternitz signatures it reveals. None if it spends none of them.
+        let challenge = tx_status.tx_or_err()?;
+        let spent_leaf = challenge
+            .input
+            .get(WT_INIT_CHALLENGE_COSIGN_INDEX)
+            .and_then(|input| {
+                // The watchtower's signature is the only one on this input, so it can add an annex.
+                // Bitcoin removes the annex before running the leaf script; rejecting it here would
+                // leave an honest operator unable to answer a valid challenge.
+                let witness = match input.witness.taproot_annex() {
+                    Some(_) => {
+                        let items = input.witness.to_vec();
+                        Witness::from_slice(&items[..items.len() - 1])
+                    }
+                    None => input.witness.clone(),
+                };
+                leaves
+                    .iter()
+                    .enumerate()
+                    .find_map(|(slot, (leaf_script, names, sizes))| {
+                        decode_leaf_winternitz_witness(
+                            &witness,
+                            leaf_script.get_script(),
+                            sizes.clone(),
+                        )
+                        .map(|signatures| (slot, names, signatures))
+                    })
+            });
+        let Some((slot, names, signatures)) = spent_leaf else {
+            error!(
+                id = self.ctx.my_idx,
+                "{}: witness is not a decodable spend of any slot leaf, so it carries no watchtower cosign data and OP_COSIGN_TX cannot be built",
+                tx_name
+            );
+            return Ok(());
+        };
+        for (name, signature) in names.iter().zip(signatures) {
+            context
+                .witness
+                .set_witness(&self.ctx.id, name, WitnessTypes::Winternitz(signature))?;
+        }
 
         info!(
             id = self.ctx.my_idx,
-            "Decoded witness for {}, leaf: {}", tx_name, leaf.1
+            "Decoded witness for {}, slot: {}", tx_name, slot
         );
 
         // It's OK to save the leaf data directly (without indexing it) because this OP could be challenged by this WT just once.
         // This protocol should not handle WT_INIT_CHALLENGE TXs from others OPs.
-        self.set_number(context, &self.ctx.id, INIT_CHALLENGE_SLOT, leaf.1)?;
+        self.set_number(context, &self.ctx.id, INIT_CHALLENGE_SLOT, slot as u32)?;
 
         self.dispatch(
             context,
@@ -3487,19 +3541,12 @@ impl DisputeCoreProtocol {
             0,
             OP_INITIAL_DEPOSIT_TX_REIMBURSMENT_LEAF as u32,
         )?;
-        let mut names = vec![];
-        let mut sizes = vec![];
-        for key in leaf_script.get_keys().iter().rev() {
-            names.push(key.name().to_string());
-            sizes.push(message_bytes_length(
-                key.key_type().winternitz_message_size()?,
-            ));
-        }
+        let (names, sizes) = leaf_winternitz_keys(&leaf_script)?;
 
         // Only the witness content decides if the kickoff revealed a decodable pegout ID
         let kickoff = tx_status.tx_or_err()?;
         let signatures = kickoff.input.first().and_then(|input| {
-            decode_kickoff_pegout_witness(&input.witness, leaf_script.get_script(), sizes)
+            decode_leaf_winternitz_witness(&input.witness, leaf_script.get_script(), sizes)
         });
         let Some(signatures) = signatures else {
             warn!(
@@ -4664,9 +4711,24 @@ impl DisputeCoreProtocol {
     }
 }
 
-// Winternitz signatures of the pegout ID in a kickoff witness. None if the witness is not a spend of the
-// reimbursement leaf (`leaf_script`), or if it holds no decodable signatures.
-fn decode_kickoff_pegout_witness(
+// Names and message sizes of the Winternitz keys checked by `leaf_script`, in witness order
+fn leaf_winternitz_keys(
+    leaf_script: &ProtocolScript,
+) -> Result<(Vec<String>, Vec<usize>), BitVMXError> {
+    let mut names = vec![];
+    let mut sizes = vec![];
+    for key in leaf_script.get_keys().iter().rev() {
+        names.push(key.name().to_string());
+        sizes.push(message_bytes_length(
+            key.key_type().winternitz_message_size()?,
+        ));
+    }
+    Ok((names, sizes))
+}
+
+// Winternitz signatures revealed by a witness that spends `leaf_script`. None if the witness is not a
+// spend of that leaf, or if it holds no decodable signatures.
+fn decode_leaf_winternitz_witness(
     witness: &Witness,
     leaf_script: &ScriptBuf,
     sizes: Vec<usize>,
@@ -4897,7 +4959,7 @@ mod tests {
             member_index: 2,
             funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
         };
-        let mut protocol = Protocol::new("dispute-marker-outputs");
+        let mut protocol = Protocol::new(PROGRAM_TYPE_DISPUTE_CORE);
         protocol.add_transaction(WT_START_ENABLER_TX).unwrap();
         handler
             .create_wt_start_enabler(&mut protocol, &data, &committee, &keys, &committee.settings)
@@ -4973,7 +5035,6 @@ mod tests {
     #[test]
     fn wt_init_challenge_output_is_bound_to_its_presigned_spenders() {
         let (_env, _dir, protocol, committee) = wt_start_enabler_fixture();
-        let secp = Secp256k1::new();
         let aggregated = XOnlyPublicKey::from(committee.dispute_aggregated_key).serialize();
 
         for op_index in 0..2 {
@@ -5042,39 +5103,309 @@ mod tests {
                 assert_eq!(leaves[2].get_script().as_bytes(), disabler.as_slice());
             }
 
-            // No single member key controls the key path
-            let spend_info = protocol
-                .inputs(&double_indexed_name(OP_COSIGN_TX, 2, op_index))
-                .unwrap()[0]
+            let op_cosign = double_indexed_name(OP_COSIGN_TX, 2, op_index);
+            let spent = protocol.inputs(&op_cosign).unwrap()[0]
+                .output_type()
+                .unwrap()
+                .clone();
+            assert_eq!(spent.get_script_pubkey(), &script_pubkey);
+            assert_no_member_key_path(&protocol, &committee, &op_cosign, 0);
+        }
+    }
+
+    // Asserts that no member's dispute key controls the key path of the output spent by input
+    // `input_index` of `spender`, and that nothing in the graph spends that output through its key path.
+    fn assert_no_member_key_path(
+        protocol: &Protocol,
+        committee: &Committee,
+        spender: &str,
+        input_index: usize,
+    ) {
+        let output = protocol.inputs(spender).unwrap()[input_index]
+            .output_type()
+            .unwrap()
+            .clone();
+        let script_pubkey = output.get_script_pubkey().clone();
+        let spend_info = output.get_taproot_spend_info().unwrap().unwrap();
+        let secp = Secp256k1::new();
+        for (index, member) in committee.members.iter().enumerate() {
+            let member_output = ScriptBuf::new_p2tr(
+                &secp,
+                XOnlyPublicKey::from(member.dispute_key),
+                spend_info.merkle_root(),
+            );
+            assert_ne!(script_pubkey, member_output, "{spender}: member {index}");
+        }
+
+        for name in protocol.transaction_names() {
+            for input in protocol.inputs(&name).unwrap() {
+                let spends_output = input
+                    .output_type()
+                    .map(|output| output.get_script_pubkey() == &script_pubkey)
+                    .unwrap_or(false);
+                if spends_output {
+                    assert!(
+                        matches!(
+                            input.spend_mode(),
+                            SpendMode::Script { .. }
+                                | SpendMode::Scripts { .. }
+                                | SpendMode::ScriptsOnly
+                        ),
+                        "{name}: {}",
+                        input.spend_mode()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wt_init_challenge_spends_an_output_that_no_member_key_controls() {
+        let (_env, _dir, protocol, committee) = wt_start_enabler_fixture();
+
+        for op_index in 0..2 {
+            let name = double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index);
+            let input = &protocol.inputs(&name).unwrap()[WT_INIT_CHALLENGE_COSIGN_INDEX];
+            assert!(
+                input.spend_mode().is_scripts_only(),
+                "{name}: {}",
+                input.spend_mode()
+            );
+
+            let OutputType::Taproot {
+                internal_key,
+                leaves,
+                ..
+            } = input.output_type().unwrap()
+            else {
+                panic!("{name}: not a taproot output");
+            };
+            assert_eq!(*internal_key, committee.dispute_aggregated_key);
+            assert_eq!(leaves.len(), committee.packet_size as usize);
+
+            assert_no_member_key_path(&protocol, &committee, &name, WT_INIT_CHALLENGE_COSIGN_INDEX);
+        }
+    }
+
+    // Operator 0 handling watchtower 2's dispute core from wt_start_enabler_fixture. The graph is
+    // stored unsigned and CLAIM_INIT_TX is recorded as mined, so handling WT_INIT_CHALLENGE_TX only
+    // decodes the challenge and then builds OP_COSIGN_TX.
+    struct OperatorChallengeFixture {
+        env: TestProgramContextEnv,
+        _dir: TestStorageDir,
+        protocol: Protocol,
+        operator: DisputeCoreProtocol,
+    }
+
+    fn operator_challenge_fixture() -> OperatorChallengeFixture {
+        let (env, dir, protocol, committee) = wt_start_enabler_fixture();
+        let id = Uuid::new_v4();
+        let data = DisputeCoreData {
+            committee_id: Uuid::new_v4(),
+            member_index: 2,
+            funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
+        };
+        let globals = &env.context.globals;
+        globals
+            .set_var(
+                &id,
+                &DisputeCoreData::name(),
+                VariableTypes::String(serde_json::to_string(&data).unwrap()),
+            )
+            .unwrap();
+        globals
+            .set_var(
+                &data.committee_id,
+                &Committee::name(),
+                VariableTypes::String(serde_json::to_string(&committee).unwrap()),
+            )
+            .unwrap();
+        globals
+            .set_var(
+                &id,
+                &DisputeCoreProtocol::claim_init_mined_key(0),
+                VariableTypes::Bool(true),
+            )
+            .unwrap();
+
+        let operator = DisputeCoreProtocol::new(ProtocolContext::new(
+            id,
+            PROGRAM_TYPE_DISPUTE_CORE,
+            0,
+            dir.storage(),
+        ));
+        operator.save_protocol(protocol.clone()).unwrap();
+
+        OperatorChallengeFixture {
+            env,
+            _dir: dir,
+            protocol,
+            operator,
+        }
+    }
+
+    impl OperatorChallengeFixture {
+        // WT_INIT_CHALLENGE_TX_2_<op_index> confirmed with `witness` on its only input
+        fn challenge(&self, op_index: usize, witness: Witness) -> TransactionStatus {
+            let name = double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index);
+            let mut tx = self.protocol.transaction_by_name(&name).unwrap().clone();
+            tx.input[WT_INIT_CHALLENGE_COSIGN_INDEX].witness = witness;
+            TransactionStatus::new(tx, 100, "00".repeat(32).parse().unwrap(), 1)
+        }
+
+        // Script path witness for slot leaf `slot` of WT_INIT_CHALLENGE_TX_2_<op_index>, laid out like
+        // wt_init_challenge_tx: one Winternitz signature per leaf key, the watchtower signature, the
+        // slot and then the leaf script and control block. Returns the signed messages by key name.
+        fn slot_leaf_witness(
+            &self,
+            op_index: usize,
+            slot: u32,
+        ) -> (Witness, Vec<(String, Vec<u8>)>) {
+            let name = double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index);
+            let leaf = self.protocol.get_script_to_spend(&name, 0, slot).unwrap();
+            let mut args = InputArgs::new_taproot_script_args(slot as usize);
+            let mut messages = vec![];
+            for (index, key) in leaf.get_keys().iter().rev().enumerate() {
+                let size = message_bytes_length(key.key_type().winternitz_message_size().unwrap());
+                let message = vec![index as u8 + 1; size];
+                args.push_winternitz_signature(
+                    self.env
+                        .context
+                        .key_manager
+                        .sign_winternitz_message_by_index(
+                            &message,
+                            WinternitzType::HASH160,
+                            key.derivation_index(),
+                        )
+                        .unwrap(),
+                );
+                messages.push((key.name().to_string(), message));
+            }
+
+            let control_block = self.protocol.inputs(&name).unwrap()[0]
                 .output_type()
                 .unwrap()
                 .get_taproot_spend_info()
                 .unwrap()
+                .unwrap()
+                .control_block(&(leaf.get_script().clone(), LeafVersion::TapScript))
                 .unwrap();
-            for member in &committee.members {
-                let member_output = ScriptBuf::new_p2tr(
-                    &secp,
-                    XOnlyPublicKey::from(member.dispute_key),
-                    spend_info.merkle_root(),
-                );
-                assert_ne!(script_pubkey, member_output);
-            }
+            let mut items: Vec<Vec<u8>> = args.iter().cloned().collect();
+            items.push(vec![1u8; 64]);
+            items.push(scriptint_vec(slot as i64));
+            items.push(leaf.get_script().to_bytes());
+            items.push(control_block.serialize());
+            (Witness::from_slice(&items), messages)
+        }
+    }
 
-            // Nothing in the graph spends the output through its key path
-            for name in protocol.transaction_names() {
-                for input in protocol.inputs(&name).unwrap() {
-                    let spends_output = input
-                        .output_type()
-                        .map(|output| output.get_script_pubkey() == &script_pubkey)
-                        .unwrap_or(false);
-                    if spends_output {
-                        assert!(
-                            input.spend_mode().is_script(),
-                            "{name}: {}",
-                            input.spend_mode()
-                        );
-                    }
-                }
+    #[test]
+    fn wt_init_challenge_without_decodable_cosign_data_is_not_answered() {
+        let fixture = operator_challenge_fixture();
+        let context = &fixture.env.context;
+        let name = double_indexed_name(WT_INIT_CHALLENGE_TX, 2, 0);
+
+        let (valid, _) = fixture.slot_leaf_witness(0, 0);
+        let items: Vec<Vec<u8>> = valid.iter().map(|item| item.to_vec()).collect();
+        let (other_operator_leaf, _) = fixture.slot_leaf_witness(1, 0);
+        let cases = [
+            ("key path", Witness::from_slice(&[vec![1u8; 64]])),
+            ("empty", Witness::new()),
+            (
+                "garbage",
+                Witness::from_slice(&[vec![1u8], vec![2u8], vec![3u8]]),
+            ),
+            (
+                "slot leaf with too few signature elements",
+                Witness::from_slice(&items[items.len() - 4..]),
+            ),
+            ("another operator's slot leaf", other_operator_leaf),
+        ];
+
+        for (label, witness) in cases {
+            fixture
+                .operator
+                .handle_wt_init_challenge(context, &name, &fixture.challenge(0, witness))
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+
+            assert!(
+                context.bitcoin_coordinator.dispatched().is_empty(),
+                "{label}: nothing is dispatched"
+            );
+            assert!(
+                context
+                    .globals
+                    .get_var(&fixture.operator.ctx.id, INIT_CHALLENGE_SLOT)
+                    .unwrap()
+                    .is_none(),
+                "{label}: no challenged slot is recorded"
+            );
+            assert!(
+                context
+                    .witness
+                    .get_witness(
+                        &fixture.operator.ctx.id,
+                        &indexed_name(WT_COSIGN_SLOT_KEY, 0)
+                    )
+                    .unwrap()
+                    .is_none(),
+                "{label}: no watchtower cosign data is stored"
+            );
+        }
+    }
+
+    #[test]
+    fn wt_init_challenge_slot_leaf_witness_is_decoded_and_answered() {
+        // Bitcoin removes an annex before running the leaf script, so the operator ignores it too
+        for (label, with_annex) in [("slot leaf", false), ("slot leaf with an annex", true)] {
+            let fixture = operator_challenge_fixture();
+            let context = &fixture.env.context;
+            let name = double_indexed_name(WT_INIT_CHALLENGE_TX, 2, 0);
+            let (witness, messages) = fixture.slot_leaf_witness(0, 0);
+            let witness = if with_annex {
+                let mut items = witness.to_vec();
+                items.push(vec![0x50, 1]);
+                Witness::from_slice(&items)
+            } else {
+                witness
+            };
+
+            // The operator goes on to build OP_COSIGN_TX, which in this unsigned graph stops at the
+            // missing committee signature of the cosign leaf
+            let err = fixture
+                .operator
+                .handle_wt_init_challenge(context, &name, &fixture.challenge(0, witness))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    BitVMXError::ProtocolBuilderError(
+                        protocol_builder::errors::ProtocolBuilderError::GraphBuildingError(
+                            protocol_builder::errors::GraphError::MissingSignature
+                        )
+                    )
+                ),
+                "{label}: {err:?}"
+            );
+
+            assert_eq!(
+                fixture
+                    .operator
+                    .get_number(context, &fixture.operator.ctx.id, INIT_CHALLENGE_SLOT)
+                    .unwrap(),
+                0,
+                "{label}"
+            );
+            for (key_name, message) in messages {
+                let stored = context
+                    .witness
+                    .get_witness_or_err(&fixture.operator.ctx.id, &key_name)
+                    .unwrap();
+                assert_eq!(
+                    stored.winternitz().unwrap().message_bytes(),
+                    message,
+                    "{label}: {key_name}"
+                );
             }
         }
     }
@@ -6219,7 +6550,7 @@ mod tests {
             .rev()
             .map(|key| message_bytes_length(key.key_type().winternitz_message_size().unwrap()))
             .collect();
-        let signatures = decode_kickoff_pegout_witness(
+        let signatures = decode_leaf_winternitz_witness(
             &kickoff.input[0].witness,
             leaf_script.get_script(),
             sizes.clone(),
@@ -6233,7 +6564,7 @@ mod tests {
             .get_transaction_by_name(&indexed_name(REIMBURSEMENT_KICKOFF_TX, 1), context)
             .unwrap()
             .0;
-        assert!(decode_kickoff_pegout_witness(
+        assert!(decode_leaf_winternitz_witness(
             &other.input[0].witness,
             leaf_script.get_script(),
             sizes.clone()
@@ -6575,7 +6906,7 @@ mod tests {
             .unwrap();
         let witness = valid.input[0].witness.clone();
         let decode = |witness: &Witness| {
-            decode_kickoff_pegout_witness(witness, leaf.get_script(), sizes.clone())
+            decode_leaf_winternitz_witness(witness, leaf.get_script(), sizes.clone())
         };
         assert!(decode(&witness).is_some());
 

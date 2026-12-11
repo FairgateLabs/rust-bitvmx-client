@@ -154,6 +154,14 @@ witness and requires the operator to cosign the same value. Setup already genera
 separate WT and OP cosigning keys for its eight 4-byte words; these word signatures
 also supply the pegout ID input to the dispute resolution protocol.
 
+The `WT_START_ENABLER_TX` output spent by `WT_INIT_CHALLENGE_TX_<wt>_<op>` holds one leaf per slot, and leaf
+`i` is the init challenge script of slot `i`. Its internal key is the dispute aggregated key and its key path is
+never signed, so the watchtower can only spend it through a slot leaf, which needs the slot and pegout ID
+signatures that the operator reveals. The challenged operator reads the slot and the watchtower's cosign values
+from that leaf's witness, ignoring an annex as Bitcoin does before running the leaf script; the watchtower's
+signature is the only one on that input, so it can add one. A witness that is not a decodable spend of a slot leaf
+carries no cosign values: the operator logs an error and does not dispatch `OP_COSIGN_TX`.
+
 `WT_INIT_CHALLENGE_TX` output 0 uses the dispute aggregated key as its internal key, and its key path is
 never signed. Its cosign leaf is `<aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key>
 OP_CHECKSIGVERIFY <Winternitz checks>`, and its timelock leaf is `<csv> OP_CSV OP_DROP <aggregated_key>
