@@ -130,6 +130,20 @@ Dispute core also stores the corresponding Winternitz public keys and later-capt
 
 Some values such as generated slot/pegout keys, `MY_IDX`, speedup keys, and `REVEAL_IN_PROGRESS` are internal setup or state-machine data. They are not external configuration. `OP_COSIGN_UTXOS` is currently stored as an internal setup artifact and has no cross-protocol reader.
 
+### Funding outputs and owner-only spends
+
+`PROTOCOL_FUNDING_TX` output 0 funds `WT_START_ENABLER_TX` and, for operators, output 1 funds
+`OP_INITIAL_DEPOSIT_TX`. Each output has the take aggregated key as its internal key, and its key path is never
+signed. Its only leaf is `<take_aggregated_key> OP_CHECKSIGVERIFY <owner_dispute_key> OP_CHECKSIG`, where the owner
+is the member whose dispute core it is. During setup the committee presigns, with MuSig2, this leaf for the two
+transactions that spend the output: `WT_START_ENABLER_TX` and `WT_SELF_DISABLER_TX` for output 0, and
+`OP_INITIAL_DEPOSIT_TX` and `OP_SELF_DISABLER_TX` for output 1. At dispatch the owner adds its dispute-key
+signature over the same sighash, so the witness is `[owner signature, aggregated signature, leaf, control block]`,
+with the aggregated signature last because the leaf checks it first. Only the owning member's node can dispatch
+these four transactions; the others reject the request. Because the owner's signature is required, a dispute core
+whose owner never dispatches leaves its funding outputs unspent. Dispute cores created before this rule have
+different outputs and transaction ids, so committees must be set up again.
+
 ### Pegout ID cosigning
 
 Pegout IDs are cosigned through Winternitz witnesses. Each slot leaf in

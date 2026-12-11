@@ -436,6 +436,59 @@ fn cancel_take0_requires_the_committee_and_the_leaf_operator() {
 }
 
 #[test]
+fn aggregated_and_member_script_requires_committee_and_member() {
+    let committee = keypair(2);
+    let member = keypair(3);
+    let other_member = keypair(4);
+    let script = aggregated_and_member_script(
+        &PublicKey::new(committee.public_key()),
+        &PublicKey::new(member.public_key()),
+    )
+    .unwrap();
+
+    // OP_PUSHBYTES_32 <aggregated x-only> OP_CHECKSIGVERIFY OP_PUSHBYTES_32 <member x-only> OP_CHECKSIG
+    let expected = [
+        &[0x20][..],
+        &committee.x_only_public_key().0.serialize(),
+        &[0xad, 0x20],
+        &member.x_only_public_key().0.serialize(),
+        &[0xac],
+    ]
+    .concat();
+    assert_eq!(script.get_script().as_bytes(), expected.as_slice());
+
+    let run = |signers: &[Keypair]| {
+        execute_signed(
+            &script,
+            InputArgs::new_taproot_script_args(0),
+            signers,
+            None,
+        )
+    };
+
+    let result = run(&[member, committee]);
+    assert!(result.success, "{result:?}");
+    assert!(!run(&[committee]).success, "committee signature alone");
+    assert!(!run(&[other_member, committee]).success, "another member");
+    assert!(!run(&[member]).success, "member signature alone");
+    assert!(!run(&[committee, member]).success, "signatures swapped");
+}
+
+#[test]
+fn cancel_take0_script_matches_aggregated_and_member_script() {
+    let aggregated = PublicKey::new(keypair(2).public_key());
+    let member = PublicKey::new(keypair(3).public_key());
+    let cancel_take0 = cancel_take0_script(&aggregated, &member).unwrap();
+    let shared = aggregated_and_member_script(&aggregated, &member).unwrap();
+
+    assert_eq!(cancel_take0.get_script(), shared.get_script());
+    assert_eq!(
+        format!("{:?}", cancel_take0.stack_items()),
+        format!("{:?}", shared.stack_items())
+    );
+}
+
+#[test]
 fn op_return_leaf_is_unspendable() {
     let leaf = op_return_leaf();
     assert_eq!(leaf.get_script().as_bytes(), &[0x6a]);

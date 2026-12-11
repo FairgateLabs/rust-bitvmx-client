@@ -83,6 +83,9 @@ const CLAIM_GATE_FEE: u64 = 335; // TODO: Validate this value
 pub const OP_INITIAL_DEPOSIT_TX_REIMBURSMENT_LEAF: usize = 0;
 pub const OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF: usize = 1;
 pub const WT_START_ENABLER_TX_DISABLER_LEAF: usize = 0;
+// Leaf and input index of the PROTOCOL_FUNDING_TX outputs spent by the start enablers, initial deposit and self-disablers
+pub const PROTOCOL_FUNDING_OWNER_LEAF: usize = 0;
+const PROTOCOL_FUNDING_OWNER_INPUT: usize = 0;
 
 const REVEAL_INPUT_TX_REVEAL_INDEX: usize = 0;
 const REVEAL_INPUT_TX_REVEAL_LEAF: usize = 0;
@@ -458,12 +461,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
         let member = &committee.members[dispute_core_data.member_index];
         let mut reimbursement_outputs = vec![];
 
-        self.create_wt_start_enabler_output(
-            &mut protocol,
-            &dispute_core_data,
-            &member.dispute_key,
-            &committee.dispute_aggregated_key.clone(),
-        )?;
+        self.create_wt_start_enabler_output(&mut protocol, &dispute_core_data, &committee)?;
 
         let (
             mut init_challenge_cosign_outputs,
@@ -492,11 +490,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
 
         // If member is an operator create Operator initial deposit and dispute cores
         if member.role == ParticipantRole::Prover {
-            self.create_op_initial_deposit(
-                &mut protocol,
-                &member.dispute_key,
-                &committee.dispute_aggregated_key,
-            )?;
+            self.create_op_initial_deposit(&mut protocol, &committee, &dispute_core_data)?;
 
             reimbursement_outputs =
                 self.create_reimbursement_output(&dispute_core_data, &keys, &committee, &settings)?;
@@ -568,7 +562,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
         } else if name == WT_START_ENABLER_TX {
             Ok(self.wt_start_enabler_tx(context)?)
         } else if name == OP_INITIAL_DEPOSIT_TX {
-            Ok(self.sign_aggregated_input(name, context, true)?)
+            Ok(self.sign_owner_input(name, context, true)?)
         } else if name.starts_with(REIMBURSEMENT_KICKOFF_TX) {
             Ok(self.reimbursement_kickoff_tx(name, context)?)
         } else if name.starts_with(CHALLENGE_TX) {
@@ -578,7 +572,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
         } else if name.starts_with(INPUT_NOT_REVEALED_TX) {
             Ok(self.input_not_revealed_tx(name, context)?)
         } else if name == WT_SELF_DISABLER_TX || name == OP_SELF_DISABLER_TX {
-            Ok(self.sign_aggregated_input(name, context, false)?)
+            Ok(self.sign_owner_input(name, context, false)?)
         } else if name.starts_with(WT_INIT_CHALLENGE_TX) {
             Ok(self.wt_init_challenge_tx(name, context)?)
         } else if name.starts_with(CLAIM_INIT_TX) {
@@ -760,9 +754,10 @@ impl DisputeCoreProtocol {
         &self,
         protocol: &mut Protocol,
         dispute_core_data: &DisputeCoreData,
-        watchtower_dispute_key: &PublicKey,
-        dispute_aggregated_key: &PublicKey,
+        committee: &Committee,
     ) -> Result<(), BitVMXError> {
+        let watchtower_dispute_key = &committee.members[dispute_core_data.member_index].dispute_key;
+        let take_aggregated_key = &committee.take_aggregated_key;
         let funding_utxo = dispute_core_data.funding_utxo.clone();
 
         // Connect the PROTOCOL_FUNDING_TX transaction to the operator funding transaction.
@@ -780,20 +775,26 @@ impl DisputeCoreProtocol {
             Some(funding_utxo.0),
         )?;
 
+        // Only the owner of this dispute core can complete the spends of this output: the leaf
+        // requires the committee signature, which binds it to these two transactions, and the
+        // owner's signature, made at dispatch. The key path is never signed.
+        let owner_leaf =
+            scripts::aggregated_and_member_script(take_aggregated_key, watchtower_dispute_key)?;
+
         // Connect the initial deposit transaction to the PROTOCOL_FUNDING_TX transaction.
         protocol.add_connection(
             "initial_deposit",
             &PROTOCOL_FUNDING_TX,
             OutputSpec::Auto(OutputType::taproot(
                 AmountType::Auto,
-                dispute_aggregated_key,
-                &[],
+                take_aggregated_key,
+                &[owner_leaf],
             )?),
             &WT_START_ENABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
-                SpendMode::All {
-                    key_path_sign: SignMode::Aggregate,
+                SpendMode::Script {
+                    leaf: PROTOCOL_FUNDING_OWNER_LEAF,
                 },
             ),
             None,
@@ -808,8 +809,8 @@ impl DisputeCoreProtocol {
             &WT_SELF_DISABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
-                SpendMode::All {
-                    key_path_sign: SignMode::Aggregate,
+                SpendMode::Script {
+                    leaf: PROTOCOL_FUNDING_OWNER_LEAF,
                 },
             ),
             None,
@@ -1275,23 +1276,31 @@ impl DisputeCoreProtocol {
     fn create_op_initial_deposit(
         &self,
         protocol: &mut Protocol,
-        operator_dispute_key: &PublicKey,
-        dispute_aggregated_key: &PublicKey,
+        committee: &Committee,
+        dispute_core_data: &DisputeCoreData,
     ) -> Result<(), BitVMXError> {
+        let operator_dispute_key = &committee.members[dispute_core_data.member_index].dispute_key;
+        let take_aggregated_key = &committee.take_aggregated_key;
+        // Only the operator can complete the spends of this output: the leaf requires the
+        // committee signature, which binds it to these two transactions, and the operator's
+        // signature, made at dispatch. The key path is never signed.
+        let owner_leaf =
+            scripts::aggregated_and_member_script(take_aggregated_key, operator_dispute_key)?;
+
         // Connect the initial deposit transaction to the PROTOCOL_FUNDING_TX transaction.
         protocol.add_connection(
             "initial_deposit",
             &PROTOCOL_FUNDING_TX,
             OutputSpec::Auto(OutputType::taproot(
                 AmountType::Auto,
-                dispute_aggregated_key,
-                &[],
+                take_aggregated_key,
+                &[owner_leaf],
             )?),
             &OP_INITIAL_DEPOSIT_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
-                SpendMode::All {
-                    key_path_sign: SignMode::Aggregate,
+                SpendMode::Script {
+                    leaf: PROTOCOL_FUNDING_OWNER_LEAF,
                 },
             ),
             None,
@@ -1306,8 +1315,8 @@ impl DisputeCoreProtocol {
             &OP_SELF_DISABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
-                SpendMode::All {
-                    key_path_sign: SignMode::Aggregate,
+                SpendMode::Script {
+                    leaf: PROTOCOL_FUNDING_OWNER_LEAF,
                 },
             ),
             None,
@@ -3672,13 +3681,17 @@ impl DisputeCoreProtocol {
 
         let mut protocol = self.load_protocol()?;
 
-        let args = collect_input_signatures(
+        let owner_key = self.owner_dispute_key(context, WT_START_ENABLER_TX)?;
+        let args = self.aggregated_and_member_signature_args(
             &mut protocol,
+            context,
             WT_START_ENABLER_TX,
-            &vec![InputSigningInfo::KeySpend { input_index: 0 }],
+            PROTOCOL_FUNDING_OWNER_INPUT,
+            PROTOCOL_FUNDING_OWNER_LEAF,
+            &owner_key,
         )?;
 
-        let tx = protocol.transaction_to_send(WT_START_ENABLER_TX, &args)?;
+        let tx = protocol.transaction_to_send(WT_START_ENABLER_TX, &[args])?;
         info!(id = self.ctx.my_idx, "Signed {}", WT_START_ENABLER_TX);
 
         // Speedup data
@@ -4012,7 +4025,7 @@ impl DisputeCoreProtocol {
             .input()
     }
 
-    fn sign_aggregated_input<BC: BitcoinCoordinatorApi>(
+    fn sign_owner_input<BC: BitcoinCoordinatorApi>(
         &self,
         tx_name: &str,
         context: &ProgramContext<BC>,
@@ -4022,13 +4035,17 @@ impl DisputeCoreProtocol {
 
         let mut protocol = self.load_protocol()?;
 
-        let args = collect_input_signatures(
+        let owner_key = self.owner_dispute_key(context, tx_name)?;
+        let args = self.aggregated_and_member_signature_args(
             &mut protocol,
+            context,
             tx_name,
-            &vec![InputSigningInfo::KeySpend { input_index: 0 }],
+            PROTOCOL_FUNDING_OWNER_INPUT,
+            PROTOCOL_FUNDING_OWNER_LEAF,
+            &owner_key,
         )?;
 
-        let tx = protocol.transaction_to_send(&tx_name, &args)?;
+        let tx = protocol.transaction_to_send(&tx_name, &[args])?;
         let speedout = if with_speedup {
             Some(SpeedupData::new(Utxo::new(
                 tx.compute_txid(),
@@ -4276,6 +4293,16 @@ impl DisputeCoreProtocol {
         Ok(self.committee(context)?.members[member_index]
             .dispute_key
             .clone())
+    }
+
+    // Dispute key of the owner of this dispute core, who must be the dispatching member
+    fn owner_dispute_key<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        name: &str,
+    ) -> Result<PublicKey, BitVMXError> {
+        let member_index = self.dispute_core_data(context)?.member_index;
+        self.dispatcher_dispute_key(context, member_index, name)
     }
 
     // Witness for a leaf presigned with the aggregated key and a member key made now:
@@ -5025,5 +5052,482 @@ mod tests {
                 .get_script_pubkey(),
             "OP speedup follows the WT speedup"
         );
+    }
+
+    // PROTOCOL_FUNDING_TX outputs 0 and 1 spent by the start enablers, the initial deposit
+    // and the self-disablers. The take aggregated key is a real two-signer MuSig2 aggregate
+    // (two key managers), so the stored aggregated signatures are the ones that setup stores,
+    // produced by the same signing code.
+    struct OwnerSpendFixture {
+        env: TestProgramContextEnv,
+        _other_signer_env: TestProgramContextEnv,
+        storage: std::rc::Rc<storage_backend::storage::Storage>,
+        _dir: TestStorageDir,
+        id: Uuid,
+        protocol: Protocol,
+        committee: Committee,
+    }
+
+    impl OwnerSpendFixture {
+        fn handler(&self, my_idx: usize) -> DisputeCoreProtocol {
+            DisputeCoreProtocol::new(ProtocolContext::new(
+                self.id,
+                PROGRAM_TYPE_DISPUTE_CORE,
+                my_idx,
+                self.storage.clone(),
+            ))
+        }
+
+        // Transactions that spend PROTOCOL_FUNDING_TX through the owner leaf
+        fn spenders(&self, owner_index: usize) -> Vec<&'static str> {
+            let mut names = vec![WT_START_ENABLER_TX, WT_SELF_DISABLER_TX];
+            if self.committee.members[owner_index].role == ParticipantRole::Prover {
+                names.extend([OP_INITIAL_DEPOSIT_TX, OP_SELF_DISABLER_TX]);
+            }
+            names
+        }
+    }
+
+    fn owner_spend_fixture(owner_index: usize) -> OwnerSpendFixture {
+        let env = TestProgramContextEnv::new("dispute-owner-spend").unwrap();
+        let dir = TestStorageDir::new("dispute-owner-spend-protocol");
+        let storage = dir.storage();
+        let key = || {
+            env.context
+                .key_manager
+                .next_keypair(BitcoinKeyType::P2tr)
+                .unwrap()
+        };
+        // Distinct take and dispute aggregated keys, and distinct member keys
+        let other_signer_env = TestProgramContextEnv::new("dispute-owner-spend-signer").unwrap();
+        let committee_signer = key();
+        let other_signer = other_signer_env
+            .context
+            .key_manager
+            .next_keypair(BitcoinKeyType::P2tr)
+            .unwrap();
+        let take_aggregated_key = env
+            .context
+            .key_manager
+            .new_musig2_session(vec![committee_signer, other_signer], committee_signer)
+            .unwrap();
+        assert_eq!(
+            take_aggregated_key,
+            other_signer_env
+                .context
+                .key_manager
+                .new_musig2_session(vec![committee_signer, other_signer], other_signer)
+                .unwrap()
+        );
+        let committee = Committee {
+            members: (0..3)
+                .map(|i| MemberData {
+                    role: if i == 2 {
+                        ParticipantRole::Verifier
+                    } else {
+                        ParticipantRole::Prover
+                    },
+                    take_key: key(),
+                    dispute_key: key(),
+                })
+                .collect(),
+            take_aggregated_key,
+            dispute_aggregated_key: key(),
+            packet_size: 1,
+            stream_denomination: 100_000,
+            settings: PacketSettings::default(),
+        };
+        let id = Uuid::new_v4();
+        let committee_id = Uuid::new_v4();
+        let speedup_key = key();
+        let funding_amount = 10_000_000;
+        let data = DisputeCoreData {
+            committee_id,
+            member_index: owner_index,
+            funding_utxo: (
+                "00".repeat(32).parse().unwrap(),
+                0,
+                Some(funding_amount),
+                Some(OutputType::segwit_key(funding_amount, &key()).unwrap()),
+            ),
+        };
+        let globals = &env.context.globals;
+        globals
+            .set_var(
+                &id,
+                &DisputeCoreData::name(),
+                VariableTypes::String(serde_json::to_string(&data).unwrap()),
+            )
+            .unwrap();
+        globals
+            .set_var(
+                &committee_id,
+                &Committee::name(),
+                VariableTypes::String(serde_json::to_string(&committee).unwrap()),
+            )
+            .unwrap();
+        globals
+            .set_var(&id, SPEEDUP_KEY, VariableTypes::PubKey(speedup_key))
+            .unwrap();
+
+        let mut fixture = OwnerSpendFixture {
+            env,
+            _other_signer_env: other_signer_env,
+            storage,
+            _dir: dir,
+            id,
+            protocol: Protocol::new(PROGRAM_TYPE_DISPUTE_CORE),
+            committee,
+        };
+        let handler = fixture.handler(owner_index);
+        let member = fixture.committee.members[owner_index].clone();
+        let take_aggregated_key = fixture.committee.take_aggregated_key;
+        let mut protocol = Protocol::new(PROGRAM_TYPE_DISPUTE_CORE);
+        let transaction_outputs = |protocol: &mut Protocol, name: &str| {
+            protocol
+                .add_transaction_output(
+                    name,
+                    &OutputType::segwit_key(20_000, &speedup_key).unwrap(),
+                )
+                .unwrap();
+            protocol
+                .add_transaction_output(
+                    name,
+                    &OutputType::segwit_key(SPEEDUP_VALUE, &speedup_key).unwrap(),
+                )
+                .unwrap();
+        };
+
+        handler
+            .create_wt_start_enabler_output(&mut protocol, &data, &fixture.committee)
+            .unwrap();
+        transaction_outputs(&mut protocol, WT_START_ENABLER_TX);
+        if member.role == ParticipantRole::Prover {
+            handler
+                .create_op_initial_deposit(&mut protocol, &fixture.committee, &data)
+                .unwrap();
+            transaction_outputs(&mut protocol, OP_INITIAL_DEPOSIT_TX);
+        }
+        protocol
+            .add_transaction_output(
+                PROTOCOL_FUNDING_TX,
+                &OutputType::segwit_key(SPEEDUP_VALUE, &speedup_key).unwrap(),
+            )
+            .unwrap();
+        protocol.compute_minimum_output_values().unwrap();
+        handler
+            .add_funding_change(&mut protocol, &member.dispute_key, &data)
+            .unwrap();
+        protocol
+            .build(&fixture.env.context.key_manager, PROGRAM_TYPE_DISPUTE_CORE)
+            .unwrap();
+
+        // The committee's setup signing: nonces, partial signatures, aggregated signature
+        let key_manager = &fixture.env.context.key_manager;
+        let other_key_manager = &fixture._other_signer_env.context.key_manager;
+        for name in fixture.spenders(owner_index) {
+            let message_id = protocol_builder::types::output::MessageId::new_string_id(
+                name,
+                PROTOCOL_FUNDING_OWNER_INPUT as u32,
+                PROTOCOL_FUNDING_OWNER_LEAF as u32,
+            );
+            let sighash = protocol
+                .get_hashed_message(
+                    name,
+                    PROTOCOL_FUNDING_OWNER_INPUT as u32,
+                    PROTOCOL_FUNDING_OWNER_LEAF as u32,
+                )
+                .unwrap()
+                .unwrap();
+            other_key_manager
+                .generate_nonce(
+                    &message_id,
+                    sighash.as_ref().to_vec(),
+                    &take_aggregated_key,
+                    PROGRAM_TYPE_DISPUTE_CORE,
+                    None,
+                )
+                .unwrap();
+        }
+        let my_nonces = key_manager
+            .get_my_pub_nonces(&take_aggregated_key, PROGRAM_TYPE_DISPUTE_CORE)
+            .unwrap();
+        let other_nonces = other_key_manager
+            .get_my_pub_nonces(&take_aggregated_key, PROGRAM_TYPE_DISPUTE_CORE)
+            .unwrap();
+        key_manager
+            .aggregate_nonces(
+                &take_aggregated_key,
+                PROGRAM_TYPE_DISPUTE_CORE,
+                HashMap::from([(other_signer, other_nonces)]),
+            )
+            .unwrap();
+        other_key_manager
+            .aggregate_nonces(
+                &take_aggregated_key,
+                PROGRAM_TYPE_DISPUTE_CORE,
+                HashMap::from([(committee_signer, my_nonces)]),
+            )
+            .unwrap();
+        let other_partials = other_key_manager
+            .get_my_partial_signatures(&take_aggregated_key, PROGRAM_TYPE_DISPUTE_CORE)
+            .unwrap();
+        key_manager
+            .save_partial_signatures_multi(
+                &take_aggregated_key,
+                PROGRAM_TYPE_DISPUTE_CORE,
+                HashMap::from([(other_signer, other_partials)]),
+            )
+            .unwrap();
+        protocol
+            .sign(key_manager, PROGRAM_TYPE_DISPUTE_CORE)
+            .unwrap();
+        for name in fixture.spenders(owner_index) {
+            assert!(protocol
+                .input_taproot_script_spend_signature(
+                    name,
+                    PROTOCOL_FUNDING_OWNER_INPUT,
+                    PROTOCOL_FUNDING_OWNER_LEAF
+                )
+                .unwrap()
+                .is_some());
+        }
+        handler.save_protocol(protocol.clone()).unwrap();
+        fixture.protocol = protocol;
+        fixture
+    }
+
+    #[test]
+    fn protocol_funding_outputs_are_bound_to_their_owner() {
+        // Operator-owned core: both outputs. Watchtower-owned core: only the start enabler pair.
+        for owner_index in [0, 2] {
+            let fixture = owner_spend_fixture(owner_index);
+            let committee = &fixture.committee;
+            let owner_key = committee.members[owner_index].dispute_key;
+            let secp = Secp256k1::new();
+            let funding = fixture
+                .protocol
+                .transaction_by_name(PROTOCOL_FUNDING_TX)
+                .unwrap();
+
+            // Expected output scripts, built here from the independent definitions
+            let expected_script_pubkey = |leaf_owner: &PublicKey| {
+                let leaf = scripts::aggregated_and_member_script(
+                    &committee.take_aggregated_key,
+                    leaf_owner,
+                )
+                .unwrap();
+                let spend_info = protocol_builder::scripts::build_taproot_spend_info(
+                    &secp,
+                    &XOnlyPublicKey::from(committee.take_aggregated_key),
+                    &[leaf],
+                )
+                .unwrap();
+                ScriptBuf::new_p2tr_tweaked(spend_info.output_key())
+            };
+            let old_key_path_only = |aggregated: &PublicKey| {
+                let spend_info = protocol_builder::scripts::build_taproot_spend_info(
+                    &secp,
+                    &XOnlyPublicKey::from(*aggregated),
+                    &[],
+                )
+                .unwrap();
+                ScriptBuf::new_p2tr_tweaked(spend_info.output_key())
+            };
+
+            let spenders = fixture.spenders(owner_index);
+            assert_eq!(spenders.len(), if owner_index == 0 { 4 } else { 2 });
+            for (vout, names) in [(0usize, &spenders[0..2]), (1, &spenders[2..])] {
+                if names.is_empty() {
+                    assert_eq!(owner_index, 2);
+                    assert!(fixture
+                        .protocol
+                        .transaction_by_name(OP_INITIAL_DEPOSIT_TX)
+                        .is_err());
+                    assert!(fixture
+                        .protocol
+                        .transaction_by_name(OP_SELF_DISABLER_TX)
+                        .is_err());
+                    continue;
+                }
+                let script_pubkey = funding.output[vout].script_pubkey.clone();
+                assert_eq!(script_pubkey, expected_script_pubkey(&owner_key));
+                // Not the old key-path-only outputs, not the dispute aggregated key, not
+                // another member's leaf
+                assert_ne!(
+                    script_pubkey,
+                    old_key_path_only(&committee.dispute_aggregated_key)
+                );
+                assert_ne!(
+                    script_pubkey,
+                    old_key_path_only(&committee.take_aggregated_key)
+                );
+                for (index, member) in committee.members.iter().enumerate() {
+                    if index != owner_index {
+                        assert_ne!(script_pubkey, expected_script_pubkey(&member.dispute_key));
+                    }
+                }
+
+                for name in names {
+                    let input = &fixture.protocol.inputs(name).unwrap()[0];
+                    assert!(
+                        matches!(input.spend_mode(), SpendMode::Script { leaf }
+                            if *leaf == PROTOCOL_FUNDING_OWNER_LEAF),
+                        "{name}: {}",
+                        input.spend_mode()
+                    );
+                    let OutputType::Taproot {
+                        internal_key,
+                        leaves,
+                        ..
+                    } = input.output_type().unwrap()
+                    else {
+                        panic!("{name}: not a taproot output");
+                    };
+                    assert_eq!(*internal_key, committee.take_aggregated_key);
+                    assert_eq!(leaves.len(), 1);
+                    let x_only = |key: &PublicKey| XOnlyPublicKey::from(*key).serialize();
+                    assert_eq!(
+                        leaves[0].get_script().as_bytes(),
+                        [
+                            &[0x20][..],
+                            &x_only(&committee.take_aggregated_key),
+                            &[0xad, 0x20],
+                            &x_only(&owner_key),
+                            &[0xac],
+                        ]
+                        .concat()
+                        .as_slice(),
+                        "{name}"
+                    );
+                }
+            }
+
+            // Nothing in the graph spends these outputs through the key path
+            for name in fixture.protocol.transaction_names() {
+                for input in fixture.protocol.inputs(&name).unwrap() {
+                    let spends_funding_output = input
+                        .output_type()
+                        .map(|output| {
+                            funding
+                                .output
+                                .iter()
+                                .take(2)
+                                .any(|out| out.script_pubkey == *output.get_script_pubkey())
+                        })
+                        .unwrap_or(false);
+                    if spends_funding_output && name != PROTOCOL_FUNDING_TX {
+                        assert!(
+                            input.spend_mode().is_script(),
+                            "{name}: {}",
+                            input.spend_mode()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Executes input 0 of the dispatched transaction against its real previous output
+    fn execute_owner_input(fixture: &OwnerSpendFixture, tx: &Transaction) -> bool {
+        use bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash};
+        use bitcoin_scriptexec::{Exec, ExecCtx, Options, TxTemplate};
+
+        let funding = fixture
+            .protocol
+            .transaction_by_name(PROTOCOL_FUNDING_TX)
+            .unwrap();
+        assert_eq!(tx.input.len(), 1);
+        assert_eq!(tx.input[0].previous_output.txid, funding.compute_txid());
+        let prevout = funding.output[tx.input[0].previous_output.vout as usize].clone();
+
+        let items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(|i| i.to_vec()).collect();
+        assert_eq!(items.len(), 4, "[owner sig, aggregated sig, leaf, control]");
+        let script = ScriptBuf::from_bytes(items[2].clone());
+        let control_block = ControlBlock::decode(&items[3]).unwrap();
+        // The leaf and control block commit to the real previous output
+        let output_key =
+            XOnlyPublicKey::from_slice(&prevout.script_pubkey.as_bytes()[2..]).unwrap();
+        assert!(control_block.verify_taproot_commitment(&Secp256k1::new(), output_key, &script));
+
+        let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        let mut exec = Exec::new(
+            ExecCtx::Tapscript,
+            Options::default(),
+            TxTemplate {
+                tx: tx.clone(),
+                prevouts: vec![prevout],
+                input_idx: 0,
+                taproot_annex_scriptleaf: Some((leaf_hash, None)),
+            },
+            script,
+            vec![items[0].clone(), items[1].clone()],
+        )
+        .unwrap();
+        while exec.exec_next().is_ok() {}
+        exec.result().unwrap().success
+    }
+
+    #[test]
+    fn only_the_owner_can_dispatch_the_protocol_funding_spends() {
+        let fixture = owner_spend_fixture(0);
+        let owner = fixture.handler(0);
+        let other_member = fixture.handler(1);
+        let watchtower = fixture.handler(2);
+        let context = &fixture.env.context;
+        let funding = fixture
+            .protocol
+            .transaction_by_name(PROTOCOL_FUNDING_TX)
+            .unwrap();
+
+        for name in fixture.spenders(0) {
+            // Owner: the returned transaction is valid against its real previous output
+            let (tx, _) = owner.get_transaction_by_name(name, context).unwrap();
+            assert!(execute_owner_input(&fixture, &tx), "{name}");
+
+            // Another member's dispute key signature instead of the owner's is rejected
+            let sighash = fixture
+                .protocol
+                .clone()
+                .get_hashed_message(name, 0, PROTOCOL_FUNDING_OWNER_LEAF as u32)
+                .unwrap()
+                .unwrap();
+            for member in [1, 2] {
+                let signature = context
+                    .key_manager
+                    .sign_schnorr_message(&sighash, &fixture.committee.members[member].dispute_key)
+                    .unwrap();
+                let mut forged = tx.clone();
+                let mut items: Vec<Vec<u8>> =
+                    forged.input[0].witness.iter().map(|i| i.to_vec()).collect();
+                items[0] = bitcoin::taproot::Signature {
+                    signature,
+                    sighash_type: bitcoin::TapSighashType::All,
+                }
+                .to_vec();
+                forged.input[0].witness = bitcoin::Witness::from_slice(&items);
+                assert!(
+                    !execute_owner_input(&fixture, &forged),
+                    "{name}: signature of member {member}"
+                );
+            }
+
+            // Non-owner nodes get no transaction
+            for node in [&other_member, &watchtower] {
+                let err = node.get_transaction_by_name(name, context).unwrap_err();
+                assert!(
+                    matches!(&err, BitVMXError::InvalidParameter(message)
+                        if message.contains("must be dispatched by member 0")),
+                    "{name}: {err:?}"
+                );
+            }
+
+            // The fee covers the measured vsize at the minimum relay feerate
+            let fee = funding.output[tx.input[0].previous_output.vout as usize]
+                .value
+                .to_sat()
+                - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+            assert!(fee >= tx.vsize() as u64, "{name}: fee {fee} < vsize");
+        }
     }
 }
