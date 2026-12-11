@@ -97,7 +97,19 @@ pub struct BitVMX<BC: BitcoinCoordinatorApi = BitcoinCoordinator> {
     shutdown: bool,
     /// Set once the indexer reaches the chain tip; until then a tick only syncs.
     chain_synced: bool,
+    /// Replaces the owner of monitor news, so tests can drive the news loop without a protocol.
+    #[cfg(test)]
+    news_owner: Option<NewsOwnerHook<BC>>,
 }
+
+/// Test replacement for the owner of a monitor news.
+#[cfg(test)]
+type NewsOwnerHook<BC> = Box<
+    dyn FnMut(
+        &bitcoin_coordinator::MonitorNews,
+        &ProgramContext<BC>,
+    ) -> Result<crate::types::ResultDisposition, BitVMXError>,
+>;
 
 impl<BC: BitcoinCoordinatorApi> Drop for BitVMX<BC> {
     fn drop(&mut self) {
@@ -152,6 +164,14 @@ impl BitVMX<crate::test_utils::BitcoinCoordinatorMock> {
     pub fn new_mock(config: Config) -> Result<Self, BitVMXError> {
         Self::new_with_coordinator_factory(config, false, |_, _, _| {
             Ok(crate::test_utils::BitcoinCoordinatorMock::new())
+        })
+    }
+
+    /// Like `new_mock`, with the coordinator mock keeping its registrations and acks in the client
+    /// store, as the real coordinator does.
+    pub fn new_mock_with_store(config: Config) -> Result<Self, BitVMXError> {
+        Self::new_with_coordinator_factory(config, false, |_, store, _| {
+            Ok(crate::test_utils::BitcoinCoordinatorMock::new().with_store(store))
         })
     }
 
@@ -287,6 +307,8 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             reporter,
             shutdown: false,
             chain_synced: false,
+            #[cfg(test)]
+            news_owner: None,
         })
     }
 

@@ -1,3 +1,4 @@
+use crate::error_handling::try_send_error_report;
 use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use crate::{
     bitvmx::Context,
@@ -22,14 +23,18 @@ use crate::{
         },
         variables::VariableTypes,
     },
-    types::{JobDispatcherType, ProgramContext},
+    types::{
+        ErrorReport, ErrorReportKind, ErrorScope, JobDispatcherType, ProgramContext,
+        ResultDisposition, RetryReason,
+    },
 };
-use bitcoin::{script::read_scriptint, Txid};
+use bitcoin::{script::read_scriptint, Transaction, Txid};
 use bitcoin_coordinator::TransactionStatus;
 use bitvmx_cpu_definitions::{memory::MemoryWitness, trace::*};
 use bitvmx_job_dispatcher_types::emulator_messages::EmulatorJobType;
 use console::style;
 use emulator::{decision::nary_search::NArySearchType, executor::utils::FailConfiguration};
+use protocol_builder::types::output::SpeedupData;
 use tracing::{info, warn};
 
 fn to_u8(bytes: &[u8]) -> Result<u8, BitVMXError> {
@@ -110,7 +115,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
     vout: Option<u32>,
     tx_status: TransactionStatus,
     program_context: &ProgramContext<BC>,
-) -> Result<(), BitVMXError> {
+) -> Result<ResultDisposition, BitVMXError> {
     let name = drp.get_transaction_name_by_id(tx_id)?;
     let TransactionStatus::Confirmed {
         block_height: current_height,
@@ -202,7 +207,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
 
             if leaf == timeout_leaf {
                 warn!("The timeout input for {name} was consumed");
-                return Ok(());
+                return Ok(ResultDisposition::Success);
             }
 
             let my_tx = ownership_table.is_my_tx(&name, drp.role());
@@ -386,7 +391,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
                     EXECUTE => {
                         // leaf 0 is prover_challenge_step, we lost
                         if leaf == 0 {
-                            return Ok(());
+                            return Ok(ResultDisposition::Success);
                         }
 
                         let execution_path = drp.get_execution_path()?;
@@ -577,7 +582,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
                     GET_HASHES_AND_STEP => {
                         // leaf 0 is prover_challenge_step2, we lost
                         if leaf == 0 {
-                            return Ok(());
+                            return Ok(ResultDisposition::Success);
                         }
 
                         let execution_path = drp.get_execution_path()?;
@@ -628,16 +633,13 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
         None => {
             if name == START_CH && drp.role() == ParticipantRole::Prover {
                 if let Some(auto_dispatch_input) = config.auto_dispatch_input {
-                    let (tx, speedup) = drp.get_transaction_by_name(
-                        &input_tx_name(auto_dispatch_input as u32),
-                        program_context,
-                    )?;
-
-                    info!(
-                        "Auto Dispatching input tx {}",
-                        &input_tx_name(auto_dispatch_input as u32)
-                    );
-                    drp.dispatch(program_context, tx, speedup, None)?;
+                    let disposition =
+                        dispatch_auto_input(drp, program_context, auto_dispatch_input, |name| {
+                            drp.get_transaction_by_name(name, program_context)
+                        })?;
+                    if disposition != ResultDisposition::Success {
+                        return Ok(disposition);
+                    }
                 }
             }
 
@@ -664,7 +666,54 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
             }
         }
     }
-    Ok(())
+    Ok(ResultDisposition::Success)
+}
+
+/// Dispatches the input transaction a prover sends automatically after START_CH. The input is
+/// provided by the user at any time. Until it is set, the news is retried instead of failing. Only an
+/// absent value counts as not set: lookup, type and storage errors still propagate.
+fn dispatch_auto_input<BC: BitcoinCoordinatorApi>(
+    drp: &DisputeResolutionProtocol,
+    program_context: &ProgramContext<BC>,
+    auto_dispatch_input: u8,
+    build: impl FnOnce(&str) -> Result<(Transaction, Option<SpeedupData>), BitVMXError>,
+) -> Result<ResultDisposition, BitVMXError> {
+    let input_key = program_input(auto_dispatch_input as u32, None);
+    if program_context
+        .globals
+        .get_var(&drp.ctx.id, &input_key)?
+        .is_none()
+    {
+        warn!(
+            "Program {}: dispute input {} is not set, START_CH will be retried",
+            drp.ctx.id, auto_dispatch_input
+        );
+        // Best effort: the report may repeat on every retry.
+        if let Err(e) = try_send_error_report(
+            &program_context.broker_channel,
+            &program_context.components_config.l2,
+            ErrorReport::new(
+                ErrorScope::Program(drp.ctx.id),
+                ErrorReportKind::NonFatal,
+                Some(format!(
+                    "dispute input {} is not set; the START_CH reaction will be retried",
+                    auto_dispatch_input
+                )),
+            ),
+        ) {
+            warn!("Failed to report the missing dispute input: {:?}", e);
+        }
+        return Ok(ResultDisposition::Retry(RetryReason::NewsNotReady {
+            retry_after: None,
+        }));
+    }
+
+    let input_name = input_tx_name(auto_dispatch_input as u32);
+    let (tx, speedup) = build(&input_name)?;
+
+    info!("Auto Dispatching input tx {}", &input_name);
+    drp.dispatch(program_context, tx, speedup, None)?;
+    Ok(ResultDisposition::Success)
 }
 
 fn handle_nary_common<BC: BitcoinCoordinatorApi>(
@@ -913,5 +962,123 @@ mod tests {
             table.get_timeout_tx("INPUT_0", Prover).unwrap().0,
             "PRE_COMMITMENT_TO".to_string()
         );
+    }
+
+    mod auto_input {
+        use super::super::*;
+        use crate::program::protocols::protocol_handler::ProtocolContext;
+        use crate::program::variables::VariableTypes;
+        use crate::test_utils::{TestProgramContextEnv, TestStorageDir};
+        use crate::types::OutgoingBitVMXApiMessages;
+        use bitcoin::{absolute::LockTime, transaction::Version};
+        use std::cell::Cell;
+        use uuid::Uuid;
+
+        const INPUT: u8 = 2;
+
+        fn drp(dir: &TestStorageDir) -> DisputeResolutionProtocol {
+            DisputeResolutionProtocol::new(ProtocolContext::new(
+                Uuid::new_v4(),
+                "dispute",
+                0,
+                dir.storage(),
+            ))
+        }
+
+        fn input_tx() -> Transaction {
+            Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::from_consensus(7),
+                input: vec![],
+                output: vec![],
+            }
+        }
+
+        #[test]
+        fn a_missing_input_is_retried_and_reported_for_the_program() {
+            let env = TestProgramContextEnv::new("auto-input-missing").unwrap();
+            let dir = TestStorageDir::new("auto-input-missing-protocol");
+            let drp = drp(&dir);
+            let built = Cell::new(false);
+
+            let disposition = dispatch_auto_input(&drp, &env.context, INPUT, |_| {
+                built.set(true);
+                Ok((input_tx(), None))
+            })
+            .unwrap();
+
+            assert_eq!(
+                disposition,
+                ResultDisposition::Retry(RetryReason::NewsNotReady { retry_after: None })
+            );
+            assert!(!built.get());
+            assert!(env.context.bitcoin_coordinator.dispatched().is_empty());
+            let reports: Vec<_> = env
+                .l2_messages()
+                .unwrap()
+                .into_iter()
+                .filter_map(|message| match message {
+                    OutgoingBitVMXApiMessages::Error(report) => Some(report),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].scope, ErrorScope::Program(drp.ctx.id));
+            assert_eq!(reports[0].kind, ErrorReportKind::NonFatal);
+            assert!(reports[0].detail.as_deref().unwrap().contains("is not set"));
+        }
+
+        #[test]
+        fn the_input_is_dispatched_once_when_it_is_set() {
+            let env = TestProgramContextEnv::new("auto-input-set").unwrap();
+            let dir = TestStorageDir::new("auto-input-set-protocol");
+            let drp = drp(&dir);
+            env.context
+                .globals
+                .set_var(
+                    &drp.ctx.id,
+                    &program_input(INPUT as u32, None),
+                    VariableTypes::Input(vec![1, 2, 3]),
+                )
+                .unwrap();
+
+            let disposition = dispatch_auto_input(&drp, &env.context, INPUT, |name| {
+                assert_eq!(name, "INPUT_2");
+                Ok((input_tx(), None))
+            })
+            .unwrap();
+
+            assert_eq!(disposition, ResultDisposition::Success);
+            let dispatched = env.context.bitcoin_coordinator.dispatched();
+            assert_eq!(dispatched.len(), 1);
+            assert_eq!(dispatched[0].tx, input_tx());
+            assert!(env.l2_messages().unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_lookup_error_is_not_read_as_a_missing_input() {
+            let env = TestProgramContextEnv::new("auto-input-lookup-error").unwrap();
+            let dir = TestStorageDir::new("auto-input-lookup-error-protocol");
+            let drp = drp(&dir);
+            // A value that cannot be read back as a variable.
+            env.storage()
+                .set(
+                    storage_backend::key::StorageKey::new([
+                        "bitvmx",
+                        "var",
+                        drp.ctx.id.to_string().as_str(),
+                        program_input(INPUT as u32, None).as_str(),
+                    ])
+                    .unwrap(),
+                    "not a variable",
+                    None,
+                )
+                .unwrap();
+
+            let result = dispatch_auto_input(&drp, &env.context, INPUT, |_| Ok((input_tx(), None)));
+
+            assert!(result.is_err());
+            assert!(env.context.bitcoin_coordinator.dispatched().is_empty());
+        }
     }
 }

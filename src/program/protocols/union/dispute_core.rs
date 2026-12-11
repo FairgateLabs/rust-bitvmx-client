@@ -2,6 +2,7 @@ use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use crate::types::ResultDisposition;
 use crate::{
     bitvmx::Context,
+    error_handling::{is_fatal, try_send_error_report},
     errors::BitVMXError,
     program::{
         participant::{ParticipantKeyDeclaration, ParticipantKeys, ParticipantRole, PublicKeyType},
@@ -32,8 +33,9 @@ use crate::{
     },
     spv_proof::get_spv_proof,
     types::{
-        OutgoingBitVMXApiMessages, ProgramContext, PROGRAM_TYPE_ACCEPT_PEGIN,
-        PROGRAM_TYPE_DISPUTE_CORE, PROGRAM_TYPE_DRP, PROGRAM_TYPE_FULL_PENALIZATION,
+        ErrorReport, ErrorReportKind, ErrorScope, OutgoingBitVMXApiMessages, ProgramContext,
+        PROGRAM_TYPE_ACCEPT_PEGIN, PROGRAM_TYPE_DISPUTE_CORE, PROGRAM_TYPE_DRP,
+        PROGRAM_TYPE_FULL_PENALIZATION,
     },
 };
 use bitcoin::{Amount, PublicKey, Transaction, Txid};
@@ -108,6 +110,17 @@ const OP_COSIGN_INIT_CHALLENGE_INDEX: usize = 0;
 const OP_COSIGN_TX_TIMELOCK_LEAF: usize = 0;
 
 const COSIGN_SLOT_SIZE: usize = 4;
+
+/// What a watchtower registered in reaction to a reveal.
+#[derive(Debug, PartialEq)]
+enum RevealReaction {
+    /// The operator is not penalized, so the reveal was challenged.
+    Challenged,
+    /// STOP_OP_WON_TX was registered.
+    StopDispatched,
+    /// STOP_OP_WON_TX could not be dispatched, so the reveal was challenged.
+    ChallengeDispatched { stop_error: String },
+}
 
 enum DisputeCoreTxType {
     WtStartEnabler {
@@ -2942,12 +2955,10 @@ impl DisputeCoreProtocol {
 
         let data = self.dispute_core_data(context)?;
 
-        // WT: Dispatch disabler if operator is already penalized.
-        if self.check_stop_op_won(context, &data, slot_index)? {
-            return Ok(());
-        }
-
-        self.dispatch_init_challenge(context, tx_name, tx_status, slot_index, &data)?;
+        // WT: stop the operator's win if it is already penalized, otherwise challenge the reveal.
+        self.react_to_penalized_reveal(context, &data, slot_index, || {
+            self.dispatch_init_challenge(context, tx_name, tx_status, slot_index, &data)
+        })?;
 
         Ok(())
     }
@@ -3076,40 +3087,118 @@ impl DisputeCoreProtocol {
         Ok(())
     }
 
-    fn check_stop_op_won<BC: BitcoinCoordinatorApi>(
+    /// Reaction of a watchtower to a reveal. When the operator is penalized, STOP_OP_WON_TX is
+    /// registered; if it cannot be built or registered, the failed attempt is removed from the
+    /// coordinator and the reveal is challenged instead. `challenge` registers the challenge and
+    /// any error from it propagates, so the reaction is retried and never reports success without
+    /// a registered stop or challenge.
+    fn react_to_penalized_reveal<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
         data: &DisputeCoreData,
         slot_index: usize,
-    ) -> Result<bool, BitVMXError> {
-        match load_penalized_member(
+        challenge: impl FnOnce() -> Result<(), BitVMXError>,
+    ) -> Result<RevealReaction, BitVMXError> {
+        let penalized_member = match load_penalized_member(
             context,
             data.committee_id,
             data.member_index,
             ParticipantRole::Prover,
         )? {
-            Some(penalized_member) => {
-                info!(
-                    id = self.ctx.my_idx,
-                    "Operator already penalized for member index: {}, skipping WT_INIT_CHALLENGE_TX dispatch",
-                    data.member_index
-                );
-
-                self.dispatch(
-                    context,
-                    DisputeCoreTxType::PenalizationStopOperatorWon {
-                        wt_index: penalized_member.challenger_index,
-                        op_index: penalized_member.member_index,
-                        slot_index,
-                    },
-                )?;
-
-                return Ok(true);
-            }
+            Some(penalized_member) => penalized_member,
             None => {
-                return Ok(false);
+                challenge()?;
+                return Ok(RevealReaction::Challenged);
             }
+        };
+
+        info!(
+            id = self.ctx.my_idx,
+            "Operator already penalized for member index: {}, dispatching STOP_OP_WON_TX",
+            data.member_index
+        );
+
+        let tx_type = DisputeCoreTxType::PenalizationStopOperatorWon {
+            wt_index: penalized_member.challenger_index,
+            op_index: penalized_member.member_index,
+            slot_index,
+        };
+        let tx_name = tx_type.tx_name();
+
+        let stop_error = match self.register_stop_op_won(context, &tx_type)? {
+            None => return Ok(RevealReaction::StopDispatched),
+            Some(stop_error) => stop_error,
+        };
+
+        error!(
+            id = self.ctx.my_idx,
+            "{} could not be dispatched for operator {} slot {}: {}. Challenging the reveal instead",
+            tx_name,
+            penalized_member.member_index,
+            slot_index,
+            stop_error
+        );
+        // Best effort: the report may repeat on every retry of this reaction.
+        if let Err(e) = try_send_error_report(
+            &context.broker_channel,
+            &context.components_config.l2,
+            ErrorReport::new(
+                ErrorScope::Program(self.ctx.id),
+                ErrorReportKind::NonFatal,
+                Some(format!(
+                    "{tx_name} could not be dispatched, the reveal is challenged instead: {stop_error}"
+                )),
+            ),
+        ) {
+            warn!(
+                id = self.ctx.my_idx,
+                "Failed to report the {} failure: {:?}", tx_name, e
+            );
         }
+
+        challenge()?;
+
+        Ok(RevealReaction::ChallengeDispatched {
+            stop_error: stop_error.to_string(),
+        })
+    }
+
+    /// Builds and registers STOP_OP_WON_TX. `Ok(None)` means it is registered. `Ok(Some(error))` means
+    /// it could not be built or registered for a reason that is not fatal; a failed registration was
+    /// cancelled under the context it was made with, so no partial registration is left behind.
+    /// Fatal errors, and a failure to cancel, are returned as `Err`.
+    fn register_stop_op_won<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_type: &DisputeCoreTxType,
+    ) -> Result<Option<BitVMXError>, BitVMXError> {
+        let tx_name = tx_type.tx_name();
+        let (tx, speedup, program_id) = match self.transaction_for(context, tx_type) {
+            Ok(built) => built,
+            Err(e) if is_fatal(&e) => return Err(e),
+            Err(e) => return Ok(Some(e)),
+        };
+        let txid = tx.compute_txid();
+
+        let error = match self.log_and_dispatch(
+            context,
+            &tx_name,
+            tx,
+            speedup,
+            tx_type.block_height(),
+            program_id,
+        ) {
+            Ok(()) => return Ok(None),
+            Err(e) if is_fatal(&e) => return Err(e),
+            Err(e) => e,
+        };
+
+        context.bitcoin_coordinator.cancel(
+            &[MonitorTarget::Transaction(txid)],
+            &Context::ProgramId(program_id).to_string()?,
+        )?;
+
+        Ok(Some(error))
     }
 
     fn handle_challenge_tx<BC: BitcoinCoordinatorApi>(
@@ -3555,6 +3644,26 @@ impl DisputeCoreProtocol {
             id = self.ctx.my_idx,
             "Dispatch {} from protocol {}", tx_name, self.ctx.id
         );
+        let (tx, speedup, program_id) = self.transaction_for(context, &tx_type)?;
+
+        self.log_and_dispatch(
+            context,
+            &tx_name,
+            tx,
+            speedup,
+            tx_type.block_height(),
+            program_id,
+        )
+    }
+
+    /// Builds the transaction of `tx_type` and the program that must be notified when it is mined.
+    /// Nothing is registered with the coordinator.
+    fn transaction_for<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_type: &DisputeCoreTxType,
+    ) -> Result<(Transaction, Option<SpeedupData>, Uuid), BitVMXError> {
+        let tx_name = tx_type.tx_name();
         let mut program_id = self.ctx.id;
 
         let (tx, speedup) = match tx_type {
@@ -3565,6 +3674,7 @@ impl DisputeCoreProtocol {
             DisputeCoreTxType::OperatorCosign { .. } => self.op_cosign_tx(&tx_name, context)?,
             DisputeCoreTxType::WtStartEnabler { wt_index }
             | DisputeCoreTxType::ClaimInit { wt_index, .. } => {
+                let wt_index = *wt_index;
                 let dispute_core_data = self.dispute_core_data(context)?;
                 let committee = self.committee(context)?;
                 let pid = get_dispute_core_pid(
@@ -3585,7 +3695,7 @@ impl DisputeCoreProtocol {
                 ..
             } => {
                 let (tx, speedup, _) =
-                    self.two_dispute_penalization_tx(slot_index_prev, slot_index_curr)?;
+                    self.two_dispute_penalization_tx(*slot_index_prev, *slot_index_curr)?;
                 (tx, speedup)
             }
             DisputeCoreTxType::WtStopperConsumer { .. }
@@ -3604,23 +3714,14 @@ impl DisputeCoreProtocol {
             DisputeCoreTxType::OperatorTake { slot_index, .. }
             | DisputeCoreTxType::OperatorWon { slot_index, .. } => {
                 let dispute_core_data: DisputeCoreData = self.dispute_core_data(context)?;
-                let pid = get_accept_pegin_pid(dispute_core_data.committee_id, slot_index);
+                let pid = get_accept_pegin_pid(dispute_core_data.committee_id, *slot_index);
                 let protocol = self.load_protocol_by_name(PROGRAM_TYPE_ACCEPT_PEGIN, pid)?;
                 program_id = pid; // Update program_id so it notify the correct program when TX is mined
                 protocol.get_transaction_by_name(&tx_name, context)?
             }
         };
 
-        self.log_and_dispatch(
-            context,
-            &tx_name,
-            tx,
-            speedup,
-            tx_type.block_height(),
-            program_id,
-        )?;
-
-        Ok(())
+        Ok((tx, speedup, program_id))
     }
 
     fn wt_start_enabler_tx<BC: BitcoinCoordinatorApi>(
@@ -4812,5 +4913,706 @@ mod tests {
                 .get_script_pubkey(),
             "OP speedup follows the WT speedup"
         );
+    }
+
+    /// STOP_OP_WON_TX: named routing and the reaction of a watchtower to a reveal of a penalized
+    /// operator, on a signed full penalization graph.
+    mod stop_op_won {
+        use super::*;
+        use crate::program::protocols::protocol_handler::{new_protocol_type, ProtocolType};
+        use crate::program::protocols::union::common::save_penalized_member;
+        use crate::program::protocols::union::full_penalization::FullPenalizationProtocol;
+        use crate::test_utils::MockTxState;
+        use bitcoin::secp256k1::XOnlyPublicKey;
+        use bitcoin_coordinator::errors::BitcoinCoordinatorError;
+        use std::cell::Cell;
+        use storage_backend::error::StorageError;
+
+        const SLOTS: usize = 2;
+        const WATCHTOWER: usize = 2;
+        const OPERATOR: usize = 0;
+        const SLOT: usize = 1;
+
+        // The committee's setup signing over every aggregated message of `protocol`
+        fn committee_sign(
+            protocol: &mut Protocol,
+            id: &str,
+            aggregated: &PublicKey,
+            signer: &PublicKey,
+            key_manager: &std::rc::Rc<key_manager::key_manager::KeyManager>,
+            other_signer: &PublicKey,
+            other_key_manager: &std::rc::Rc<key_manager::key_manager::KeyManager>,
+        ) {
+            let secp = Secp256k1::new();
+            let message_ids: Vec<String> = key_manager
+                .get_my_pub_nonces(aggregated, id)
+                .unwrap()
+                .into_iter()
+                .map(|(message_id, _)| message_id)
+                .collect();
+            assert!(!message_ids.is_empty());
+            for message_id in &message_ids {
+                let (rest, leaf) = message_id
+                    .strip_prefix("tx:")
+                    .unwrap()
+                    .rsplit_once("_sx:")
+                    .unwrap();
+                let (name, input) = rest.rsplit_once("_ix:").unwrap();
+                let (input, leaf): (usize, usize) = (input.parse().unwrap(), leaf.parse().unwrap());
+                let message = protocol
+                    .get_hashed_message(name, input as u32, leaf as u32)
+                    .unwrap()
+                    .unwrap();
+                // The key path message follows the last leaf and is tweaked by the leaves' root
+                let output_type = protocol.inputs(name).unwrap()[input]
+                    .output_type()
+                    .unwrap()
+                    .clone();
+                let tweak = match &output_type {
+                    OutputType::Taproot {
+                        internal_key,
+                        leaves,
+                        ..
+                    } if leaf == leaves.len() => {
+                        let spend_info = protocol_builder::scripts::build_taproot_spend_info(
+                            &secp,
+                            &XOnlyPublicKey::from(*internal_key),
+                            leaves,
+                        )
+                        .unwrap();
+                        let tweak = bitcoin::TapTweakHash::from_key_and_tweak(
+                            XOnlyPublicKey::from(*internal_key),
+                            spend_info.merkle_root(),
+                        )
+                        .to_scalar();
+                        Some(
+                            key_manager::musig2::secp256k1::Scalar::from_be_bytes(
+                                tweak.to_be_bytes(),
+                            )
+                            .unwrap(),
+                        )
+                    }
+                    _ => None,
+                };
+                other_key_manager
+                    .generate_nonce(message_id, message.as_ref().to_vec(), aggregated, id, tweak)
+                    .unwrap();
+            }
+            let my_nonces = key_manager.get_my_pub_nonces(aggregated, id).unwrap();
+            let other_nonces = other_key_manager.get_my_pub_nonces(aggregated, id).unwrap();
+            key_manager
+                .aggregate_nonces(
+                    aggregated,
+                    id,
+                    HashMap::from([(*other_signer, other_nonces)]),
+                )
+                .unwrap();
+            other_key_manager
+                .aggregate_nonces(aggregated, id, HashMap::from([(*signer, my_nonces)]))
+                .unwrap();
+            let other_partials = other_key_manager
+                .get_my_partial_signatures(aggregated, id)
+                .unwrap();
+            key_manager
+                .save_partial_signatures_multi(
+                    aggregated,
+                    id,
+                    HashMap::from([(*other_signer, other_partials)]),
+                )
+                .unwrap();
+            protocol.sign(key_manager, id).unwrap();
+        }
+
+        struct StopFixture {
+            env: TestProgramContextEnv,
+            _other_signer_env: TestProgramContextEnv,
+            storage: std::rc::Rc<storage_backend::storage::Storage>,
+            _dir: TestStorageDir,
+            committee_id: Uuid,
+            dispute_core_id: Uuid,
+            full_penalization_id: Uuid,
+            full_protocol: Protocol,
+            committee: Committee,
+        }
+
+        impl StopFixture {
+            fn dispute_core(&self) -> DisputeCoreProtocol {
+                match new_protocol_type(
+                    self.dispute_core_id,
+                    PROGRAM_TYPE_DISPUTE_CORE,
+                    WATCHTOWER,
+                    self.storage.clone(),
+                )
+                .unwrap()
+                {
+                    ProtocolType::DisputeCoreProtocol(protocol) => protocol,
+                    _ => unreachable!(),
+                }
+            }
+
+            fn full_penalization(&self) -> FullPenalizationProtocol {
+                match new_protocol_type(
+                    self.full_penalization_id,
+                    PROGRAM_TYPE_FULL_PENALIZATION,
+                    WATCHTOWER,
+                    self.storage.clone(),
+                )
+                .unwrap()
+                {
+                    ProtocolType::FullPenalizationProtocol(protocol) => protocol,
+                    _ => unreachable!(),
+                }
+            }
+
+            fn stop_name(slot: usize) -> String {
+                triple_indexed_name(STOP_OP_WON_TX, WATCHTOWER, OPERATOR, slot)
+            }
+
+            fn stop_txid(&self, slot: usize) -> Txid {
+                self.full_protocol
+                    .transaction_by_name(&Self::stop_name(slot))
+                    .unwrap()
+                    .compute_txid()
+            }
+
+            fn stop_context(&self) -> String {
+                Context::ProgramId(self.full_penalization_id)
+                    .to_string()
+                    .unwrap()
+            }
+
+            fn mock(&self) -> &crate::test_utils::BitcoinCoordinatorMock {
+                &self.env.context.bitcoin_coordinator
+            }
+
+            fn data(&self) -> DisputeCoreData {
+                self.dispute_core()
+                    .dispute_core_data(&self.env.context)
+                    .unwrap()
+            }
+
+            fn penalize(&self) {
+                save_penalized_member(
+                    &self.env.context,
+                    self.committee_id,
+                    &PenalizedMember {
+                        member_index: OPERATOR,
+                        role: ParticipantRole::Prover,
+                        challenger_index: WATCHTOWER,
+                    },
+                )
+                .unwrap();
+            }
+
+            /// The program-scoped `NonFatal` reports sent to L2.
+            fn reports(&self) -> Vec<ErrorReport> {
+                self.env
+                    .l2_messages()
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        OutgoingBitVMXApiMessages::Error(report) => Some(report),
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// Runs the reveal reaction with a challenge that registers a sentinel transaction.
+            fn react(
+                &self,
+                challenge_error: Option<BitVMXError>,
+                challenged: &Cell<u32>,
+            ) -> Result<RevealReaction, BitVMXError> {
+                let node = self.dispute_core();
+                let data = self.data();
+                node.react_to_penalized_reveal(&self.env.context, &data, SLOT, || {
+                    challenged.set(challenged.get() + 1);
+                    self.mock().dispatch(
+                        challenge_tx(),
+                        None,
+                        "challenge".to_string(),
+                        None,
+                        None,
+                    )?;
+                    match challenge_error {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    }
+                })
+            }
+        }
+
+        fn challenge_tx() -> Transaction {
+            Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::from_consensus(99),
+                input: vec![],
+                output: vec![],
+            }
+        }
+
+        fn challenge_txid() -> Txid {
+            challenge_tx().compute_txid()
+        }
+
+        fn non_fatal() -> BitcoinCoordinatorError {
+            BitcoinCoordinatorError::Internal("injected".to_string())
+        }
+
+        fn stop_fixture(signed: bool) -> StopFixture {
+            let env = TestProgramContextEnv::new("stop-op-won").unwrap();
+            env.context.bitcoin_coordinator.use_store(env.storage());
+            let other_signer_env = TestProgramContextEnv::new("stop-op-won-signer").unwrap();
+            let dir = TestStorageDir::new("stop-op-won-protocol");
+            let storage = dir.storage();
+            let key_manager = &env.context.key_manager;
+            let key = || key_manager.next_keypair(BitcoinKeyType::P2tr).unwrap();
+
+            let signer = key();
+            let other_signer = other_signer_env
+                .context
+                .key_manager
+                .next_keypair(BitcoinKeyType::P2tr)
+                .unwrap();
+            let dispute_aggregated_key = key_manager
+                .new_musig2_session(vec![signer, other_signer], signer)
+                .unwrap();
+            other_signer_env
+                .context
+                .key_manager
+                .new_musig2_session(vec![signer, other_signer], other_signer)
+                .unwrap();
+
+            let committee = Committee {
+                members: (0..3)
+                    .map(|i| MemberData {
+                        role: if i == 2 {
+                            ParticipantRole::Verifier
+                        } else {
+                            ParticipantRole::Prover
+                        },
+                        take_key: key(),
+                        dispute_key: key(),
+                    })
+                    .collect(),
+                take_aggregated_key: key(),
+                dispute_aggregated_key,
+                packet_size: SLOTS as u32,
+                stream_denomination: 100_000,
+                settings: PacketSettings::default(),
+            };
+
+            let committee_id = Uuid::new_v4();
+            let dispute_core_id =
+                get_dispute_core_pid(committee_id, &committee.members[OPERATOR].take_key);
+            let full_penalization_id = get_full_penalization_pid(committee_id);
+            let data = DisputeCoreData {
+                committee_id,
+                member_index: OPERATOR,
+                funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
+            };
+            let globals = &env.context.globals;
+            let set_json = |id: &Uuid, name: &str, value: String| {
+                globals
+                    .set_var(id, name, VariableTypes::String(value))
+                    .unwrap()
+            };
+            set_json(
+                &dispute_core_id,
+                &DisputeCoreData::name(),
+                serde_json::to_string(&data).unwrap(),
+            );
+            set_json(
+                &committee_id,
+                &Committee::name(),
+                serde_json::to_string(&committee).unwrap(),
+            );
+            set_json(
+                &full_penalization_id,
+                &FullPenalizationData::name(),
+                serde_json::to_string(&FullPenalizationData { committee_id }).unwrap(),
+            );
+
+            let mut fixture = StopFixture {
+                env,
+                _other_signer_env: other_signer_env,
+                storage,
+                _dir: dir,
+                committee_id,
+                dispute_core_id,
+                full_penalization_id,
+                full_protocol: Protocol::new("unused"),
+                committee,
+            };
+
+            // Full penalization graph: the stop transactions of this watchtower for the operator,
+            // connected to the disabler directory and to each slot's reveal like production.
+            let full = fixture.full_penalization();
+            let full_name = full.context().protocol_name.clone();
+            let mut protocol = Protocol::new(&full_name);
+            let aggregated_output = |value| {
+                OutputType::taproot(value, &fixture.committee.dispute_aggregated_key, &[]).unwrap()
+            };
+            let directory_name =
+                double_indexed_name(OP_DISABLER_DIRECTORY_TX, WATCHTOWER, OPERATOR);
+            create_transaction_reference(
+                &mut protocol,
+                &directory_name,
+                &mut vec![(
+                    "22".repeat(32).parse().unwrap(),
+                    0,
+                    Some(20_000),
+                    Some(aggregated_output(20_000)),
+                )],
+            )
+            .unwrap();
+            for slot in 0..SLOTS {
+                let reveal_name = double_indexed_name(REVEAL_INPUT_TX, OPERATOR, slot);
+                create_transaction_reference(
+                    &mut protocol,
+                    &reveal_name,
+                    &mut vec![(
+                        format!("{:064x}", 0x33 + slot).parse().unwrap(),
+                        0,
+                        Some(30_000),
+                        Some(aggregated_output(30_000)),
+                    )],
+                )
+                .unwrap();
+                let stop_name = StopFixture::stop_name(slot);
+                protocol
+                    .add_connection(
+                        "from_dis_directory",
+                        &directory_name,
+                        OutputSpec::Last,
+                        &stop_name,
+                        InputSpec::Auto(
+                            SighashType::taproot_all(),
+                            SpendMode::KeyOnly {
+                                key_path_sign: SignMode::Aggregate,
+                            },
+                        ),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                protocol
+                    .add_connection(
+                        "from_reveal_input",
+                        &reveal_name,
+                        OutputSpec::Index(0),
+                        &stop_name,
+                        InputSpec::Auto(
+                            SighashType::taproot_all(),
+                            SpendMode::KeyOnly {
+                                key_path_sign: SignMode::Aggregate,
+                            },
+                        ),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                add_speedups(&mut protocol, &stop_name, &fixture.committee).unwrap();
+            }
+            protocol.compute_minimum_output_values().unwrap();
+            protocol
+                .build(&fixture.env.context.key_manager, &full_name)
+                .unwrap();
+            if signed {
+                let committee_key = fixture.committee.dispute_aggregated_key;
+                committee_sign(
+                    &mut protocol,
+                    &full_name,
+                    &committee_key,
+                    &signer,
+                    &fixture.env.context.key_manager,
+                    &other_signer,
+                    &fixture._other_signer_env.context.key_manager,
+                );
+            }
+            full.save_protocol(protocol.clone()).unwrap();
+            fixture.full_protocol = protocol;
+            fixture
+        }
+
+        #[test]
+        fn the_named_stop_transaction_is_the_signed_graph_transaction() {
+            let fixture = stop_fixture(true);
+            let full = fixture.full_penalization();
+            let context = &fixture.env.context;
+            let name = StopFixture::stop_name(SLOT);
+
+            let (named, speedup) = full.get_transaction_by_name(&name, context).unwrap();
+            let (direct, _) = full.stop_operator_won_tx(&name).unwrap();
+
+            assert_eq!(named, direct);
+            assert!(speedup.is_none());
+            assert_eq!(named.compute_txid(), fixture.stop_txid(SLOT));
+            // Both inputs are the committee's key path spends.
+            assert!(named.input.iter().all(|input| input.witness.len() == 1));
+            // Inputs: the disabler directory output, then the reveal's operator-won enabler.
+            let inputs = fixture.full_protocol.inputs(&name).unwrap();
+            let value = |index: usize| {
+                inputs[index]
+                    .output_type()
+                    .unwrap()
+                    .get_value_or_err()
+                    .unwrap()
+                    .to_sat()
+            };
+            assert_eq!(inputs.len(), 2);
+            assert_eq!((value(0), value(1)), (20_000, 30_000));
+            // Names that are not stop transactions are still refused.
+            assert!(matches!(
+                full.get_transaction_by_name("NO_SUCH_TX_0_0_0", context),
+                Err(BitVMXError::InvalidTransactionName(_))
+            ));
+        }
+
+        #[test]
+        fn a_penalized_operators_reveal_registers_the_stop_transaction_and_no_challenge() {
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert_eq!(reaction, RevealReaction::StopDispatched);
+            assert_eq!(challenged.get(), 0);
+            let stop = fixture.stop_txid(SLOT);
+            assert_eq!(fixture.mock().registered(), vec![stop]);
+            assert_eq!(
+                fixture.mock().registration(stop),
+                Some((fixture.stop_context(), MockTxState::ToDispatch))
+            );
+            assert!(fixture.reports().is_empty());
+        }
+
+        #[test]
+        fn a_reveal_of_an_operator_that_is_not_penalized_is_challenged() {
+            let fixture = stop_fixture(true);
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert_eq!(reaction, RevealReaction::Challenged);
+            assert_eq!(challenged.get(), 1);
+            assert_eq!(fixture.mock().registered(), vec![challenge_txid()]);
+            assert!(fixture.reports().is_empty());
+        }
+
+        #[test]
+        fn a_stop_transaction_that_cannot_be_built_is_replaced_by_the_challenge() {
+            // The graph has no signatures, so building the transaction fails.
+            let fixture = stop_fixture(false);
+            fixture.penalize();
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert!(matches!(
+                reaction,
+                RevealReaction::ChallengeDispatched { .. }
+            ));
+            assert_eq!(challenged.get(), 1);
+            assert_eq!(fixture.mock().registered(), vec![challenge_txid()]);
+            assert!(fixture.mock().cancelled().is_empty());
+            let reports = fixture.reports();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].scope,
+                ErrorScope::Program(fixture.dispute_core_id)
+            );
+            assert_eq!(reports[0].kind, ErrorReportKind::NonFatal);
+        }
+
+        #[test]
+        fn a_partial_registration_is_removed_before_the_challenge() {
+            // The subscription was written, then the registration failed.
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            let stop = fixture.stop_txid(SLOT);
+            fixture.mock().fail_next_dispatch_after_monitor(non_fatal());
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert!(matches!(
+                reaction,
+                RevealReaction::ChallengeDispatched { .. }
+            ));
+            assert!(!fixture.mock().is_subscribed(stop, &fixture.stop_context()));
+            assert_eq!(fixture.mock().registration(stop), None);
+            assert_eq!(fixture.mock().registered(), vec![challenge_txid()]);
+            // The cancel used the context the stop transaction is registered with.
+            let cancelled = fixture.mock().cancelled();
+            assert_eq!(cancelled.len(), 1);
+            assert_eq!(cancelled[0].context, fixture.stop_context());
+            assert_eq!(cancelled[0].targets, vec![MonitorTarget::Transaction(stop)]);
+            assert_eq!(challenged.get(), 1);
+            assert_eq!(fixture.reports().len(), 1);
+        }
+
+        #[test]
+        fn a_recorded_registration_that_was_never_broadcast_is_removed_before_the_challenge() {
+            // The transaction was recorded, then the registration failed.
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            let stop = fixture.stop_txid(SLOT);
+            fixture.mock().fail_next_dispatch_after_insert(non_fatal());
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert!(matches!(
+                reaction,
+                RevealReaction::ChallengeDispatched { .. }
+            ));
+            assert_eq!(fixture.mock().registration(stop), None);
+            assert!(!fixture.mock().is_subscribed(stop, &fixture.stop_context()));
+            assert_eq!(fixture.mock().registered(), vec![challenge_txid()]);
+            assert!(fixture.mock().refused_cancels().is_empty());
+        }
+
+        #[test]
+        fn an_earlier_failed_registration_is_left_as_it_was_and_the_challenge_goes_on() {
+            // The directory fan-out registered the transaction earlier and it failed. The cancel of
+            // this attempt is refused (InvalidCancel) and does not change that record.
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            let stop = fixture.stop_txid(SLOT);
+            fixture
+                .mock()
+                .set_registration(stop, &fixture.stop_context(), MockTxState::Failed);
+            fixture.mock().fail_next_dispatch_after_monitor(non_fatal());
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert!(matches!(
+                reaction,
+                RevealReaction::ChallengeDispatched { .. }
+            ));
+            assert_eq!(
+                fixture.mock().registration(stop),
+                Some((fixture.stop_context(), MockTxState::Failed))
+            );
+            assert_eq!(fixture.mock().refused_cancels(), vec![stop]);
+            assert!(fixture.mock().is_subscribed(stop, &fixture.stop_context()));
+            assert_eq!(challenged.get(), 1);
+        }
+
+        #[test]
+        fn a_failed_stop_registration_is_registered_again_by_the_reveal() {
+            // A registration of the fan-out that failed (the reveal was not mined yet) is sent again.
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            let stop = fixture.stop_txid(SLOT);
+            fixture
+                .mock()
+                .set_registration(stop, &fixture.stop_context(), MockTxState::Failed);
+            let challenged = Cell::new(0);
+
+            let reaction = fixture.react(None, &challenged).unwrap();
+
+            assert_eq!(reaction, RevealReaction::StopDispatched);
+            assert_eq!(
+                fixture.mock().registration(stop),
+                Some((fixture.stop_context(), MockTxState::ToDispatch))
+            );
+            assert_eq!(challenged.get(), 0);
+        }
+
+        #[test]
+        fn a_fatal_registration_error_propagates_without_a_challenge() {
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            fixture
+                .mock()
+                .fail_next_dispatch(BitcoinCoordinatorError::StorageBackendError(
+                    StorageError::WriteError,
+                ));
+            let challenged = Cell::new(0);
+
+            let result = fixture.react(None, &challenged);
+
+            assert!(matches!(result, Err(ref e) if is_fatal(e)));
+            assert_eq!(challenged.get(), 0);
+            assert!(fixture.mock().cancelled().is_empty());
+            assert!(fixture.reports().is_empty());
+        }
+
+        #[test]
+        fn a_failing_cancel_propagates_without_a_challenge() {
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            fixture.mock().fail_next_dispatch_after_monitor(non_fatal());
+            fixture.mock().fail_next_cancel(non_fatal());
+            let challenged = Cell::new(0);
+
+            let result = fixture.react(None, &challenged);
+
+            assert!(result.is_err());
+            assert_eq!(challenged.get(), 0);
+        }
+
+        #[test]
+        fn a_failing_challenge_rolls_the_whole_reaction_back_and_the_retry_registers_the_stop() {
+            let fixture = stop_fixture(true);
+            fixture.penalize();
+            let stop = fixture.stop_txid(SLOT);
+            let store = fixture.env.storage();
+            fixture.mock().fail_next_dispatch_after_monitor(non_fatal());
+            let challenged = Cell::new(0);
+
+            // The reaction runs in the step's transaction. The stop attempt fails and is cancelled,
+            // then the challenge fails, so the step is rolled back.
+            store.begin_global_transaction().unwrap();
+            let result = fixture.react(
+                Some(BitVMXError::InvalidState("injected".into())),
+                &challenged,
+            );
+            store.rollback_global_transaction().unwrap();
+
+            assert!(result.is_err());
+            assert_eq!(challenged.get(), 1);
+            assert!(fixture.mock().registered().is_empty());
+            assert!(!fixture.mock().is_subscribed(stop, &fixture.stop_context()));
+            assert_eq!(fixture.mock().cancelled().len(), 1);
+
+            // The retry stops the operator without a challenge.
+            store.begin_global_transaction().unwrap();
+            let reaction = fixture.react(None, &challenged).unwrap();
+            store.commit_global_transaction().unwrap();
+            assert_eq!(reaction, RevealReaction::StopDispatched);
+            assert_eq!(fixture.mock().registered(), vec![stop]);
+            assert_eq!(challenged.get(), 1);
+        }
+
+        #[test]
+        fn the_stop_transaction_has_the_txid_of_the_directory_fan_out() {
+            // The fan-out builds `stop_operator_won_tx` for every slot and the reveal reaction builds
+            // the same transaction through the named route.
+            let fixture = stop_fixture(true);
+            let full = fixture.full_penalization();
+            for slot in 0..SLOTS {
+                let name = StopFixture::stop_name(slot);
+                let fan_out = full.stop_operator_won_tx(&name).unwrap().0;
+                let (tx, _, program_id) = fixture
+                    .dispute_core()
+                    .transaction_for(
+                        &fixture.env.context,
+                        &DisputeCoreTxType::PenalizationStopOperatorWon {
+                            wt_index: WATCHTOWER,
+                            op_index: OPERATOR,
+                            slot_index: slot,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(tx.compute_txid(), fan_out.compute_txid());
+                assert_eq!(tx, fan_out);
+                assert_eq!(program_id, fixture.full_penalization_id);
+            }
+        }
     }
 }
