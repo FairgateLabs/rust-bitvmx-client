@@ -175,6 +175,8 @@ impl ProtocolHandler for FullPenalizationProtocol {
             Ok(self.disabler_directory_tx(name, context, ParticipantRole::Verifier)?)
         } else if name.starts_with(WT_COSIGN_DISABLER_TX) {
             Ok(self.wt_cosign_disabler_tx(name, context)?)
+        } else if name.starts_with(STOP_OP_WON_TX) {
+            Ok(self.stop_operator_won_tx(name)?)
         } else {
             Err(BitVMXError::InvalidTransactionName(name.to_string()))
         }
@@ -933,7 +935,7 @@ impl FullPenalizationProtocol {
             .utxo()?)
     }
 
-    fn stop_operator_won_tx(
+    pub(super) fn stop_operator_won_tx(
         &self,
         name: &str,
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {

@@ -418,8 +418,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        tx_news::handle_tx_news(&self, tx_id, vout, tx_status, program_context)?;
-        Ok(ResultDisposition::Success)
+        tx_news::handle_tx_news(&self, tx_id, vout, tx_status, program_context)
     }
 
     fn build<BC: BitcoinCoordinatorApi>(

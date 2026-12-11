@@ -605,9 +605,11 @@ The transaction tags and owner-specific SPV notifications are described in
 
 The first directory transaction is dispatched by `DisputeCoreProtocol` after the corresponding claim gate succeeds. Individual disablers may also be requested by dispute core when it detects an already-penalized member during reimbursement, reveal, or cosign processing.
 
-### Current implementation note
+### Stop-operator-won requests
 
-`DisputeCoreProtocol` can request `STOP_OP_WON_TX_<wt>_<op>_<slot>` directly when it encounters an operator already penalized during reveal processing. `FullPenalizationProtocol` builds this action and uses it in its automatic directory fan-out, but its current `get_transaction_by_name` dispatcher does not include the `STOP_OP_WON_TX` prefix. Consequently, that direct cross-protocol request currently returns `InvalidTransactionName`; the directory-triggered fan-out remains available because it calls the internal builder directly.
+`DisputeCoreProtocol` can request `STOP_OP_WON_TX_<wt>_<op>_<slot>` by name when it observes the reveal of an operator that is already penalized. The directory fan-out registers the same transaction for every slot; if the reveal was not mined yet at that time, the registration fails and is sent again when the reveal is observed.
+
+If the stop transaction cannot be built or registered, the watchtower removes the failed registration and dispatches the regular challenge for the reveal instead. A registration that is accepted and later fails is reported to L2 like any other dispatch failure.
 
 ## RejectPegin
 

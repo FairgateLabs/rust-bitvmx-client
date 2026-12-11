@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- `STOP_OP_WON_TX_<wt>_<op>_<slot>` can be requested by name from dispute core, so the reveal of a penalized operator is stopped instead of failing the reveal reaction. A directory fan-out registration that failed because the reveal was not mined yet is sent again when the reveal is observed.
+- A reveal is still challenged when the stop transaction cannot be built or registered: the failed registration is removed and the regular challenge is dispatched.
+
 - Use keys-only setup for reject-pegin, retaining single-member script signing and automatic dispatch without requiring MuSig2 nonces.
 
 - Publish `FundsAdvanceSPV` only for `ADVANCE_FUNDS_TX`; funding-input notifications must not be submitted as the user payment proof.
