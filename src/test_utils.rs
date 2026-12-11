@@ -638,6 +638,11 @@ impl TestProgramContextEnv {
     pub fn coordinator_mock(&self) -> &BitcoinCoordinatorMock {
         &self.context.bitcoin_coordinator
     }
+
+    /// The main state store behind the context's globals and witnesses.
+    pub fn main_store(&self) -> Rc<Storage> {
+        self.env.storage.clone()
+    }
 }
 
 #[cfg(test)]

@@ -76,6 +76,10 @@ pub const OP_DISABLER_TX: &str = "OP_DISABLER_TX";
 pub const WT_DISABLER_TX: &str = "WT_DISABLER_TX";
 pub const WT_COSIGN_DISABLER_TX: &str = "WT_COSIGN_DISABLER_TX";
 pub const OP_LAZY_DISABLER_TX: &str = "OP_LAZY_DISABLER_TX";
+// Per slot records of the operator's dispute core on each node (names are indexed by the slot)
+pub const REIMBURSEMENT_KICKOFF_HEIGHT: &str = "REIMBURSEMENT_KICKOFF_HEIGHT";
+pub const KICKOFF_PROTECTION: &str = "KICKOFF_PROTECTION";
+pub const KICKOFF_PROTECTION_FAILED: &str = "KICKOFF_PROTECTION_FAILED";
 pub const OP_DISABLER_DIRECTORY_TX: &str = "OP_DISABLER_DIRECTORY_TX";
 pub const WT_DISABLER_DIRECTORY_TX: &str = "WT_DISABLER_DIRECTORY_TX";
 pub const FUNDING_TX: &str = "FUNDING_TX";

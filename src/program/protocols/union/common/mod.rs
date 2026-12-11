@@ -3,13 +3,19 @@ pub use shared::*;
 
 use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use bitcoin::{PublicKey, ScriptBuf, Txid};
-use key_manager::{key_manager::KeyManager, winternitz};
+use key_manager::{
+    key_manager::KeyManager,
+    verifier::SignatureVerifier,
+    winternitz::{self, WinternitzPublicKey, WinternitzSignature, WinternitzType},
+};
 use protocol_builder::{
     builder::Protocol,
     errors::ProtocolBuilderError,
     scripts::{ProtocolScript, SignMode},
     types::{input::SpendMode, output::AmountType, InputArgs, OutputType},
 };
+use serde::{Deserialize, Serialize};
+use storage_backend::{error::StorageError, key::StorageKey};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -278,6 +284,139 @@ pub struct WinternitzData<'a> {
     pub key_type: winternitz::WinternitzType,
     pub key_name: String,
     pub key_manager: &'a KeyManager,
+    /// When set, the signature goes through `sign_winternitz_once` with this key: the same
+    /// message can be presented again, a different one is refused.
+    pub replay_key: Option<WinternitzPublicKey>,
+}
+
+// Record of a signature this node produced with a one-time Winternitz key, kept in the key-manager
+// store in the same transaction as the key manager's used mark.
+#[derive(Serialize, Deserialize)]
+struct OwnWinternitzSignature {
+    index: u32,
+    key_type: WinternitzType,
+    public_key: WinternitzPublicKey,
+    message: Vec<u8>,
+    signature: WinternitzSignature,
+}
+
+/// Signs `message` with this node's one-time Winternitz key `public_key`, or presents again the
+/// signature it already produced for exactly this key, type and message. A different message is
+/// refused. The record is kept in the key-manager store, in the same transaction as the key
+/// manager's used mark, so one is never committed without the other.
+///
+/// Without an active global transaction on the key store this call owns one and commits or rolls
+/// it back. With one active (a news step), it joins it and never commits or rolls it back: errors
+/// are returned and the owner decides.
+pub fn sign_winternitz_once(
+    key_manager: &KeyManager,
+    public_key: &WinternitzPublicKey,
+    key_type: WinternitzType,
+    message: &[u8],
+) -> Result<WinternitzSignature, BitVMXError> {
+    let store = key_manager.storage();
+    let owned = match store.begin_global_transaction() {
+        Ok(()) => true,
+        Err(StorageError::GlobalTransactionAlreadyActiveError) => false,
+        Err(error) => return Err(error.into()),
+    };
+
+    let result = sign_winternitz_once_in_transaction(key_manager, public_key, key_type, message);
+
+    if owned {
+        match &result {
+            Ok(_) => store.commit_global_transaction()?,
+            Err(_) => {
+                if let Err(error) = store.rollback_global_transaction() {
+                    warn!("Could not roll back the one-time signature transaction: {error:?}");
+                }
+            }
+        }
+    }
+    result
+}
+
+fn sign_winternitz_once_in_transaction(
+    key_manager: &KeyManager,
+    public_key: &WinternitzPublicKey,
+    key_type: WinternitzType,
+    message: &[u8],
+) -> Result<WinternitzSignature, BitVMXError> {
+    if key_type != public_key.key_type() {
+        return Err(BitVMXError::InvalidParameter(format!(
+            "Winternitz key type {key_type:?} does not match the public key type {:?}",
+            public_key.key_type()
+        )));
+    }
+    let index = public_key.derivation_index()?;
+    let store = key_manager.storage();
+    let key = StorageKey::new(["client", "own_winternitz", index.to_string().as_str()])?;
+
+    if let Some(record) = store.get::<OwnWinternitzSignature>(&key, None)? {
+        if record.index != index || record.key_type != key_type || record.public_key != *public_key
+        {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "The recorded signature for one-time Winternitz key {index} belongs to another key"
+            )));
+        }
+        if record.message != message {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "refusing a second message for one-time Winternitz key {index}"
+            )));
+        }
+        if !SignatureVerifier::new().verify_winternitz_signature(
+            &record.signature,
+            message,
+            public_key,
+        ) {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "The recorded signature for one-time Winternitz key {index} does not verify"
+            )));
+        }
+        return Ok(record.signature);
+    }
+
+    let signature = key_manager.sign_winternitz_message_by_pubkey(message, public_key)?;
+    store.set(
+        &key,
+        OwnWinternitzSignature {
+            index,
+            key_type,
+            public_key: public_key.clone(),
+            message: message.to_vec(),
+            signature: signature.clone(),
+        },
+        None,
+    )?;
+    Ok(signature)
+}
+
+/// True if this node holds a record of a signature made with the one-time Winternitz key at `index`.
+pub fn has_own_winternitz_record(
+    key_manager: &KeyManager,
+    index: u32,
+) -> Result<bool, BitVMXError> {
+    let key = StorageKey::new(["client", "own_winternitz", index.to_string().as_str()])?;
+    Ok(key_manager
+        .storage()
+        .get::<OwnWinternitzSignature>(&key, None)?
+        .is_some())
+}
+
+/// The public key this node declared for `key_name` in the program `program_id`.
+pub fn own_winternitz_public_key<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    program_id: &Uuid,
+    key_name: &str,
+) -> Result<WinternitzPublicKey, BitVMXError> {
+    let keys: crate::program::participant::ParticipantKeys = context
+        .globals
+        .get_var(program_id, crate::program::setup::MY_KEYS)?
+        .ok_or_else(|| {
+            BitVMXError::InvalidParameter(format!("No own keys stored for program {program_id}"))
+        })
+        .and_then(|value| Ok(serde_json::from_str(&value.string()?)?))?;
+    Ok(keys.get_winternitz(key_name)?.clone())
 }
 
 pub enum InputSigningInfo<'a> {
@@ -394,11 +533,27 @@ impl<'a> InputSigningInfo<'a> {
                         ))
                     })?;
 
-            let wt_signature = wt_data.key_manager.sign_winternitz_message_by_index(
-                wt_data.data.as_slice(),
-                wt_data.key_type,
-                key.derivation_index(),
-            )?;
+            let wt_signature = match &wt_data.replay_key {
+                Some(public_key) => {
+                    if public_key.derivation_index()? != key.derivation_index() {
+                        return Err(BitVMXError::InvalidParameter(format!(
+                            "Winternitz key '{}' of the script is not the declared key",
+                            wt_data.key_name
+                        )));
+                    }
+                    sign_winternitz_once(
+                        wt_data.key_manager,
+                        public_key,
+                        wt_data.key_type,
+                        wt_data.data.as_slice(),
+                    )?
+                }
+                None => wt_data.key_manager.sign_winternitz_message_by_index(
+                    wt_data.data.as_slice(),
+                    wt_data.key_type,
+                    key.derivation_index(),
+                )?,
+            };
             args.push_winternitz_signature(wt_signature);
         }
 
@@ -586,4 +741,190 @@ pub fn get_reveal_output_value(members_count: usize) -> u64 {
 
 pub fn get_op_disabler_directory_output_value(members_count: usize) -> u64 {
     (SPEEDUP_VALUE * members_count as u64 + estimate_fee(2, members_count, 1)) / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::TestProgramContextEnv;
+    use key_manager::errors::KeyManagerError;
+
+    fn own_key_store(
+        env: &TestProgramContextEnv,
+    ) -> std::rc::Rc<storage_backend::storage::Storage> {
+        env.context.key_manager.storage()
+    }
+
+    fn issue(env: &TestProgramContextEnv, size: usize) -> WinternitzPublicKey {
+        env.context
+            .key_manager
+            .next_winternitz(size, WinternitzType::HASH160)
+            .unwrap()
+    }
+
+    #[test]
+    fn one_time_signature_is_presented_again_for_the_same_message_only() {
+        let env = TestProgramContextEnv::new("winternitz-once").unwrap();
+        let key_manager = &env.context.key_manager;
+        let public_key = issue(&env, 1);
+        let index = public_key.derivation_index().unwrap();
+
+        let first =
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap();
+        assert!(has_own_winternitz_record(key_manager, index).unwrap());
+        assert!(SignatureVerifier::new().verify_winternitz_signature(&first, &[1], &public_key));
+
+        // The locked key manager refuses a second signature for the key, even for this message,
+        // so a second answer can only come from the record
+        assert!(matches!(
+            key_manager.sign_winternitz_message_by_index(&[1], WinternitzType::HASH160, index),
+            Err(KeyManagerError::WinternitzIndexAlreadyUsed(used)) if used == index
+        ));
+        let second =
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap();
+        assert_eq!(first, second);
+
+        // Another message is refused, before and after the replay
+        let err = sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[2])
+            .unwrap_err();
+        assert!(
+            matches!(&err, BitVMXError::InvalidParameter(message)
+                if message.contains("refusing a second message")),
+            "{err:?}"
+        );
+        assert_eq!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap(),
+            first
+        );
+        // No global transaction is left open by any of the calls
+        let store = own_key_store(&env);
+        store.begin_global_transaction().unwrap();
+        store.rollback_global_transaction().unwrap();
+    }
+
+    #[test]
+    fn one_time_signature_record_is_bound_to_key_type_and_signature() {
+        let env = TestProgramContextEnv::new("winternitz-once-record").unwrap();
+        let key_manager = &env.context.key_manager;
+        let store = own_key_store(&env);
+        let public_key = issue(&env, 1);
+        let other_key = issue(&env, 1);
+        let index = public_key.derivation_index().unwrap();
+        let signature =
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap();
+        let other_signature =
+            sign_winternitz_once(key_manager, &other_key, WinternitzType::HASH160, &[1]).unwrap();
+
+        // A request whose type does not match the public key is refused
+        assert!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::SHA256, &[1]).is_err()
+        );
+        // A key the key manager never issued is refused
+        let foreign = TestProgramContextEnv::new("winternitz-once-foreign").unwrap();
+        let foreign_key = issue(&foreign, 1);
+        assert!(
+            sign_winternitz_once(key_manager, &foreign_key, WinternitzType::HASH160, &[1]).is_err()
+        );
+
+        let record_key =
+            StorageKey::new(["client", "own_winternitz", index.to_string().as_str()]).unwrap();
+        let record =
+            |public_key: &WinternitzPublicKey,
+             key_type: WinternitzType,
+             signature: &WinternitzSignature| OwnWinternitzSignature {
+                index,
+                key_type,
+                public_key: public_key.clone(),
+                message: vec![1],
+                signature: signature.clone(),
+            };
+
+        // A record whose signature does not verify
+        store
+            .set(
+                &record_key,
+                record(&public_key, WinternitzType::HASH160, &other_signature),
+                None,
+            )
+            .unwrap();
+        assert!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).is_err()
+        );
+        // A record of another key, and one of another type
+        store
+            .set(
+                &record_key,
+                record(&other_key, WinternitzType::HASH160, &signature),
+                None,
+            )
+            .unwrap();
+        assert!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).is_err()
+        );
+        store
+            .set(
+                &record_key,
+                record(&public_key, WinternitzType::SHA256, &signature),
+                None,
+            )
+            .unwrap();
+        assert!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).is_err()
+        );
+        // A corrupt record
+        store.set(&record_key, "not a record", None).unwrap();
+        assert!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).is_err()
+        );
+        // The intact record is accepted again
+        store
+            .set(
+                &record_key,
+                record(&public_key, WinternitzType::HASH160, &signature),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap(),
+            signature
+        );
+    }
+
+    #[test]
+    fn one_time_signature_joins_and_leaves_the_transaction_to_its_owner() {
+        let env = TestProgramContextEnv::new("winternitz-once-join").unwrap();
+        let key_manager = &env.context.key_manager;
+        let store = own_key_store(&env);
+        let public_key = issue(&env, 1);
+        let index = public_key.derivation_index().unwrap();
+
+        // Joined and rolled back by the owner: neither the used mark nor the record survive
+        store.begin_global_transaction().unwrap();
+        let rolled_back =
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap();
+        store.rollback_global_transaction().unwrap();
+        assert!(!has_own_winternitz_record(key_manager, index).unwrap());
+        let again =
+            sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[1]).unwrap();
+        assert_eq!(rolled_back, again);
+
+        // A failure inside a joined transaction is returned and the transaction stays open
+        store.begin_global_transaction().unwrap();
+        sign_winternitz_once(key_manager, &public_key, WinternitzType::HASH160, &[2]).unwrap_err();
+        assert!(matches!(
+            store.begin_global_transaction(),
+            Err(StorageError::GlobalTransactionAlreadyActiveError)
+        ));
+        store.rollback_global_transaction().unwrap();
+        assert!(has_own_winternitz_record(key_manager, index).unwrap());
+
+        // A failure in an owned transaction leaves nothing behind
+        let unissued = issue(
+            &TestProgramContextEnv::new("winternitz-once-other").unwrap(),
+            1,
+        );
+        sign_winternitz_once(key_manager, &unissued, WinternitzType::HASH160, &[1]).unwrap_err();
+        store.begin_global_transaction().unwrap();
+        store.rollback_global_transaction().unwrap();
+    }
 }

@@ -17,7 +17,7 @@ use protocol_builder::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::{
@@ -27,15 +27,15 @@ use crate::{
         participant::{ParticipantKeys, ParticipantRole},
         protocols::{
             claim::ClaimGate,
-            protocol_handler::{ProtocolContext, ProtocolHandler},
+            protocol_handler::{ProtocolContext, ProtocolHandler, ProtocolType},
             union::{
                 common::{
                     add_speedups, collect_input_signatures, create_transaction_reference,
                     double_indexed_name, extract_double_index, extract_triple_index,
                     get_dispute_core_pid, get_initial_deposit_output_type,
-                    get_op_disabler_directory_output_value, indexed_name, save_penalized_member,
-                    send_dispute_tx_notification, triple_indexed_name, InputSigningInfo,
-                    WinternitzData,
+                    get_op_disabler_directory_output_value, indexed_name,
+                    own_winternitz_public_key, save_penalized_member, send_dispute_tx_notification,
+                    triple_indexed_name, InputSigningInfo, WinternitzData,
                 },
                 dispute_core::{
                     CHALLENGE_KEY, OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF,
@@ -973,6 +973,19 @@ impl FullPenalizationProtocol {
 
         let mut protocol = self.load_protocol()?;
 
+        // The one-time challenge key of this node in the operator's dispute core, shared with
+        // CHALLENGE_TX of the same slot
+        let (_, op_index, slot_index) = extract_triple_index(name)?;
+        let committee_id = self.full_penalization_data(context)?.committee_id;
+        let committee = self.committee(context, committee_id)?;
+        let dispute_core_id =
+            get_dispute_core_pid(committee_id, &committee.members[op_index].take_key);
+        let challenge_key = own_winternitz_public_key(
+            context,
+            &dispute_core_id,
+            &indexed_name(CHALLENGE_KEY, slot_index),
+        )?;
+
         let args = collect_input_signatures(
             &mut protocol,
             name,
@@ -985,6 +998,7 @@ impl FullPenalizationProtocol {
                         key_type: WinternitzType::HASH160,
                         key_name: CHALLENGE_KEY.to_string(),
                         key_manager: &context.key_manager,
+                        replay_key: Some(challenge_key),
                     }),
                 },
                 InputSigningInfo::KeySpend { input_index: 1 },
@@ -1624,25 +1638,57 @@ impl FullPenalizationProtocol {
                 triple_indexed_name(STOP_OP_WON_TX, wt_index, op_index, slot_index);
             let (tx, speedup) = self.stop_operator_won_tx(&stop_op_won_name)?;
             txs.push((stop_op_won_name, tx, speedup));
-
-            let lazy_disabler_name =
-                triple_indexed_name(OP_LAZY_DISABLER_TX, wt_index, op_index, slot_index);
-
-            // This signature could fail if WT already used winternitz to sign reimbursement kickoff transaction to init the challenge.
-            // In this case, we want to skip creation of lazy disabler but we don't want to fail the whole batch just because of that.
-            let result = self.op_lazy_disabler_tx(&lazy_disabler_name, program_context);
-            if let Err(e) = &result {
-                warn!(
-                    id = self.ctx.my_idx,
-                    "Failed to create lazy disabler {}: {}. Skipping it.", lazy_disabler_name, e
-                );
-                continue;
-            }
-            let (tx, speedup) = result?;
-            txs.push((lazy_disabler_name, tx, speedup));
         }
 
         self.dispatch_batch(program_context, txs)?;
+
+        self.protect_confirmed_kickoffs(
+            program_context,
+            &committee,
+            &PenalizedMember {
+                member_index: op_index,
+                role: ParticipantRole::Prover,
+                challenger_index: wt_index,
+            },
+        )?;
+
+        Ok(())
+    }
+
+    // The lazy disabler of a slot can only be valid once its kickoff is confirmed and deep enough.
+    // The operator's dispute core on this node knows the confirmed kickoffs and schedules the lazy
+    // disabler, or the challenge, for each of them. Slots without a confirmed kickoff are handled
+    // when their kickoff confirms.
+    pub(super) fn protect_confirmed_kickoffs<BC: BitcoinCoordinatorApi>(
+        &self,
+        program_context: &ProgramContext<BC>,
+        committee: &Committee,
+        penalized: &PenalizedMember,
+    ) -> Result<(), BitVMXError> {
+        let data = self.full_penalization_data(program_context)?;
+        let dispute_core_id = get_dispute_core_pid(
+            data.committee_id,
+            &committee.members[penalized.member_index].take_key,
+        );
+        let ProtocolType::DisputeCoreProtocol(dispute_core) =
+            self.load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, dispute_core_id)?
+        else {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "Program {dispute_core_id} is not a dispute core"
+            )));
+        };
+        for slot_index in 0..committee.packet_size as usize {
+            if let Some(kickoff_height) =
+                dispute_core.kickoff_height(program_context, slot_index)?
+            {
+                dispute_core.protect_penalized_kickoff(
+                    program_context,
+                    slot_index,
+                    kickoff_height,
+                    penalized,
+                )?;
+            }
+        }
 
         Ok(())
     }
