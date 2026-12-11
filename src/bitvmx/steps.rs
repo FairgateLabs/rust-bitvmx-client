@@ -463,6 +463,82 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "union")]
+    #[test]
+    fn own_winternitz_signature_replays_after_key_commit_survives_lost_main_commit() {
+        use crate::program::protocols::union::common::{
+            has_own_winternitz_record, sign_winternitz_once,
+        };
+
+        let env = TestBitVMXEnv::new("own-winternitz-signing-replay").unwrap();
+        let store = env.bitvmx.store.clone();
+        let key_store = env.bitvmx.key_store.clone();
+        let key_manager = env.bitvmx.program_context.key_manager.clone();
+        let result_settled = test_key!("own-winternitz-result-settled");
+        let message = [3u8];
+        let public_key = key_manager
+            .next_winternitz(message.len(), WinternitzType::HASH160)
+            .unwrap();
+        let index = public_key.derivation_index().unwrap();
+        let mut first_signature = None;
+
+        // The process crashes after the key store, which holds the used mark and the signature
+        // record together, committed, but before the main store did
+        interrupt_after_key_commit(&store, &key_store, || {
+            store.set(&result_settled, true, None)?;
+            first_signature = Some(sign_winternitz_once(
+                &key_manager,
+                &public_key,
+                WinternitzType::HASH160,
+                &message,
+            )?);
+            Ok(())
+        });
+        assert_eq!(store.get::<bool>(&result_settled, None).unwrap(), None);
+        assert!(has_own_winternitz_record(&key_manager, index).unwrap());
+
+        // Redelivery presents the original signature and the step completes
+        let replayed_signature =
+            BitVMX::run_state_transaction(&store, &key_store, || -> Result<_, BitVMXError> {
+                store.set(&result_settled, true, None)?;
+                sign_winternitz_once(&key_manager, &public_key, WinternitzType::HASH160, &message)
+            })
+            .unwrap();
+
+        assert_eq!(replayed_signature, first_signature.unwrap());
+        assert_eq!(
+            store.get::<bool>(&result_settled, None).unwrap(),
+            Some(true)
+        );
+
+        // A step that rolls back both stores leaves neither the used mark nor the record
+        let other_key = key_manager
+            .next_winternitz(message.len(), WinternitzType::HASH160)
+            .unwrap();
+        let other_index = other_key.derivation_index().unwrap();
+        let rolled_back = BitVMX::run_state_transaction_committing_if(
+            &store,
+            &key_store,
+            || -> Result<_, BitVMXError> {
+                Ok((
+                    sign_winternitz_once(
+                        &key_manager,
+                        &other_key,
+                        WinternitzType::HASH160,
+                        &message,
+                    )?,
+                    false,
+                ))
+            },
+        )
+        .unwrap();
+        assert!(!has_own_winternitz_record(&key_manager, other_index).unwrap());
+        let signed_again =
+            sign_winternitz_once(&key_manager, &other_key, WinternitzType::HASH160, &message)
+                .unwrap();
+        assert_eq!(rolled_back, signed_again);
+    }
+
     #[test]
     fn setup_exchange_replays_after_key_commit_survives_lost_main_commit() {
         let first = TestBitVMXEnv::new("replay-first").unwrap();

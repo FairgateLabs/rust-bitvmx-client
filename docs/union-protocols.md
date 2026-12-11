@@ -186,6 +186,21 @@ Two automatic routes load transactions owned by other protocol handlers:
 
 For this reason, those protocols must be set up before the corresponding runtime event can occur.
 
+### Kickoffs of penalized operators
+
+`CHALLENGE_TX_<slot>` and `OP_LAZY_DISABLER_TX_<wt>_<op>_<slot>` spend the same leaf of the kickoff output with the
+same one-time Winternitz key. Both signatures go through one routine that records the signature next to the key
+manager's used mark and presents it again for the same message, so either transaction can be built after the other.
+
+For each confirmed kickoff, the dispute core of the operator on every other node stores the confirmed height
+(`REIMBURSEMENT_KICKOFF_HEIGHT_<slot>`). When the operator is penalized, whether before or after the kickoff
+confirms, each node schedules the lazy disabler at that height plus `short_timelock`. If it cannot be dispatched, the
+node dispatches the challenge at the same height instead. The choice is recorded (`KICKOFF_PROTECTION_<slot>`,
+`lazy` or `challenge`) in the step that dispatches it, and a node with a record sends nothing more for that slot,
+including on repeated kickoff news. A transient failure is returned as an error and the step is retried. A one-time
+challenge key used before signatures were recorded cannot be presented again: the slot is recorded as failed
+(`KICKOFF_PROTECTION_FAILED_<slot>`) and reported as an error, and it is not protected by that node.
+
 ## AcceptPegin
 
 The Rust implementation is named `AcceptPegInProtocol`.

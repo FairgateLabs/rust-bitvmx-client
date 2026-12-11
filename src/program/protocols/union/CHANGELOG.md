@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- Challenge signatures are recorded and presented again. `CHALLENGE_TX` and `OP_LAZY_DISABLER_TX` spend the same
+  kickoff leaf with the same one-time Winternitz key, and the key manager refused the second signature, so a lazy
+  disabler could fail after a challenge and the challenge could fail after a lazy disabler. These two signatures now
+  go through `sign_winternitz_once`: it keeps a record in the key-manager store, committed with the key manager's
+  used mark, and presents the same signature again for the same key, type and message. A different message is
+  refused. Other Winternitz signing paths are not changed, and the wider key-manager fix for them (BitVMX issue 405)
+  is pending.
+- Lazy disablers are scheduled at the confirmed kickoff height plus `short_timelock` instead of being sent when the
+  operator is penalized. Every confirmed kickoff of a penalized operator is protected by a lazy disabler or, when it
+  cannot be dispatched, by a challenge, whichever event comes first (the penalization or the kickoff), and this node
+  sends at most one of them per slot. Transient failures are returned so the step is retried.
+- A one-time challenge key that was used before this change has no record and cannot be presented again. That
+  slot is not protected: it is recorded (`KICKOFF_PROTECTION_FAILED_<slot>`) and reported as an error, and a new
+  setup avoids it.
 - Use keys-only setup for reject-pegin, retaining single-member script signing and automatic dispatch without requiring MuSig2 nonces.
 
 - Publish `FundsAdvanceSPV` only for `ADVANCE_FUNDS_TX`; funding-input notifications must not be submitted as the user payment proof.

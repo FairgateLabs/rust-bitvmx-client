@@ -16,8 +16,9 @@ use crate::{
                     extract_index_from_claim_gate, get_accept_pegin_pid, get_dispatch_action,
                     get_dispute_channel_pid, get_dispute_core_pid, get_dispute_pair_key_name,
                     get_full_penalization_pid, get_initial_deposit_output_type, get_my_idx,
-                    get_op_disabler_directory_output_value, get_reveal_output_value, indexed_name,
-                    load_penalized_member, send_dispute_tx_notification, set_my_idx,
+                    get_op_disabler_directory_output_value, get_reveal_output_value,
+                    has_own_winternitz_record, indexed_name, load_penalized_member,
+                    own_winternitz_public_key, send_dispute_tx_notification, set_my_idx,
                     triple_indexed_name, InputSigningInfo, WinternitzData,
                 },
                 dispute_core_claim_gate::{
@@ -180,6 +181,7 @@ enum DisputeCoreTxType {
         wt_index: usize,
         op_index: usize,
         slot_index: usize,
+        block_height: Option<u32>,
     },
     PenalizationWatchtowerCosignDisabler {
         wt_index: usize,
@@ -256,6 +258,7 @@ impl DisputeCoreTxType {
                 wt_index,
                 op_index,
                 slot_index,
+                ..
             } => triple_indexed_name(OP_LAZY_DISABLER_TX, *wt_index, *op_index, *slot_index),
             DisputeCoreTxType::PenalizationWatchtowerCosignDisabler {
                 wt_index,
@@ -289,6 +292,9 @@ impl DisputeCoreTxType {
             DisputeCoreTxType::OperatorNoCosign { block_height, .. } => *block_height,
             DisputeCoreTxType::InputNotRevealed { block_height, .. } => *block_height,
             DisputeCoreTxType::ClaimInit { block_height, .. } => *block_height,
+            DisputeCoreTxType::PenalizationOperatorLazyDisabler { block_height, .. } => {
+                *block_height
+            }
             _ => None,
         }
     }
@@ -1705,6 +1711,7 @@ impl DisputeCoreProtocol {
                     key_name: indexed_name(PEGOUT_ID_KEY, slot_index),
                     key_type: WinternitzType::HASH160,
                     key_manager: context.key_manager.as_ref(),
+                    replay_key: None,
                 }),
             }],
         )?;
@@ -1729,6 +1736,14 @@ impl DisputeCoreProtocol {
 
         let mut protocol = self.load_protocol()?;
 
+        // The one-time challenge key of this node, shared with the lazy disabler of the same slot
+        let slot_index = extract_index(name, CHALLENGE_TX)?;
+        let challenge_key = own_winternitz_public_key(
+            context,
+            &self.ctx.id,
+            &indexed_name(CHALLENGE_KEY, slot_index),
+        )?;
+
         let args = collect_input_signatures(
             &mut protocol,
             name,
@@ -1740,6 +1755,7 @@ impl DisputeCoreProtocol {
                     key_name: CHALLENGE_KEY.to_string(),
                     key_type: WinternitzType::HASH160,
                     key_manager: context.key_manager.as_ref(),
+                    replay_key: Some(challenge_key),
                 }),
             }],
         )?;
@@ -3191,6 +3207,7 @@ impl DisputeCoreProtocol {
                     key_name: indexed_name(SLOT_ID_KEY, slot_index as usize),
                     key_type: WinternitzType::HASH160,
                     key_manager: context.key_manager.as_ref(),
+                    replay_key: None,
                 }),
             }],
         )?;
@@ -3321,6 +3338,14 @@ impl DisputeCoreProtocol {
         let committee = self.committee(context)?;
         let settings = committee.settings;
 
+        // The confirmed height is the reference of every later protection of this kickoff
+        let kickoff_height = self.get_dispatch_height(tx_status, 0)?;
+        context.globals.set_var(
+            &self.ctx.id,
+            &indexed_name(REIMBURSEMENT_KICKOFF_HEIGHT, slot_index),
+            VariableTypes::Number(kickoff_height),
+        )?;
+
         if self.is_my_dispute_core(context)? {
             info!("My dispute_core. Dispatch OP Take for slot: {}", slot_index);
 
@@ -3335,14 +3360,34 @@ impl DisputeCoreProtocol {
                 },
             )?;
         } else {
-            info!("Not my dispute_core, checking lazy disabler and challenge");
+            info!("Not my dispute_core, checking penalization and challenge");
 
-            if self.check_op_lazy_disabler(context, slot_index)? {
-                info!("Dispatching lazy disabler for slot: {}", slot_index);
+            let data = self.dispute_core_data(context)?;
+            if let Some(penalized_member) = load_penalized_member(
+                context,
+                data.committee_id,
+                data.member_index,
+                ParticipantRole::Prover,
+            )? {
+                info!(
+                    id = self.ctx.my_idx,
+                    "Operator already penalized for member index: {}, protecting slot {}",
+                    data.member_index,
+                    slot_index
+                );
+                self.protect_penalized_kickoff(
+                    context,
+                    slot_index,
+                    kickoff_height,
+                    &penalized_member,
+                )?;
                 return Ok(());
             }
 
-            if !self.validate_reimbursement(context, slot_index, tx_status, tx_name)? {
+            // Repeated or replayed news for a kickoff that is already protected
+            if self.kickoff_protection(context, slot_index)?.is_none()
+                && !self.validate_reimbursement(context, slot_index, tx_status, tx_name)?
+            {
                 info!("Dispatching challenge for slot: {}", slot_index);
                 self.dispatch(
                     context,
@@ -3353,6 +3398,7 @@ impl DisputeCoreProtocol {
                         ),
                     },
                 )?;
+                self.set_kickoff_protection(context, slot_index, "challenge")?;
             }
         }
 
@@ -3364,6 +3410,143 @@ impl DisputeCoreProtocol {
         )?;
 
         Ok(())
+    }
+
+    /// Confirmed height of the kickoff of this slot, if this node has seen it.
+    pub fn kickoff_height<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+    ) -> Result<Option<u32>, BitVMXError> {
+        context
+            .globals
+            .get_var(
+                &self.ctx.id,
+                &indexed_name(REIMBURSEMENT_KICKOFF_HEIGHT, slot_index),
+            )?
+            .map(|value| value.number())
+            .transpose()
+    }
+
+    // "challenge" or "lazy" once this node scheduled the transaction that spends the kickoff output
+    fn kickoff_protection<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+    ) -> Result<Option<String>, BitVMXError> {
+        context
+            .globals
+            .get_var(&self.ctx.id, &indexed_name(KICKOFF_PROTECTION, slot_index))?
+            .map(|value| value.string())
+            .transpose()
+    }
+
+    fn set_kickoff_protection<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+        kind: &str,
+    ) -> Result<(), BitVMXError> {
+        context.globals.set_var(
+            &self.ctx.id,
+            &indexed_name(KICKOFF_PROTECTION, slot_index),
+            VariableTypes::String(kind.to_string()),
+        )
+    }
+
+    /// Spends the kickoff output of a penalized operator at most once from this node: with the
+    /// lazy disabler once the kickoff is deep enough, or with the challenge when that cannot be
+    /// dispatched. Transient failures are returned so the step is retried. A one-time challenge
+    /// key that was consumed without a record cannot be presented again, which is recorded and
+    /// reported instead.
+    pub fn protect_penalized_kickoff<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+        kickoff_height: u32,
+        penalized: &PenalizedMember,
+    ) -> Result<(), BitVMXError> {
+        if self.kickoff_protection(context, slot_index)?.is_some() {
+            info!(
+                "Kickoff of slot {} already protected by this node, nothing to dispatch",
+                slot_index
+            );
+            return Ok(());
+        }
+        let failed_name = indexed_name(KICKOFF_PROTECTION_FAILED, slot_index);
+        if context
+            .globals
+            .get_var(&self.ctx.id, &failed_name)?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let short_timelock = self.committee(context)?.settings.short_timelock;
+        let height = kickoff_height + short_timelock as u32;
+
+        let lazy = self.dispatch(
+            context,
+            DisputeCoreTxType::PenalizationOperatorLazyDisabler {
+                wt_index: penalized.challenger_index,
+                op_index: penalized.member_index,
+                slot_index,
+                block_height: Some(height),
+            },
+        );
+        let lazy_error = match lazy {
+            Ok(()) => return self.set_kickoff_protection(context, slot_index, "lazy"),
+            Err(error) => error,
+        };
+        warn!(
+            "Lazy disabler of slot {} could not be dispatched: {}. Falling back to the challenge",
+            slot_index, lazy_error
+        );
+
+        let challenge_error = match self.dispatch(
+            context,
+            DisputeCoreTxType::Challenge {
+                slot_index,
+                block_height: Some(height),
+            },
+        ) {
+            Ok(()) => return self.set_kickoff_protection(context, slot_index, "challenge"),
+            Err(error) => error,
+        };
+
+        // Only a key consumed before the signatures were recorded is unrecoverable
+        let key_index = own_winternitz_public_key(
+            context,
+            &self.ctx.id,
+            &indexed_name(CHALLENGE_KEY, slot_index),
+        )?
+        .derivation_index()?;
+        let used_without_record = |error: &BitVMXError| {
+            matches!(
+                error,
+                BitVMXError::KeyManagerError(
+                    key_manager::errors::KeyManagerError::WinternitzIndexAlreadyUsed(index)
+                ) if *index == key_index
+            )
+        };
+        if used_without_record(&lazy_error)
+            && used_without_record(&challenge_error)
+            && !has_own_winternitz_record(&context.key_manager, key_index)?
+        {
+            error!(
+                "Kickoff of slot {} cannot be protected: its one-time challenge key was used before \
+                 signatures were recorded. Lazy disabler: {}. Challenge: {}",
+                slot_index, lazy_error, challenge_error
+            );
+            context.globals.set_var(
+                &self.ctx.id,
+                &failed_name,
+                VariableTypes::String(format!("challenge key {} used without a record", key_index)),
+            )?;
+            return Ok(());
+        }
+
+        Err(challenge_error)
     }
 
     fn validate_reimbursement<BC: BitcoinCoordinatorApi>(
@@ -3433,44 +3616,6 @@ impl DisputeCoreProtocol {
 
         info!("Reimbursement kickoff transaction validated successfully.");
         Ok(true)
-    }
-
-    fn check_op_lazy_disabler<BC: BitcoinCoordinatorApi>(
-        &self,
-        context: &ProgramContext<BC>,
-        slot_index: usize,
-    ) -> Result<bool, BitVMXError> {
-        let data = self.dispute_core_data(context)?;
-
-        // Check if operator is already penalized
-        match load_penalized_member(
-            context,
-            data.committee_id,
-            data.member_index,
-            ParticipantRole::Prover,
-        )? {
-            Some(penalized_member) => {
-                info!(
-                    id = self.ctx.my_idx,
-                    "Operator already penalized for member index: {}, skipping CHALLENGE_TX dispatch",
-                    data.member_index
-                );
-
-                self.dispatch(
-                    context,
-                    DisputeCoreTxType::PenalizationOperatorLazyDisabler {
-                        wt_index: penalized_member.challenger_index,
-                        op_index: penalized_member.member_index,
-                        slot_index,
-                    },
-                )?;
-
-                return Ok(true);
-            }
-            None => {
-                return Ok(false);
-            }
-        }
     }
 
     fn send_union_spv_notification<BC: BitcoinCoordinatorApi>(
@@ -4452,8 +4597,11 @@ impl DisputeCoreProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::protocols::protocol_handler::{new_protocol_type, ProtocolType};
+    use crate::program::protocols::union::common::save_penalized_member;
     use crate::test_utils::{TestProgramContextEnv, TestStorageDir};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use bitcoin::{taproot::LeafVersion, ScriptBuf, XOnlyPublicKey};
 
     fn test_key(byte: u8) -> PublicKey {
         let secp = Secp256k1::new();
@@ -4811,6 +4959,883 @@ mod tests {
                 .unwrap()
                 .get_script_pubkey(),
             "OP speedup follows the WT speedup"
+        );
+    }
+
+    // ---- one-time challenge signatures and the protection of kickoffs of penalized operators ----
+
+    const PROTECTION_SLOTS: usize = 4;
+    // The full penalization graph of the fixture has no lazy disabler for this slot
+    const SLOT_WITHOUT_LAZY_DISABLER: usize = 3;
+    const WATCHTOWER: usize = 2;
+    const OPERATOR: usize = 0;
+
+    struct ProtectionFixture {
+        env: TestProgramContextEnv,
+        _other_signer_env: TestProgramContextEnv,
+        storage: std::rc::Rc<storage_backend::storage::Storage>,
+        _dir: TestStorageDir,
+        committee_id: Uuid,
+        dispute_core_id: Uuid,
+        full_penalization_id: Uuid,
+        dispute_protocol: Protocol,
+        full_protocol: Protocol,
+        committee: Committee,
+    }
+
+    impl ProtectionFixture {
+        fn dispute_core(&self, my_idx: usize) -> DisputeCoreProtocol {
+            match new_protocol_type(
+                self.dispute_core_id,
+                PROGRAM_TYPE_DISPUTE_CORE,
+                my_idx,
+                self.storage.clone(),
+            )
+            .unwrap()
+            {
+                ProtocolType::DisputeCoreProtocol(protocol) => protocol,
+                _ => unreachable!(),
+            }
+        }
+
+        fn full_penalization(
+            &self,
+            my_idx: usize,
+        ) -> crate::program::protocols::union::full_penalization::FullPenalizationProtocol {
+            match new_protocol_type(
+                self.full_penalization_id,
+                PROGRAM_TYPE_FULL_PENALIZATION,
+                my_idx,
+                self.storage.clone(),
+            )
+            .unwrap()
+            {
+                ProtocolType::FullPenalizationProtocol(protocol) => protocol,
+                _ => unreachable!(),
+            }
+        }
+
+        fn kickoff_status(&self, slot: usize, height: u32) -> (TransactionStatus, Txid, String) {
+            let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, slot);
+            let tx = self
+                .dispute_protocol
+                .transaction_by_name(&name)
+                .unwrap()
+                .clone();
+            let txid = tx.compute_txid();
+            (
+                TransactionStatus::new(tx, height, "00".repeat(32).parse().unwrap(), 1),
+                txid,
+                name,
+            )
+        }
+
+        fn short_timelock(&self) -> u32 {
+            self.committee.settings.short_timelock as u32
+        }
+
+        fn lazy_name(&self, slot: usize) -> String {
+            triple_indexed_name(OP_LAZY_DISABLER_TX, WATCHTOWER, OPERATOR, slot)
+        }
+
+        fn lazy_txid(&self, slot: usize) -> Txid {
+            self.full_protocol
+                .transaction_by_name(&self.lazy_name(slot))
+                .unwrap()
+                .compute_txid()
+        }
+
+        fn challenge_txid(&self, slot: usize) -> Txid {
+            self.dispute_protocol
+                .transaction_by_name(&indexed_name(CHALLENGE_TX, slot))
+                .unwrap()
+                .compute_txid()
+        }
+
+        // Dispatches of this transaction: (target block height)
+        fn dispatches(&self, txid: Txid) -> Vec<Option<u32>> {
+            self.env
+                .context
+                .bitcoin_coordinator
+                .dispatched()
+                .into_iter()
+                .filter(|dispatch| dispatch.tx.compute_txid() == txid)
+                .map(|dispatch| dispatch.target_block_height)
+                .collect()
+        }
+
+        fn total_dispatches(&self) -> usize {
+            self.env.context.bitcoin_coordinator.dispatched().len()
+        }
+
+        fn record(&self, name: &str, slot: usize) -> Option<String> {
+            self.env
+                .context
+                .globals
+                .get_var(&self.dispute_core_id, &indexed_name(name, slot))
+                .unwrap()
+                .map(|value| value.string().unwrap())
+        }
+
+        fn penalize(&self) -> PenalizedMember {
+            let penalized = PenalizedMember {
+                member_index: OPERATOR,
+                role: ParticipantRole::Prover,
+                challenger_index: WATCHTOWER,
+            };
+            save_penalized_member(&self.env.context, self.committee_id, &penalized).unwrap();
+            penalized
+        }
+    }
+
+    // The committee's setup signing over every aggregated message of `protocol`
+    fn committee_sign(
+        protocol: &mut Protocol,
+        id: &str,
+        aggregated: &PublicKey,
+        signer: &PublicKey,
+        key_manager: &std::rc::Rc<key_manager::key_manager::KeyManager>,
+        other_signer: &PublicKey,
+        other_key_manager: &std::rc::Rc<key_manager::key_manager::KeyManager>,
+    ) {
+        let secp = Secp256k1::new();
+        let message_ids: Vec<String> = key_manager
+            .get_my_pub_nonces(aggregated, id)
+            .unwrap()
+            .into_iter()
+            .map(|(message_id, _)| message_id)
+            .collect();
+        assert!(!message_ids.is_empty());
+        for message_id in &message_ids {
+            let (rest, leaf) = message_id
+                .strip_prefix("tx:")
+                .unwrap()
+                .rsplit_once("_sx:")
+                .unwrap();
+            let (name, input) = rest.rsplit_once("_ix:").unwrap();
+            let (input, leaf): (usize, usize) = (input.parse().unwrap(), leaf.parse().unwrap());
+            let message = protocol
+                .get_hashed_message(name, input as u32, leaf as u32)
+                .unwrap()
+                .unwrap();
+            // The key path message follows the last leaf and is tweaked by the leaves' root
+            let output_type = protocol.inputs(name).unwrap()[input]
+                .output_type()
+                .unwrap()
+                .clone();
+            let tweak = match &output_type {
+                OutputType::Taproot {
+                    internal_key,
+                    leaves,
+                    ..
+                } if leaf == leaves.len() => {
+                    let spend_info = protocol_builder::scripts::build_taproot_spend_info(
+                        &secp,
+                        &XOnlyPublicKey::from(*internal_key),
+                        leaves,
+                    )
+                    .unwrap();
+                    let tweak = bitcoin::TapTweakHash::from_key_and_tweak(
+                        XOnlyPublicKey::from(*internal_key),
+                        spend_info.merkle_root(),
+                    )
+                    .to_scalar();
+                    Some(
+                        key_manager::musig2::secp256k1::Scalar::from_be_bytes(tweak.to_be_bytes())
+                            .unwrap(),
+                    )
+                }
+                _ => None,
+            };
+            other_key_manager
+                .generate_nonce(message_id, message.as_ref().to_vec(), aggregated, id, tweak)
+                .unwrap();
+        }
+        let my_nonces = key_manager.get_my_pub_nonces(aggregated, id).unwrap();
+        let other_nonces = other_key_manager.get_my_pub_nonces(aggregated, id).unwrap();
+        key_manager
+            .aggregate_nonces(
+                aggregated,
+                id,
+                HashMap::from([(*other_signer, other_nonces)]),
+            )
+            .unwrap();
+        other_key_manager
+            .aggregate_nonces(aggregated, id, HashMap::from([(*signer, my_nonces)]))
+            .unwrap();
+        let other_partials = other_key_manager
+            .get_my_partial_signatures(aggregated, id)
+            .unwrap();
+        key_manager
+            .save_partial_signatures_multi(
+                aggregated,
+                id,
+                HashMap::from([(*other_signer, other_partials)]),
+            )
+            .unwrap();
+        protocol.sign(key_manager, id).unwrap();
+    }
+
+    fn protection_fixture() -> ProtectionFixture {
+        let env = TestProgramContextEnv::new("dispute-protection").unwrap();
+        let other_signer_env = TestProgramContextEnv::new("dispute-protection-signer").unwrap();
+        let dir = TestStorageDir::new("dispute-protection-protocol");
+        let storage = dir.storage();
+        let key_manager = &env.context.key_manager;
+        let key = || key_manager.next_keypair(BitcoinKeyType::P2tr).unwrap();
+        let wots = |size| {
+            PublicKeyType::Winternitz(
+                key_manager
+                    .next_winternitz(size, WinternitzType::HASH160)
+                    .unwrap(),
+            )
+        };
+
+        let signer = key();
+        let other_signer = other_signer_env
+            .context
+            .key_manager
+            .next_keypair(BitcoinKeyType::P2tr)
+            .unwrap();
+        let dispute_aggregated_key = key_manager
+            .new_musig2_session(vec![signer, other_signer], signer)
+            .unwrap();
+        other_signer_env
+            .context
+            .key_manager
+            .new_musig2_session(vec![signer, other_signer], other_signer)
+            .unwrap();
+
+        let committee = Committee {
+            members: (0..3)
+                .map(|i| MemberData {
+                    role: if i == 2 {
+                        ParticipantRole::Verifier
+                    } else {
+                        ParticipantRole::Prover
+                    },
+                    take_key: key(),
+                    dispute_key: key(),
+                })
+                .collect(),
+            take_aggregated_key: key(),
+            dispute_aggregated_key,
+            packet_size: PROTECTION_SLOTS as u32,
+            stream_denomination: 100_000,
+            settings: PacketSettings::default(),
+        };
+        let keys: Vec<ParticipantKeys> = (0..3)
+            .map(|member| {
+                let mut mapping = vec![(SPEEDUP_KEY.to_string(), PublicKeyType::Public(key()))];
+                for slot in 0..PROTECTION_SLOTS {
+                    mapping.push((indexed_name(CHALLENGE_KEY, slot), wots(1)));
+                    if member == OPERATOR {
+                        mapping.push((indexed_name(SLOT_ID_KEY, slot), wots(4)));
+                        mapping.push((indexed_name(PEGOUT_ID_KEY, slot), wots(32)));
+                    }
+                }
+                ParticipantKeys::new(mapping, vec![]).unwrap()
+            })
+            .collect();
+
+        let committee_id = Uuid::new_v4();
+        let dispute_core_id =
+            get_dispute_core_pid(committee_id, &committee.members[OPERATOR].take_key);
+        let full_penalization_id = get_full_penalization_pid(committee_id);
+        let funding_amount = 100_000_000;
+        let data = DisputeCoreData {
+            committee_id,
+            member_index: OPERATOR,
+            funding_utxo: (
+                "00".repeat(32).parse().unwrap(),
+                0,
+                Some(funding_amount),
+                Some(OutputType::segwit_key(funding_amount, &key()).unwrap()),
+            ),
+        };
+        let globals = &env.context.globals;
+        let set_json = |id: &Uuid, name: &str, value: String| {
+            globals
+                .set_var(id, name, VariableTypes::String(value))
+                .unwrap()
+        };
+        set_json(
+            &dispute_core_id,
+            &DisputeCoreData::name(),
+            serde_json::to_string(&data).unwrap(),
+        );
+        set_json(
+            &committee_id,
+            &Committee::name(),
+            serde_json::to_string(&committee).unwrap(),
+        );
+        set_json(
+            &full_penalization_id,
+            &FullPenalizationData::name(),
+            serde_json::to_string(&FullPenalizationData { committee_id }).unwrap(),
+        );
+        // This node is the watchtower: its own keys of the operator's dispute core
+        set_json(
+            &dispute_core_id,
+            crate::program::setup::MY_KEYS,
+            serde_json::to_string(&keys[WATCHTOWER]).unwrap(),
+        );
+        globals
+            .set_var(
+                &dispute_core_id,
+                SPEEDUP_KEY,
+                VariableTypes::PubKey(*keys[WATCHTOWER].get_public(SPEEDUP_KEY).unwrap()),
+            )
+            .unwrap();
+
+        let mut fixture = ProtectionFixture {
+            env,
+            _other_signer_env: other_signer_env,
+            storage,
+            _dir: dir,
+            committee_id,
+            dispute_core_id,
+            full_penalization_id,
+            dispute_protocol: Protocol::new("unused"),
+            full_protocol: Protocol::new("unused"),
+            committee,
+        };
+
+        // Dispute core graph of the operator
+        let owner = fixture.dispute_core(OPERATOR);
+        let committee = fixture.committee.clone();
+        let settings = committee.settings.clone();
+        let dispute_name = owner.ctx.protocol_name.clone();
+        let mut protocol = Protocol::new(&dispute_name);
+        create_transaction_reference(
+            &mut protocol,
+            &FUNDING_TX,
+            &mut vec![data.funding_utxo.clone()],
+        )
+        .unwrap();
+        protocol
+            .add_connection(
+                "funds",
+                &FUNDING_TX,
+                (data.funding_utxo.1 as usize).into(),
+                &OP_INITIAL_DEPOSIT_TX,
+                InputSpec::Auto(SighashType::ecdsa_all(), SpendMode::None),
+                None,
+                Some(data.funding_utxo.0),
+            )
+            .unwrap();
+        let reimbursement_outputs = owner
+            .create_reimbursement_output(&data, &keys, &committee, &settings)
+            .unwrap();
+        let reveal_output = OutputType::taproot(
+            get_reveal_output_value(committee.members.len()),
+            &committee.dispute_aggregated_key,
+            &[timelock(
+                settings.op_won_timelock,
+                &committee.take_aggregated_key,
+                SignMode::Aggregate,
+            )],
+        )
+        .unwrap();
+        for (slot, reimbursement_output) in reimbursement_outputs.iter().enumerate() {
+            owner
+                .create_dispute_core(
+                    &mut protocol,
+                    &committee,
+                    &data,
+                    slot,
+                    &keys,
+                    reimbursement_output.clone(),
+                    &fixture.env.context,
+                    &reveal_output,
+                    &settings,
+                )
+                .unwrap();
+        }
+        protocol.compute_minimum_output_values().unwrap();
+        protocol
+            .build(&fixture.env.context.key_manager, &dispute_name)
+            .unwrap();
+        committee_sign(
+            &mut protocol,
+            &dispute_name,
+            &committee.dispute_aggregated_key,
+            &signer,
+            &fixture.env.context.key_manager,
+            &other_signer,
+            &fixture._other_signer_env.context.key_manager,
+        );
+        owner.save_protocol(protocol.clone()).unwrap();
+
+        // Full penalization graph: the lazy disablers of the watchtower of this node, built from the
+        // same kickoff outputs as production (an external reference to each kickoff)
+        let full = fixture.full_penalization(WATCHTOWER);
+        let full_name = full.context().protocol_name.clone();
+        let mut full_protocol = Protocol::new(&full_name);
+        let directory_name = double_indexed_name(OP_DISABLER_DIRECTORY_TX, WATCHTOWER, OPERATOR);
+        create_transaction_reference(
+            &mut full_protocol,
+            &directory_name,
+            &mut vec![(
+                "22".repeat(32).parse().unwrap(),
+                0,
+                Some(20_000),
+                Some(OutputType::taproot(20_000, &committee.dispute_aggregated_key, &[]).unwrap()),
+            )],
+        )
+        .unwrap();
+        for slot in 0..PROTECTION_SLOTS {
+            if slot == SLOT_WITHOUT_LAZY_DISABLER {
+                continue;
+            }
+            let kickoff_name = indexed_name(REIMBURSEMENT_KICKOFF_TX, slot);
+            let kickoff = protocol.transaction_by_name(&kickoff_name).unwrap().clone();
+            let kickoff_output = protocol.inputs(&indexed_name(CHALLENGE_TX, slot)).unwrap()[0]
+                .output_type()
+                .unwrap()
+                .clone();
+            let external_name = double_indexed_name(REIMBURSEMENT_KICKOFF_TX, OPERATOR, slot);
+            create_transaction_reference(
+                &mut full_protocol,
+                &external_name,
+                &mut vec![(
+                    kickoff.compute_txid(),
+                    0,
+                    Some(kickoff.output[0].value.to_sat()),
+                    Some(kickoff_output),
+                )],
+            )
+            .unwrap();
+            let lazy_name = fixture.lazy_name(slot);
+            full_protocol
+                .add_connection(
+                    "reimbursement_kickoff_conn",
+                    &external_name,
+                    OutputSpec::Index(0),
+                    &lazy_name,
+                    InputSpec::Auto(SighashType::taproot_all(), SpendMode::ScriptsOnly),
+                    Some(settings.short_timelock),
+                    Some(kickoff.compute_txid()),
+                )
+                .unwrap();
+            full_protocol
+                .add_connection(
+                    "from_disabler_directory",
+                    &directory_name,
+                    OutputSpec::Last,
+                    &lazy_name,
+                    InputSpec::Auto(
+                        SighashType::taproot_all(),
+                        SpendMode::KeyOnly {
+                            key_path_sign: SignMode::Aggregate,
+                        },
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            add_speedups(&mut full_protocol, &lazy_name, &committee).unwrap();
+        }
+        full_protocol.compute_minimum_output_values().unwrap();
+        full_protocol
+            .build(&fixture.env.context.key_manager, &full_name)
+            .unwrap();
+        committee_sign(
+            &mut full_protocol,
+            &full_name,
+            &committee.dispute_aggregated_key,
+            &signer,
+            &fixture.env.context.key_manager,
+            &other_signer,
+            &fixture._other_signer_env.context.key_manager,
+        );
+        full.save_protocol(full_protocol.clone()).unwrap();
+
+        fixture.dispute_protocol = protocol;
+        fixture.full_protocol = full_protocol;
+        fixture
+    }
+
+    // Executes input 0 of `tx` through its script path, with the previous outputs of all its inputs
+    fn execute_leaf(tx: &Transaction, prevouts: Vec<bitcoin::TxOut>) -> bool {
+        use bitcoin::taproot::{ControlBlock, TapLeafHash};
+        use bitcoin_scriptexec::{Exec, ExecCtx, Options, TxTemplate};
+
+        let items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(|i| i.to_vec()).collect();
+        let script = ScriptBuf::from_bytes(items[items.len() - 2].clone());
+        let control_block = ControlBlock::decode(&items[items.len() - 1]).unwrap();
+        let output_key =
+            XOnlyPublicKey::from_slice(&prevouts[0].script_pubkey.as_bytes()[2..]).unwrap();
+        assert!(control_block.verify_taproot_commitment(&Secp256k1::new(), output_key, &script));
+
+        let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        let mut exec = Exec::new(
+            ExecCtx::Tapscript,
+            Options::default(),
+            TxTemplate {
+                tx: tx.clone(),
+                prevouts,
+                input_idx: 0,
+                taproot_annex_scriptleaf: Some((leaf_hash, None)),
+            },
+            script,
+            items[..items.len() - 2].to_vec(),
+        )
+        .unwrap();
+        while exec.exec_next().is_ok() {}
+        exec.result().unwrap().success
+    }
+
+    #[test]
+    fn challenge_and_lazy_disabler_present_the_same_one_time_signature() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+        let node = fixture.dispute_core(WATCHTOWER);
+        let full = fixture.full_penalization(WATCHTOWER);
+
+        // Both orders, on different slots
+        for (slot, challenge_first) in [(0, true), (1, false)] {
+            let challenge_name = indexed_name(CHALLENGE_TX, slot);
+            let lazy_name = fixture.lazy_name(slot);
+            let (challenge, lazy) = if challenge_first {
+                let challenge = node.challenge_tx(&challenge_name, context).unwrap().0;
+                let lazy = full.get_transaction_by_name(&lazy_name, context).unwrap().0;
+                (challenge, lazy)
+            } else {
+                let lazy = full.get_transaction_by_name(&lazy_name, context).unwrap().0;
+                let challenge = node.challenge_tx(&challenge_name, context).unwrap().0;
+                (challenge, lazy)
+            };
+
+            // Same Winternitz signature elements (everything before the aggregated signature, the
+            // leaf script and the control block)
+            let elements = |tx: &Transaction| -> Vec<Vec<u8>> {
+                let items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(|i| i.to_vec()).collect();
+                items[..items.len() - 3].to_vec()
+            };
+            assert!(!elements(&challenge).is_empty());
+            assert_eq!(elements(&challenge), elements(&lazy), "slot {slot}");
+
+            // Both are valid spends of the real kickoff output
+            let kickoff = fixture
+                .dispute_protocol
+                .transaction_by_name(&indexed_name(REIMBURSEMENT_KICKOFF_TX, slot))
+                .unwrap();
+            let directory_output = bitcoin::TxOut {
+                value: Amount::from_sat(20_000),
+                script_pubkey: fixture.full_protocol.inputs(&lazy_name).unwrap()[1]
+                    .output_type()
+                    .unwrap()
+                    .get_script_pubkey()
+                    .clone(),
+            };
+            assert!(
+                execute_leaf(&challenge, vec![kickoff.output[0].clone()]),
+                "challenge {slot}"
+            );
+            assert!(
+                execute_leaf(&lazy, vec![kickoff.output[0].clone(), directory_output]),
+                "lazy {slot}"
+            );
+        }
+    }
+
+    fn set_kickoff_height(fixture: &ProtectionFixture, slot: usize, height: u32) {
+        fixture
+            .env
+            .context
+            .globals
+            .set_var(
+                &fixture.dispute_core_id,
+                &indexed_name(REIMBURSEMENT_KICKOFF_HEIGHT, slot),
+                VariableTypes::Number(height),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn kickoff_after_the_penalization_is_protected_once_with_the_lazy_disabler_or_the_challenge() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+        let node = fixture.dispute_core(WATCHTOWER);
+        fixture.penalize();
+        let target = Some(100 + fixture.short_timelock());
+
+        // The lazy disabler is scheduled once the kickoff is deep enough
+        let (status, txid, name) = fixture.kickoff_status(0, 100);
+        node.handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(fixture.dispatches(fixture.lazy_txid(0)), vec![target]);
+        assert!(fixture.dispatches(fixture.challenge_txid(0)).is_empty());
+        assert_eq!(
+            fixture.record(KICKOFF_PROTECTION, 0).as_deref(),
+            Some("lazy")
+        );
+        assert_eq!(node.kickoff_height(context, 0).unwrap(), Some(100));
+
+        // Repeated news of the same kickoff dispatch nothing
+        let dispatched = fixture.total_dispatches();
+        node.handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(fixture.total_dispatches(), dispatched);
+
+        // A slot whose lazy disabler cannot be built falls back to the challenge at the same
+        // height, with no validation of the kickoff
+        let (status, txid, name) = fixture.kickoff_status(SLOT_WITHOUT_LAZY_DISABLER, 100);
+        node.handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(
+            fixture.dispatches(fixture.challenge_txid(SLOT_WITHOUT_LAZY_DISABLER)),
+            vec![target]
+        );
+        assert_eq!(
+            fixture
+                .record(KICKOFF_PROTECTION, SLOT_WITHOUT_LAZY_DISABLER)
+                .as_deref(),
+            Some("challenge")
+        );
+    }
+
+    #[test]
+    fn kickoffs_confirmed_before_the_penalization_are_protected_when_it_is_handled() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+        let full = fixture.full_penalization(WATCHTOWER);
+        let penalized = fixture.penalize();
+
+        // Slot 0 and 3 have a confirmed kickoff, slot 1 has none, slot 2 is already protected
+        set_kickoff_height(&fixture, 0, 200);
+        set_kickoff_height(&fixture, 2, 200);
+        set_kickoff_height(&fixture, SLOT_WITHOUT_LAZY_DISABLER, 210);
+        fixture
+            .dispute_core(WATCHTOWER)
+            .set_kickoff_protection(context, 2, "challenge")
+            .unwrap();
+
+        full.protect_confirmed_kickoffs(context, &fixture.committee, &penalized)
+            .unwrap();
+
+        assert_eq!(
+            fixture.dispatches(fixture.lazy_txid(0)),
+            vec![Some(200 + fixture.short_timelock())]
+        );
+        assert_eq!(
+            fixture.record(KICKOFF_PROTECTION, 0).as_deref(),
+            Some("lazy")
+        );
+        for slot in [1, 2] {
+            assert!(
+                fixture.dispatches(fixture.lazy_txid(slot)).is_empty(),
+                "{slot}"
+            );
+            assert!(
+                fixture.dispatches(fixture.challenge_txid(slot)).is_empty(),
+                "{slot}"
+            );
+        }
+        assert_eq!(fixture.record(KICKOFF_PROTECTION, 1), None);
+        assert_eq!(
+            fixture.dispatches(fixture.challenge_txid(SLOT_WITHOUT_LAZY_DISABLER)),
+            vec![Some(210 + fixture.short_timelock())]
+        );
+        assert_eq!(
+            fixture
+                .record(KICKOFF_PROTECTION, SLOT_WITHOUT_LAZY_DISABLER)
+                .as_deref(),
+            Some("challenge")
+        );
+
+        // Handling the penalization again dispatches nothing more
+        let dispatched = fixture.total_dispatches();
+        full.protect_confirmed_kickoffs(context, &fixture.committee, &penalized)
+            .unwrap();
+        assert_eq!(fixture.total_dispatches(), dispatched);
+
+        // The kickoff of slot 1 confirms later and is protected then
+        let (status, txid, name) = fixture.kickoff_status(1, 300);
+        fixture
+            .dispute_core(WATCHTOWER)
+            .handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(
+            fixture.dispatches(fixture.lazy_txid(1)),
+            vec![Some(300 + fixture.short_timelock())]
+        );
+    }
+
+    #[test]
+    fn a_challenged_kickoff_is_not_spent_again_after_the_penalization() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+        let node = fixture.dispute_core(WATCHTOWER);
+        let owner = fixture.dispute_core(OPERATOR);
+        for slot in 0..PROTECTION_SLOTS {
+            context
+                .globals
+                .set_var(
+                    &fixture.dispute_core_id,
+                    &indexed_name(PEGOUT_ID, slot),
+                    VariableTypes::Input(vec![7; 32]),
+                )
+                .unwrap();
+        }
+
+        // A kickoff with its real witness, before any penalization and without advanced funds
+        let slot = 0;
+        let (signed, _) = owner
+            .get_transaction_by_name(&indexed_name(REIMBURSEMENT_KICKOFF_TX, slot), context)
+            .unwrap();
+        let (mut status, txid, name) = fixture.kickoff_status(slot, 100);
+        if let TransactionStatus::Confirmed { tx, .. } = &mut status {
+            tx.input[0].witness = signed.input[0].witness.clone();
+        }
+        node.handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(
+            fixture.dispatches(fixture.challenge_txid(slot)),
+            vec![Some(100 + fixture.short_timelock())]
+        );
+        assert_eq!(
+            fixture.record(KICKOFF_PROTECTION, slot).as_deref(),
+            Some("challenge")
+        );
+
+        // Then the operator is penalized: no lazy disabler and no second challenge
+        let penalized = fixture.penalize();
+        let dispatched = fixture.total_dispatches();
+        fixture
+            .full_penalization(WATCHTOWER)
+            .protect_confirmed_kickoffs(context, &fixture.committee, &penalized)
+            .unwrap();
+        node.handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(fixture.total_dispatches(), dispatched);
+        assert!(fixture.dispatches(fixture.lazy_txid(slot)).is_empty());
+        assert_eq!(
+            fixture.record(KICKOFF_PROTECTION, slot).as_deref(),
+            Some("challenge")
+        );
+    }
+
+    #[test]
+    fn a_failure_is_classified_as_retry_or_recorded_as_unrecoverable() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+        let node = fixture.dispute_core(WATCHTOWER);
+        let penalized = fixture.penalize();
+        let height = 100;
+
+        // A transient dispatch failure of the challenge fallback is an error and writes nothing
+        let slot = SLOT_WITHOUT_LAZY_DISABLER;
+        context.bitcoin_coordinator.fail_next_dispatch(
+            bitcoin_coordinator::errors::BitcoinCoordinatorError::InvalidConfiguration(
+                "transient".to_string(),
+            ),
+        );
+        node.protect_penalized_kickoff(context, slot, height, &penalized)
+            .unwrap_err();
+        assert_eq!(fixture.record(KICKOFF_PROTECTION, slot), None);
+        assert_eq!(fixture.record(KICKOFF_PROTECTION_FAILED, slot), None);
+        assert!(fixture.dispatches(fixture.challenge_txid(slot)).is_empty());
+        // The retry succeeds
+        node.protect_penalized_kickoff(context, slot, height, &penalized)
+            .unwrap();
+        assert_eq!(
+            fixture.record(KICKOFF_PROTECTION, slot).as_deref(),
+            Some("challenge")
+        );
+
+        // A challenge key used before signatures were recorded cannot be presented again
+        let legacy_slot = 2;
+        let legacy_key = own_winternitz_public_key(
+            context,
+            &fixture.dispute_core_id,
+            &indexed_name(CHALLENGE_KEY, legacy_slot),
+        )
+        .unwrap();
+        context
+            .key_manager
+            .sign_winternitz_message_by_index(
+                &[1],
+                WinternitzType::HASH160,
+                legacy_key.derivation_index().unwrap(),
+            )
+            .unwrap();
+        set_kickoff_height(&fixture, 0, height);
+        set_kickoff_height(&fixture, legacy_slot, height);
+        let dispatched = fixture.total_dispatches();
+        fixture
+            .full_penalization(WATCHTOWER)
+            .protect_confirmed_kickoffs(context, &fixture.committee, &penalized)
+            .unwrap();
+        // The other slot is still protected, the legacy slot is reported
+        assert_eq!(fixture.total_dispatches(), dispatched + 1);
+        assert_eq!(
+            fixture.dispatches(fixture.lazy_txid(0)),
+            vec![Some(height + fixture.short_timelock())]
+        );
+        assert_eq!(fixture.record(KICKOFF_PROTECTION, legacy_slot), None);
+        assert!(fixture
+            .record(KICKOFF_PROTECTION_FAILED, legacy_slot)
+            .is_some());
+        assert!(fixture
+            .dispatches(fixture.lazy_txid(legacy_slot))
+            .is_empty());
+        assert!(fixture
+            .dispatches(fixture.challenge_txid(legacy_slot))
+            .is_empty());
+
+        // A kickoff that is not confirmed is an error before anything is dispatched
+        let in_mempool = TransactionStatus::InMempool;
+        let (_, txid, name) = fixture.kickoff_status(1, 100);
+        let dispatched = fixture.total_dispatches();
+        node.handle_reimbursement_kickoff_transaction(context, &in_mempool, txid, &name)
+            .unwrap_err();
+        assert_eq!(fixture.total_dispatches(), dispatched);
+    }
+
+    #[test]
+    fn a_rolled_back_step_schedules_the_protection_again_and_a_committed_one_does_not() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+        let node = fixture.dispute_core(WATCHTOWER);
+        let penalized = fixture.penalize();
+        let main_store = fixture.env.main_store();
+        let key_store = context.key_manager.storage();
+        let target = Some(100 + fixture.short_timelock());
+
+        // The step is rolled back after dispatching: neither the record nor the signature record
+        // survive, and the retry schedules the transaction again
+        main_store.begin_global_transaction().unwrap();
+        key_store.begin_global_transaction().unwrap();
+        node.protect_penalized_kickoff(context, 0, 100, &penalized)
+            .unwrap();
+        key_store.rollback_global_transaction().unwrap();
+        main_store.rollback_global_transaction().unwrap();
+        assert_eq!(fixture.record(KICKOFF_PROTECTION, 0), None);
+        assert_eq!(fixture.dispatches(fixture.lazy_txid(0)), vec![target]);
+
+        main_store.begin_global_transaction().unwrap();
+        key_store.begin_global_transaction().unwrap();
+        node.protect_penalized_kickoff(context, 0, 100, &penalized)
+            .unwrap();
+        key_store.commit_global_transaction().unwrap();
+        main_store.commit_global_transaction().unwrap();
+        assert_eq!(
+            fixture.record(KICKOFF_PROTECTION, 0).as_deref(),
+            Some("lazy")
+        );
+        assert_eq!(
+            fixture.dispatches(fixture.lazy_txid(0)),
+            vec![target, target]
+        );
+
+        // A committed record keeps every later attempt from dispatching again
+        node.protect_penalized_kickoff(context, 0, 100, &penalized)
+            .unwrap();
+        assert_eq!(
+            fixture.dispatches(fixture.lazy_txid(0)),
+            vec![target, target]
         );
     }
 }
