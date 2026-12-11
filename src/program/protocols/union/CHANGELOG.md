@@ -16,6 +16,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reimbursement leaf, or a malformed witness) is treated as not validated and `CHALLENGE_TX` is dispatched. Lookup,
   storage and protocol errors still propagate and never trigger a challenge. Committees set up before the change
   keep their old deposit outputs and get only this decoder behavior.
+- An operator that sees a `WT_INIT_CHALLENGE_TX` whose witness is not a decodable spend of one of
+  the slot leaves logs an error and does not dispatch `OP_COSIGN_TX`, since the witness carries no
+  watchtower cosign values to repeat. Before, decoding failed with `InvalidWitness` and the news was
+  retried every 10 seconds, without limit. An annex is ignored, as Bitcoin does before running the
+  leaf script, so a watchtower cannot make a valid challenge unanswerable by adding one. Lookup,
+  storage and protocol errors still propagate.
 
 ### Added
 
@@ -74,6 +80,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   dispatching. The output changes, so the txids of `WT_INIT_CHALLENGE_TX`, `OP_COSIGN_TX`,
   `OP_NO_COSIGN_TX`, `WT_COSIGN_DISABLER_TX` and their descendants change, and committees set up
   before this change are incompatible.
+- The `WT_START_ENABLER_TX` output spent by `WT_INIT_CHALLENGE_TX_<wt>_<op>` now uses the dispute
+  aggregated key as internal key, and its key path is never signed. `WT_INIT_CHALLENGE_TX` can only
+  spend it through a slot leaf, which needs the slot and pegout ID signatures that the operator
+  reveals, so a watchtower cannot confirm a challenge without the operator's kickoff and reveal. The
+  output changes, so the txids of `WT_START_ENABLER_TX` and its descendants change, and committees
+  set up before this change are incompatible.
 - `ACCEPT_PEGIN_TX` user-take enabler (output 1) leaves, in committee order: an operator's leaf is
   `<take_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`, and a watchtower's
   leaf is a single `OP_RETURN`, so leaf index still equals member index. Setup presigns, with MuSig2,
