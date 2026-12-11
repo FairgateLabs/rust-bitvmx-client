@@ -81,13 +81,15 @@ pub const WT_COSIGN_PEGOUT_ID_KEY: &str = "WT_COSIGN_PEGOUT_ID_KEY";
 
 const CLAIM_GATE_FEE: u64 = 335; // TODO: Validate this value
 
-/// WT_NO_CHALLENGE_TX pays this multiple of its minimum relay fee, so it keeps a margin over the
-/// builder's relay floor without taking the whole input value.
+/// WT_NO_CHALLENGE_TX pays this multiple of the estimated fee for its inputs and outputs, so it
+/// keeps a margin over the relay floor without taking the whole input value.
 const WT_NO_CHALLENGE_FEE_MULTIPLIER: u64 = 4;
-/// Minimum relay fee of WT_NO_CHALLENGE_TX (1 sat/vB, 5% margin), measured on the built
-/// transaction. Its inputs, witnesses and outputs have a fixed size, and a test checks this value.
-const WT_NO_CHALLENGE_MIN_FEE: u64 = 252;
-const WT_NO_CHALLENGE_FEE: u64 = WT_NO_CHALLENGE_FEE_MULTIPLIER * WT_NO_CHALLENGE_MIN_FEE;
+
+/// Fee of WT_NO_CHALLENGE_TX: a multiple of the estimated fee for its two inputs and its two
+/// outputs (change and speedup) at 1 sat/vB. Every participant gets the same value.
+fn wt_no_challenge_fee() -> u64 {
+    WT_NO_CHALLENGE_FEE_MULTIPLIER * estimate_fee(2, 2, 1)
+}
 
 pub const OP_INITIAL_DEPOSIT_TX_REIMBURSMENT_LEAF: usize = 0;
 pub const OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF: usize = 1;
@@ -771,7 +773,7 @@ fn wt_no_challenge_change_value(challenge_cost: u64) -> Result<u64, BitVMXError>
         .checked_add(CLAIM_GATE_FEE)
         .and_then(|value| value.checked_add(dust_value()))
         .and_then(|value| value.checked_sub(SPEEDUP_VALUE))
-        .and_then(|value| value.checked_sub(WT_NO_CHALLENGE_FEE))
+        .and_then(|value| value.checked_sub(wt_no_challenge_fee()))
         .ok_or_else(|| {
             BitVMXError::InvalidParameter(
                 "challenge cost cannot cover the WT_NO_CHALLENGE_TX outputs and fee".to_string(),
@@ -5212,16 +5214,22 @@ mod tests {
             let output_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
             assert_eq!(
                 input_values.iter().sum::<u64>() - output_sum,
-                WT_NO_CHALLENGE_FEE,
+                wt_no_challenge_fee(),
                 "{name}"
             );
 
-            // The fee is exactly four times the builder's minimum relay fee for this shape.
+            // The fee follows the built transaction's input and output counts, and stays well
+            // above the builder's relay floor for this shape.
+            assert_eq!(
+                wt_no_challenge_fee(),
+                4 * estimate_fee(tx.input.len(), tx.output.len(), 1),
+                "{name}"
+            );
+            assert_eq!(wt_no_challenge_fee(), 1000, "{name}");
             let minimum_fee =
                 protocol_builder::graph::estimate::estimate_min_relay_fee(tx, &name, &inputs, 1, 5)
                     .unwrap();
-            assert_eq!(minimum_fee, WT_NO_CHALLENGE_MIN_FEE, "{name}");
-            assert_eq!(WT_NO_CHALLENGE_FEE, 4 * minimum_fee, "{name}");
+            assert!(wt_no_challenge_fee() >= 3 * minimum_fee, "{name}");
 
             // The spend paths and the timelock are unchanged.
             assert!(matches!(inputs[0].spend_mode(), SpendMode::ScriptsOnly));
@@ -5253,12 +5261,12 @@ mod tests {
         let cost = dispute::DEFAULT_PROTOCOL_COST;
         assert_eq!(
             wt_no_challenge_change_value(cost).unwrap(),
-            cost + CLAIM_GATE_FEE + dust_value() - SPEEDUP_VALUE - WT_NO_CHALLENGE_FEE
+            cost + CLAIM_GATE_FEE + dust_value() - SPEEDUP_VALUE - wt_no_challenge_fee()
         );
 
         // The smallest cost that still leaves a change output at the dust value.
         let exact =
-            dust_value() + SPEEDUP_VALUE + WT_NO_CHALLENGE_FEE - CLAIM_GATE_FEE - dust_value();
+            dust_value() + SPEEDUP_VALUE + wt_no_challenge_fee() - CLAIM_GATE_FEE - dust_value();
         assert_eq!(wt_no_challenge_change_value(exact).unwrap(), dust_value());
         assert!(wt_no_challenge_change_value(exact - 1).is_err());
         assert!(wt_no_challenge_change_value(0).is_err());
