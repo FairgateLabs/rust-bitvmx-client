@@ -184,6 +184,28 @@ These pair-wide events use `slot_index: 0`, following the existing convention fo
 notifications without a slot. Claim-gate start and stop transactions do not emit
 these notifications.
 
+### Initial deposit outputs
+
+`OP_INITIAL_DEPOSIT_TX` has one deposit output per slot. Each one uses the committee dispute aggregated key as
+internal key, and its key path is never signed. Its leaves, in order, are:
+
+1. the reimbursement leaf, spent only by `REIMBURSEMENT_KICKOFF_TX_<slot>`. It requires the operator's Winternitz
+   signature over the pegout ID and the committee signature;
+2. the operator disabler leaf, a committee signature spent by the operator disabler transactions;
+3. the recovery leaf `<dispute_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`, spent only by
+   `RECOVER_DISPUTE_FUNDS_TX_<slot>`.
+
+During setup the committee presigns, with MuSig2, each leaf only for the transaction that spends it, so the kickoff
+has a committee signature only for the reimbursement leaf. `RECOVER_DISPUTE_FUNDS_TX_<slot>` returns one unused
+deposit output to the operator's dispute key. Its witness is `[owner signature, aggregated signature, leaf, control
+block]`, and only the operator that owns the dispute core can dispatch it; other nodes reject the request.
+
+When a kickoff is confirmed, the watchtowers decode the pegout ID from the reimbursement leaf witness. A witness that
+is not a spend of that leaf, or that has no decodable signatures, counts as not validated and the watchtower
+dispatches `CHALLENGE_TX_<slot>`. Errors reading the protocol, the stored data or the witness storage are not a
+validation result: they propagate and the news step is retried. Dispute cores created before this change have
+different outputs and transaction ids, so committees must be set up again.
+
 ### Automatic dispatch hooks
 
 The protocol is event driven. The following describes dispatch behavior without detailing transaction structure:

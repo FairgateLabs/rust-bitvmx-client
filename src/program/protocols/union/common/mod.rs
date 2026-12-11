@@ -254,10 +254,10 @@ pub fn get_operator_output_type(
 
 pub fn get_initial_deposit_output_type(
     amount: AmountType,
-    operator_key: &PublicKey,
+    internal_key: &PublicKey,
     script: &[ProtocolScript],
 ) -> Result<OutputType, BitVMXError> {
-    Ok(OutputType::taproot(amount, &operator_key, script)?)
+    Ok(OutputType::taproot(amount, &internal_key, script)?)
 }
 
 //Rough estimate of fee for P2WPKH outputs
