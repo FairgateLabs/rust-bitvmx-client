@@ -964,6 +964,74 @@ fn challenge_const_input_byte_order_verifier() -> Result<()> {
     )
 }
 
+/// DSP-001: the prover ends a search at step 0 and resigns a wrong hash for it. Step 0 is never
+/// revealed in an n-ary round, so the verifier must not build an `equivocation_resign` challenge
+/// for it (it used to panic on the missing round mapping, and the prover won by timeout). The
+/// verifier is not forced: it has to find the winning challenge itself.
+fn dsp001_bogus_step_zero_resign(
+    main_prover: FailConfiguration,
+    read_prover: Option<FailConfiguration>,
+) -> Result<()> {
+    let fail_config = ForceFailConfiguration {
+        prover_force_second_nary: false,
+        fail_input_tx: None,
+        main: ConfigResult {
+            fail_config_prover: Some(main_prover),
+            fail_config_verifier: None,
+            force_challenge: ForceChallenge::No,
+            force_condition: ForceCondition::ValidInputWrongStepOrHash,
+        },
+        read: ConfigResult {
+            fail_config_prover: read_prover,
+            fail_config_verifier: None,
+            force_challenge: ForceChallenge::No,
+            force_condition: ForceCondition::No,
+        },
+    };
+    test_all_aux(
+        Mode::Regtest,
+        None,
+        vec![InputType::hello_world()],
+        Some(ForcedChallenges::Personalized(fail_config)),
+        Some(Verifier),
+    )
+}
+
+/// DSP-001, first search: a wrong hash for step 1 ends the search at step 0, and the prover
+/// resigns garbage as `prover_step_hash_tk`. The verifier wins with `trace_hash_zero`.
+#[ignore]
+#[test]
+fn dsp001_bogus_step_zero_resign_conflict_search() -> Result<()> {
+    let prover = FailConfiguration {
+        fail_hash: Some(1),
+        fail_resign_hash: Some(0),
+        ..Default::default()
+    };
+    dsp001_bogus_step_zero_resign(prover, None)
+}
+
+/// DSP-001, read-value search: the prover claims the input word read at step 1106 was last
+/// written at step 1 (it was never written), so the second search ends at step 0, and the prover
+/// resigns garbage as `prover_step_hash_tk2`. The verifier wins with `correct_hash`.
+#[ignore]
+#[test]
+fn dsp001_bogus_step_zero_resign_read_search() -> Result<()> {
+    let lie = FailConfiguration::new_fail_reads(FailReads::new(
+        None,
+        Some(
+            &["1106", "0xaa000000", "0x11111100", "0xaa000000", "1"]
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<String>>(),
+        ),
+    ));
+    let resign = FailConfiguration {
+        fail_resign_hash: Some(0),
+        ..lie.clone()
+    };
+    dsp001_bogus_step_zero_resign(lie, Some(resign))
+}
+
 #[ignore]
 #[test]
 fn challenge_opcode_prover() -> Result<()> {
