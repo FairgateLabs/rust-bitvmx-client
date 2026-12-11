@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- `WT_NO_CHALLENGE_TX_<wt>_<op>` now pays a fixed fee of 4x the `estimate_fee()` estimate for its inputs and outputs (1,000 sat). It returns the rest to the watchtower's dispute key and ends with a `SPEEDUP_VALUE` output to the operator's dispute key, which is used to bump it. This replaces the zero-value `OP_RETURN` output and changes the transaction id, so dispute cores must be set up again.
+
+### Documentation
+
+- Timing assumption between `OP_COSIGN_TX`, `START_CH` and `WT_NO_CHALLENGE_TX` (`docs/union-protocols.md`).
+
 ### Fixed
 
 - Use keys-only setup for reject-pegin, retaining single-member script signing and automatic dispatch without requiring MuSig2 nonces.

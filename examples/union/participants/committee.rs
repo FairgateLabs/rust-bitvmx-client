@@ -28,6 +28,17 @@ const FUNDING_AMOUNT_PER_SLOT: u64 = 12_000; // an approximation in satoshis
 const DISPUTE_CHANNEL_FUNDING_PER_MEMBER: u64 = 50_000;
 pub const PACKET_SIZE: u32 = 6; // number of slots per packet
 
+/// Example committee settings. They meet the Union Bridge contract timelock checks
+/// (`StreamManager._validateTimelockSettings`) for `pegin_confirmations` 6.
+fn example_packet_settings() -> PacketSettings {
+    PacketSettings {
+        long_timelock: 14,          // >= short_timelock + 7 and >= pegin_confirmations + 6
+        claim_gate_timelock: 12,    // >= pegin_confirmations + 6
+        request_pegin_timelock: 14, // >= pegin_confirmations + 8
+        ..PacketSettings::default()
+    }
+}
+
 pub struct Committee {
     pub members: Vec<Member>,
     take_aggregation_id: Uuid,
@@ -76,7 +87,7 @@ impl Committee {
         let take_aggregation_id = get_take_aggreated_key_pid(committee_id);
         let dispute_aggregation_id = get_dispute_aggregated_key_pid(committee_id);
 
-        let settings = PacketSettings::default();
+        let settings = example_packet_settings();
 
         Ok(Self {
             members,
@@ -485,5 +496,38 @@ impl Committee {
                 .map(|handle| handle.join().unwrap())
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_settings_meet_contract_timelock_floors() {
+        let settings = example_packet_settings();
+        // The values chosen for the example.
+        assert_eq!(settings.long_timelock, 14);
+        assert_eq!(settings.claim_gate_timelock, 12);
+        assert_eq!(settings.request_pegin_timelock, 14);
+        // Mirror the contracts' MIN_DISPUTE_REACTION_BLOCKS and MIN_ACCEPT_WINDOW_BLOCKS.
+        let min_dispute_reaction_blocks = 6;
+        let min_accept_window_blocks = 8;
+        let confirmations = settings.pegin_confirmations;
+
+        assert!(settings.long_timelock as u32 >= settings.short_timelock as u32 + 7);
+        assert!(settings.long_timelock as u32 >= confirmations + min_dispute_reaction_blocks);
+        assert!(settings.claim_gate_timelock as u32 >= confirmations + min_dispute_reaction_blocks);
+        assert!(
+            settings.input_not_revealed_timelock as u32
+                >= confirmations + min_dispute_reaction_blocks
+        );
+        assert!(
+            settings.op_no_cosign_timelock as u32 >= confirmations + min_dispute_reaction_blocks
+        );
+        assert!(
+            settings.wt_no_challenge_timelock as u32 >= confirmations + min_dispute_reaction_blocks
+        );
+        assert!(settings.request_pegin_timelock as u32 >= confirmations + min_accept_window_blocks);
     }
 }
