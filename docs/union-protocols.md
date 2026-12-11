@@ -230,6 +230,12 @@ Two automatic routes load transactions owned by other protocol handlers:
 
 For this reason, those protocols must be set up before the corresponding runtime event can occur.
 
+### Timing assumptions
+
+After `OP_COSIGN_TX` reaches the configured confirmation threshold (`pegin_confirmations`), the owning watchtower dispatches the DRP `START_CH`. The operator's `WT_NO_CHALLENGE_TX` becomes valid `wt_no_challenge_timelock` blocks after `OP_COSIGN_TX` is mined. `START_CH` must therefore confirm within `wt_no_challenge_timelock - pegin_confirmations` blocks. The contracts require this margin to be at least 6 blocks. The client does not react to `OP_COSIGN_TX` before the confirmation threshold, and it does not adjust the `START_CH` fee based on a competing `WT_NO_CHALLENGE_TX`. Deployments that need a larger margin should raise `wt_no_challenge_timelock`.
+
+`WT_NO_CHALLENGE_TX` pays a fixed fee of four times its minimum relay fee. It returns the rest of the challenge funds to the watchtower's dispute key and ends with a speedup output for the operator's dispute key, which the operator uses to bump it.
+
 ## AcceptPegin
 
 The Rust implementation is named `AcceptPegInProtocol`.

@@ -81,6 +81,14 @@ pub const WT_COSIGN_PEGOUT_ID_KEY: &str = "WT_COSIGN_PEGOUT_ID_KEY";
 
 const CLAIM_GATE_FEE: u64 = 335; // TODO: Validate this value
 
+/// WT_NO_CHALLENGE_TX pays this multiple of its minimum relay fee, so it keeps a margin over the
+/// builder's relay floor without taking the whole input value.
+const WT_NO_CHALLENGE_FEE_MULTIPLIER: u64 = 4;
+/// Minimum relay fee of WT_NO_CHALLENGE_TX (1 sat/vB, 5% margin), measured on the built
+/// transaction. Its inputs, witnesses and outputs have a fixed size, and a test checks this value.
+const WT_NO_CHALLENGE_MIN_FEE: u64 = 252;
+const WT_NO_CHALLENGE_FEE: u64 = WT_NO_CHALLENGE_FEE_MULTIPLIER * WT_NO_CHALLENGE_MIN_FEE;
+
 pub const OP_INITIAL_DEPOSIT_TX_REIMBURSMENT_LEAF: usize = 0;
 pub const OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF: usize = 1;
 pub const OP_INITIAL_DEPOSIT_TX_RECOVER_LEAF: usize = 2;
@@ -756,6 +764,54 @@ impl ProtocolHandler for DisputeCoreProtocol {
     }
 }
 
+/// Value of the change output of WT_NO_CHALLENGE_TX: its inputs (the challenge funds and the
+/// operator claim gate stopper) minus the speedup output and the fixed fee.
+fn wt_no_challenge_change_value(challenge_cost: u64) -> Result<u64, BitVMXError> {
+    let change = challenge_cost
+        .checked_add(CLAIM_GATE_FEE)
+        .and_then(|value| value.checked_add(dust_value()))
+        .and_then(|value| value.checked_sub(SPEEDUP_VALUE))
+        .and_then(|value| value.checked_sub(WT_NO_CHALLENGE_FEE))
+        .ok_or_else(|| {
+            BitVMXError::InvalidParameter(
+                "challenge cost cannot cover the WT_NO_CHALLENGE_TX outputs and fee".to_string(),
+            )
+        })?;
+
+    if change < dust_value() {
+        return Err(BitVMXError::InvalidParameter(format!(
+            "WT_NO_CHALLENGE_TX change {change} is below the dust value"
+        )));
+    }
+
+    Ok(change)
+}
+
+/// Dispute key of the operator named by WT_NO_CHALLENGE_TX_<wt>_<op>.
+fn wt_no_challenge_operator_key(
+    committee: &Committee,
+    tx_name: &str,
+) -> Result<PublicKey, BitVMXError> {
+    let (_, op_index) = extract_double_index(tx_name)?;
+    committee
+        .members
+        .get(op_index)
+        .map(|member| member.dispute_key)
+        .ok_or_else(|| {
+            BitVMXError::InvalidParameter(format!("Operator {op_index} not in the committee"))
+        })
+}
+
+/// Speedup UTXO of WT_NO_CHALLENGE_TX: its last output, locked to the operator dispute key.
+fn wt_no_challenge_speedup(tx: &Transaction, op_dispute_key: &PublicKey) -> Utxo {
+    Utxo::new(
+        tx.compute_txid(),
+        (tx.output.len() - 1) as u32,
+        SPEEDUP_VALUE,
+        op_dispute_key,
+    )
+}
+
 impl DisputeCoreProtocol {
     pub fn new(ctx: ProtocolContext) -> Self {
         Self { ctx }
@@ -866,6 +922,8 @@ impl DisputeCoreProtocol {
         let mut init_challenge_cosign_outputs: Vec<Option<OutputType>> = vec![];
         let mut op_cosign_outputs: Vec<Option<OutputType>> = vec![];
         let challenge_cost = dispute::DEFAULT_PROTOCOL_COST;
+        // Fail the setup early if WT_NO_CHALLENGE_TX could not carry its change output.
+        wt_no_challenge_change_value(challenge_cost)?;
 
         // First output block of WT_START_ENABLER_TX: one output per member, funding
         // WT_INIT_CHALLENGE_TX for every member that is an operator other than the owner of this
@@ -1068,9 +1126,15 @@ impl DisputeCoreProtocol {
                 continue;
             }
 
-            claim_init_outputs.push(Some(
-                self.create_claim_init(protocol, data, committee, keys, settings, op_index)?,
-            ));
+            claim_init_outputs.push(Some(self.create_claim_init(
+                protocol,
+                data,
+                committee,
+                keys,
+                settings,
+                op_index,
+                challenge_cost,
+            )?));
         }
 
         let op_count = committee
@@ -1137,6 +1201,7 @@ impl DisputeCoreProtocol {
         keys: &Vec<ParticipantKeys>,
         settings: &PacketSettings,
         op_index: usize,
+        challenge_cost: u64,
     ) -> Result<ClaimInitOutputs, BitVMXError> {
         let wt_speedup_key = keys[data.member_index].get_public(SPEEDUP_KEY)?;
         let op_speedup_key = keys[op_index].get_public(SPEEDUP_KEY)?;
@@ -1261,10 +1326,18 @@ impl DisputeCoreProtocol {
             None,
         )?;
 
-        // TODO: Should we add an output to recover challenge funds? it's about 38_000 sats.
+        // The challenge funds go back to the watchtower, minus a fixed fee. The last output is a
+        // speedup for the operator, who dispatches this transaction.
         protocol.add_transaction_output(
             &wt_no_challenge_name,
-            &OutputType::segwit_unspendable(op_return_script(vec![])?.get_script().clone())?,
+            &OutputType::segwit_key(
+                wt_no_challenge_change_value(challenge_cost)?,
+                &committee.members[data.member_index].dispute_key,
+            )?,
+        )?;
+        protocol.add_transaction_output(
+            &wt_no_challenge_name,
+            &OutputType::segwit_key(SPEEDUP_VALUE, &committee.members[op_index].dispute_key)?,
         )?;
 
         // Speedup outputs are kept last so their vouts can be derived relative to the output
@@ -2664,9 +2737,10 @@ impl DisputeCoreProtocol {
         Ok(())
     }
 
-    fn wt_no_challenge_tx(
+    fn wt_no_challenge_tx<BC: BitcoinCoordinatorApi>(
         &self,
         name: &str,
+        context: &ProgramContext<BC>,
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {
         info!(id = self.ctx.my_idx, "Loading {} for DisputeCore", name);
 
@@ -2692,7 +2766,12 @@ impl DisputeCoreProtocol {
         let tx = protocol.transaction_to_send(&name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
-        Ok((tx, None))
+        // The operator dispatches this transaction, so it keeps the speedup output.
+        let committee = self.committee(context)?;
+        let op_dispute_key = wt_no_challenge_operator_key(&committee, name)?;
+        let speedup = wt_no_challenge_speedup(&tx, &op_dispute_key);
+
+        Ok((tx, Some(speedup.into())))
     }
 
     fn handle_wt_init_challenge<BC: BitcoinCoordinatorApi>(
@@ -3679,7 +3758,9 @@ impl DisputeCoreProtocol {
         let (tx, speedup) = match tx_type {
             DisputeCoreTxType::ProtocolFunding => self.protocol_funding_tx(context)?,
             DisputeCoreTxType::Challenge { .. } => self.challenge_tx(&tx_name.clone(), context)?,
-            DisputeCoreTxType::WatchtowerNoChallenge { .. } => self.wt_no_challenge_tx(&tx_name)?,
+            DisputeCoreTxType::WatchtowerNoChallenge { .. } => {
+                self.wt_no_challenge_tx(&tx_name, context)?
+            }
             DisputeCoreTxType::OperatorNoCosign { .. } => {
                 self.op_no_cosign_tx(&tx_name, context)?
             }
@@ -4691,7 +4772,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{TestProgramContextEnv, TestStorageDir};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use bitcoin::{taproot::LeafVersion, ScriptBuf, XOnlyPublicKey};
+    use bitcoin::{taproot::LeafVersion, ScriptBuf, Sequence, TxOut, XOnlyPublicKey};
 
     fn test_key(byte: u8) -> PublicKey {
         let secp = Secp256k1::new();
@@ -5077,6 +5158,136 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wt_no_challenge_returns_change_and_ends_with_operator_speedup() {
+        let (_env, _dir, protocol, committee) = wt_start_enabler_fixture();
+        let challenge_cost = dispute::DEFAULT_PROTOCOL_COST;
+
+        for op_index in 0..2 {
+            let name = double_indexed_name(WT_NO_CHALLENGE_TX, 2, op_index);
+            let tx = protocol.transaction_by_name(&name).unwrap();
+            let inputs = protocol.inputs(&name).unwrap();
+
+            // Outputs: change to the watchtower dispute key, then the operator speedup last.
+            assert_eq!(tx.output.len(), 2, "{name}");
+            let change = &tx.output[0];
+            let wt_dispute_key = committee.members[2].dispute_key;
+            assert!(change.script_pubkey.is_p2wpkh());
+            assert_eq!(
+                change.script_pubkey,
+                ScriptBuf::new_p2wpkh(&wt_dispute_key.wpubkey_hash().unwrap()),
+                "{name}"
+            );
+            assert_eq!(
+                change.value.to_sat(),
+                wt_no_challenge_change_value(challenge_cost).unwrap()
+            );
+            assert!(change.value.to_sat() >= dust_value());
+            let speedup = tx.output.last().unwrap();
+            let op_dispute_key = committee.members[op_index].dispute_key;
+            assert_eq!(
+                speedup.script_pubkey,
+                ScriptBuf::new_p2wpkh(&op_dispute_key.wpubkey_hash().unwrap()),
+                "{name}"
+            );
+            assert_eq!(speedup.value.to_sat(), SPEEDUP_VALUE);
+            assert!(tx.output.iter().all(|output| output.value > Amount::ZERO));
+
+            // The input values are the fixed ones the change was computed from.
+            let input_values: Vec<u64> = inputs
+                .iter()
+                .map(|input| {
+                    input
+                        .output_type()
+                        .unwrap()
+                        .get_value_or_err()
+                        .unwrap()
+                        .to_sat()
+                })
+                .collect();
+            assert_eq!(input_values[0], challenge_cost, "{name}");
+            assert_eq!(input_values[1], CLAIM_GATE_FEE + dust_value(), "{name}");
+            let output_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+            assert_eq!(
+                input_values.iter().sum::<u64>() - output_sum,
+                WT_NO_CHALLENGE_FEE,
+                "{name}"
+            );
+
+            // The fee is exactly four times the builder's minimum relay fee for this shape.
+            let minimum_fee =
+                protocol_builder::graph::estimate::estimate_min_relay_fee(tx, &name, &inputs, 1, 5)
+                    .unwrap();
+            assert_eq!(minimum_fee, WT_NO_CHALLENGE_MIN_FEE, "{name}");
+            assert_eq!(WT_NO_CHALLENGE_FEE, 4 * minimum_fee, "{name}");
+
+            // The spend paths and the timelock are unchanged.
+            assert!(matches!(inputs[0].spend_mode(), SpendMode::ScriptsOnly));
+            assert!(matches!(
+                inputs[1].spend_mode(),
+                SpendMode::Script { leaf } if *leaf == CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF
+            ));
+            assert_eq!(
+                tx.input[0].sequence,
+                Sequence::from_height(committee.settings.wt_no_challenge_timelock)
+            );
+            assert_eq!(tx.input.len(), 2);
+
+            // The dispatcher takes the speedup key from the operator named in the transaction.
+            assert_eq!(
+                wt_no_challenge_operator_key(&committee, &name).unwrap(),
+                op_dispute_key
+            );
+        }
+        assert!(wt_no_challenge_operator_key(
+            &committee,
+            &double_indexed_name(WT_NO_CHALLENGE_TX, 2, 3)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wt_no_challenge_change_value_is_checked() {
+        let cost = dispute::DEFAULT_PROTOCOL_COST;
+        assert_eq!(
+            wt_no_challenge_change_value(cost).unwrap(),
+            cost + CLAIM_GATE_FEE + dust_value() - SPEEDUP_VALUE - WT_NO_CHALLENGE_FEE
+        );
+
+        // The smallest cost that still leaves a change output at the dust value.
+        let exact =
+            dust_value() + SPEEDUP_VALUE + WT_NO_CHALLENGE_FEE - CLAIM_GATE_FEE - dust_value();
+        assert_eq!(wt_no_challenge_change_value(exact).unwrap(), dust_value());
+        assert!(wt_no_challenge_change_value(exact - 1).is_err());
+        assert!(wt_no_challenge_change_value(0).is_err());
+        assert!(wt_no_challenge_change_value(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn wt_no_challenge_speedup_is_the_last_output_for_the_operator_key() {
+        let op_key = test_key(5);
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: ScriptBuf::new(),
+                },
+                TxOut {
+                    value: Amount::from_sat(SPEEDUP_VALUE),
+                    script_pubkey: ScriptBuf::new_p2wpkh(&op_key.wpubkey_hash().unwrap()),
+                },
+            ],
+        };
+        let utxo = wt_no_challenge_speedup(&tx, &op_key);
+        assert_eq!(utxo.txid, tx.compute_txid());
+        assert_eq!(utxo.vout, 1);
+        assert_eq!(utxo.amount, SPEEDUP_VALUE);
+        assert_eq!(utxo.pub_key, op_key);
     }
 
     /// Guards the hard coded CLAIM_INIT_TX output layout against the order in which
