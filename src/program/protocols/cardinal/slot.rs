@@ -509,6 +509,10 @@ impl ProtocolHandler for SlotProtocol {
             ..
         } = SlotProtocolConfiguration::new_from_globals(self.ctx.id, &context.globals)?;
 
+        // TODO: if this protocol is ever used, check that every certificate_hash_sub and group_id key
+        // received from the other operators is a HASH160 key for a 4 bytes message. The DRP reuses them
+        // as `prover_prev` inputs and its scripts assume 4 bytes words, so a key declared with another
+        // size would misalign the values.
         //save participants wots
         for (idx, key) in keys.iter().enumerate() {
             for sub in 0..8 {
