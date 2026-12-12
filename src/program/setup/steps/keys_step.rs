@@ -140,6 +140,13 @@ impl KeysStep {
     }
 }
 
+fn has_malformed_winternitz_key(keys: &ParticipantKeyDeclaration) -> bool {
+    keys.mapping
+        .values()
+        .filter_map(|key| key.winternitz())
+        .any(|key| key.validate().is_err())
+}
+
 impl SetupStep for KeysStep {
     fn step_name(&self) -> &str {
         "keys"
@@ -224,6 +231,7 @@ impl SetupStep for KeysStep {
                     .and_then(|key| key.public())
                     .is_none()
             })
+            || has_malformed_winternitz_key(&keys)
         {
             return Ok(ResultDisposition::fail_peer_reason(
                 from_participant.pubkey_hash.clone(),
@@ -283,6 +291,9 @@ mod tests {
     use super::*;
     use bitcoin::PublicKey;
     use key_manager::key_type::BitcoinKeyType;
+    use key_manager::winternitz::{WinternitzPublicKey, WinternitzType};
+
+    use crate::program::participant::PublicKeyType;
     use std::rc::Rc;
     use storage_backend::storage::Storage;
     use uuid::Uuid;
@@ -509,6 +520,69 @@ mod tests {
             .unwrap(),
             ResultDisposition::NoOp(NoOpReason::UnauthorizedSender)
         );
+    }
+
+    #[test]
+    fn rejects_received_winternitz_keys_that_do_not_match_their_message_size() {
+        let mut env = TestProgramContextEnv::new("keys-step-winternitz").unwrap();
+        let dir = TestStorageDir::new("keys-step-winternitz-protocol");
+        let step = KeysStep::new();
+        let id = Uuid::new_v4();
+        let mut protocol = protocol(PROGRAM_TYPE_GC_GENERATION, id, dir.storage());
+        step.generate_data(&mut protocol, &mut env.context).unwrap();
+        let participant = env.self_address().unwrap();
+        let participants = vec![participant.clone()];
+
+        let key = env
+            .context
+            .key_manager
+            .next_winternitz(32, WinternitzType::HASH160)
+            .unwrap();
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut value = serde_json::to_value(&key).unwrap();
+            edit(&mut value);
+            serde_json::from_value::<WinternitzPublicKey>(value).unwrap()
+        };
+        let extra_hash = edited(&|value| {
+            let hashes = value["hashes"].as_array_mut().unwrap();
+            hashes.push(hashes[0].clone());
+        });
+        let missing_hashes = edited(&|value| {
+            value["hashes"].as_array_mut().unwrap().truncate(10);
+        });
+        let declaration = |key: WinternitzPublicKey| {
+            serde_json::to_value(
+                ParticipantKeyDeclaration::new(
+                    vec![("wots".to_string(), PublicKeyType::Winternitz(key))],
+                    vec![],
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut verify = |data: Value| {
+            step.verify_received(
+                data,
+                CommsMessageType::Keys,
+                &participant,
+                &protocol,
+                &participants,
+                &mut env.context,
+                false,
+            )
+            .unwrap()
+        };
+
+        for malformed in [extra_hash, missing_hashes] {
+            assert_eq!(
+                verify(declaration(malformed)),
+                ResultDisposition::fail_peer(PeerSetupFault {
+                    peer: participant.pubkey_hash.clone(),
+                    reason: PeerSetupFaultReason::InvalidSetupContribution,
+                })
+            );
+        }
+        assert_eq!(verify(declaration(key.clone())), ResultDisposition::Success);
     }
 
     #[test]
