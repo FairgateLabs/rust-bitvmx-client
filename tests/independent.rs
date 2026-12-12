@@ -562,6 +562,52 @@ fn test_const_fail_input() -> Result<()> {
     Ok(())
 }
 
+/// EMU-003: the prover lies about a never-written read and claims it was last written at step 0.
+///
+/// Step 9 of hello-world-uninitialized reads the uninitialized word 0xa0001004 (really 0). The
+/// prover reports the value 0x11111100 with `last_step = 0` instead of `LAST_STEP_INIT`. Nothing
+/// is ever written at step 0, but no challenge leaf can prove that (the static data leaves need
+/// `LAST_STEP_INIT`, `future_read` needs `last_step > step`), and the verifier can't run a read
+/// value search towards step 0.
+///
+/// The EXECUTE leaves reject a trace with a read `last_step` of 0, so the prover can't publish its
+/// final trace and the verifier wins. Without that check the prover's EXECUTE succeeds, the
+/// verifier has no challenge it can win, and the lying prover wins.
+#[ignore]
+#[test]
+fn challenge_read_last_step_zero_prover() -> Result<()> {
+    let main_config = ConfigResult {
+        fail_config_prover: Some(FailConfiguration::new_fail_reads(FailReads::new(
+            None,
+            Some(&vec![
+                "9".to_string(),
+                "0xa0001004".to_string(),
+                "0x11111100".to_string(),
+                "0xa0001004".to_string(),
+                "0".to_string(),
+            ]),
+        ))),
+        fail_config_verifier: None,
+        force_challenge: ForceChallenge::No,
+        force_condition: ForceCondition::ValidInputWrongStepOrHash,
+    };
+
+    let fail_config = ForceFailConfiguration {
+        prover_force_second_nary: false,
+        fail_input_tx: None,
+        main: main_config,
+        read: ConfigResult::default(),
+    };
+
+    test_all_aux(
+        Mode::Regtest,
+        Some("../BitVMX-CPU/docker-riscv32/riscv32/build/hello-world-uninitialized.yaml".to_string()),
+        vec![InputType::hello_world()],
+        Some(ForcedChallenges::Personalized(fail_config)),
+        Some(Verifier),
+    )
+}
+
 #[ignore]
 #[test]
 fn test_previous_input() -> Result<()> {
@@ -804,6 +850,186 @@ fn challenge_input_prover() -> Result<()> {
 #[test]
 fn challenge_input_verifier() -> Result<()> {
     test_challenge(ForcedChallenges::Input(Verifier))
+}
+
+/// EMU-013: add-test input `a = 0xff, b = 1, c = 0x100` as little-endian words. The program only
+/// accepts it when it reads the words little-endian, and no word is a palindrome, so the `input`
+/// leaves only work if they compare the committed word in the order the program reads it
+/// (`hello_world`'s `11111111` hides the byte order).
+const EMU013_INPUT: &str = "ff0000000100000000010000";
+
+/// Step 16 of add-test reads input word 0 (address 0xaa000000, the 4 bytes `ff 00 00 00`, read
+/// as 0x000000ff) in `read_2`. The fail config replaces that read with its byte-swapped value.
+fn emu013_byte_swapped_read() -> FailConfiguration {
+    FailConfiguration::new_fail_reads(FailReads::new(
+        None,
+        Some(&vec![
+            "16".to_string(),
+            "0xaa000000".to_string(),
+            "0xff000000".to_string(),
+            "0xaa000000".to_string(),
+            "0xffffffffffffffff".to_string(),
+        ]),
+    ))
+}
+
+/// `lying = Prover`: the prover commits the byte-swapped read of input word 0. The verifier's
+/// `input` challenge must refute it, so the verifier wins.
+/// `lying = Verifier`: the prover is honest, the verifier's emulator sees the byte-swapped read
+/// and forces the `input` challenge on it. The leaf must reject it, so the prover wins.
+fn emu013_challenge_input(
+    lying: ParticipantRole,
+    program: &str,
+    inputs: Vec<InputType>,
+) -> Result<()> {
+    let main = match lying {
+        Prover => ConfigResult {
+            fail_config_prover: Some(emu013_byte_swapped_read()),
+            fail_config_verifier: None,
+            force_challenge: ForceChallenge::No,
+            force_condition: ForceCondition::ValidInputWrongStepOrHash,
+        },
+        Verifier => ConfigResult {
+            fail_config_prover: None,
+            fail_config_verifier: Some(emu013_byte_swapped_read()),
+            force_challenge: ForceChallenge::InputData,
+            force_condition: ForceCondition::ValidInputWrongStepOrHash,
+        },
+    };
+    let fail_config = ForceFailConfiguration {
+        prover_force_second_nary: false,
+        fail_input_tx: None,
+        main,
+        read: ConfigResult::default(),
+    };
+    let winner = lying.opposite();
+    test_all_aux(
+        Mode::Regtest,
+        Some(program.to_string()),
+        inputs,
+        Some(ForcedChallenges::Personalized(fail_config)),
+        Some(winner),
+    )
+}
+
+/// EMU-013, prover input word: a byte-swapped lie about the input is refuted.
+#[ignore]
+#[test]
+fn challenge_input_byte_order_prover() -> Result<()> {
+    emu013_challenge_input(
+        Prover,
+        "./verifiers/add-test.yaml",
+        vec![InputType::Participant(EMU013_INPUT.to_string(), 0, Prover)],
+    )
+}
+
+/// EMU-013, prover input word: the verifier can't win the `input` challenge against an honest
+/// prover.
+#[ignore]
+#[test]
+fn challenge_input_byte_order_verifier() -> Result<()> {
+    emu013_challenge_input(
+        Verifier,
+        "./verifiers/add-test.yaml",
+        vec![InputType::Participant(EMU013_INPUT.to_string(), 0, Prover)],
+    )
+}
+
+/// EMU-013, `Const` input word (words 0 and 1 are const): a byte-swapped lie is refuted.
+#[ignore]
+#[test]
+fn challenge_const_input_byte_order_prover() -> Result<()> {
+    emu013_challenge_input(
+        Prover,
+        "./verifiers/add-test-with-const-pre.yaml",
+        vec![
+            InputType::Const(EMU013_INPUT[..16].to_string(), 0),
+            InputType::Participant(EMU013_INPUT[16..].to_string(), 1, Prover),
+        ],
+    )
+}
+
+/// EMU-013, `Const` input word: the verifier can't win the `input` challenge against an honest
+/// prover.
+#[ignore]
+#[test]
+fn challenge_const_input_byte_order_verifier() -> Result<()> {
+    emu013_challenge_input(
+        Verifier,
+        "./verifiers/add-test-with-const-pre.yaml",
+        vec![
+            InputType::Const(EMU013_INPUT[..16].to_string(), 0),
+            InputType::Participant(EMU013_INPUT[16..].to_string(), 1, Prover),
+        ],
+    )
+}
+
+/// DSP-001: the prover ends a search at step 0 and resigns a wrong hash for it. Step 0 is never
+/// revealed in an n-ary round, so the verifier must not build an `equivocation_resign` challenge
+/// for it (it used to panic on the missing round mapping, and the prover won by timeout). The
+/// verifier is not forced: it has to find the winning challenge itself.
+fn dsp001_bogus_step_zero_resign(
+    main_prover: FailConfiguration,
+    read_prover: Option<FailConfiguration>,
+) -> Result<()> {
+    let fail_config = ForceFailConfiguration {
+        prover_force_second_nary: false,
+        fail_input_tx: None,
+        main: ConfigResult {
+            fail_config_prover: Some(main_prover),
+            fail_config_verifier: None,
+            force_challenge: ForceChallenge::No,
+            force_condition: ForceCondition::ValidInputWrongStepOrHash,
+        },
+        read: ConfigResult {
+            fail_config_prover: read_prover,
+            fail_config_verifier: None,
+            force_challenge: ForceChallenge::No,
+            force_condition: ForceCondition::No,
+        },
+    };
+    test_all_aux(
+        Mode::Regtest,
+        None,
+        vec![InputType::hello_world()],
+        Some(ForcedChallenges::Personalized(fail_config)),
+        Some(Verifier),
+    )
+}
+
+/// DSP-001, first search: a wrong hash for step 1 ends the search at step 0, and the prover
+/// resigns garbage as `prover_step_hash_tk`. The verifier wins with `trace_hash_zero`.
+#[ignore]
+#[test]
+fn dsp001_bogus_step_zero_resign_conflict_search() -> Result<()> {
+    let prover = FailConfiguration {
+        fail_hash: Some(1),
+        fail_resign_hash: Some(0),
+        ..Default::default()
+    };
+    dsp001_bogus_step_zero_resign(prover, None)
+}
+
+/// DSP-001, read-value search: the prover claims the input word read at step 1106 was last
+/// written at step 1 (it was never written), so the second search ends at step 0, and the prover
+/// resigns garbage as `prover_step_hash_tk2`. The verifier wins with `correct_hash`.
+#[ignore]
+#[test]
+fn dsp001_bogus_step_zero_resign_read_search() -> Result<()> {
+    let lie = FailConfiguration::new_fail_reads(FailReads::new(
+        None,
+        Some(
+            &["1106", "0xaa000000", "0x11111100", "0xaa000000", "1"]
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<String>>(),
+        ),
+    ));
+    let resign = FailConfiguration {
+        fail_resign_hash: Some(0),
+        ..lie.clone()
+    };
+    dsp001_bogus_step_zero_resign(lie, Some(resign))
 }
 
 #[ignore]
