@@ -206,3 +206,32 @@ pub fn operator_pegout_id(
 
     Ok(protocol_script)
 }
+
+// CANCEL_TAKE0_TX leaf of one operator. The committee presigns the aggregated key
+// during setup, binding the leaf to that operator's CANCEL_TAKE0_TX. The operator
+// signs on demand when dispatching. Witness: [operator signature, aggregated signature].
+pub fn cancel_take0_script(
+    aggregated_key: &PublicKey,
+    operator_key: &PublicKey,
+) -> Result<ProtocolScript, ScriptError> {
+    let script = script!(
+        { XOnlyPublicKey::from(aggregated_key.clone()).serialize().to_vec() }
+        OP_CHECKSIGVERIFY
+
+        { XOnlyPublicKey::from(operator_key.clone()).serialize().to_vec() }
+        OP_CHECKSIG
+    )
+    .compile();
+
+    let mut protocol_script = ProtocolScript::new(script, aggregated_key, SignMode::Aggregate);
+    protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
+    protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
+
+    Ok(protocol_script)
+}
+
+// Unspendable leaf (a single OP_RETURN) that keeps a member's index in a tree
+// where only some members may spend.
+pub fn op_return_leaf() -> ProtocolScript {
+    ProtocolScript::new_unspendable(script!(OP_RETURN).compile())
+}

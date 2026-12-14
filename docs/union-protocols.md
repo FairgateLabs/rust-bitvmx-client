@@ -278,6 +278,8 @@ The protocol also generates and stores `SPEEDUP_KEY` under its own ID. This is i
 
 The initial `ACCEPT_PEGIN_TX` dispatch is an external orchestration action. In `examples/union`, a committee member requests the transaction by name and dispatches it after all participants report setup completion. `CANCEL_TAKE0_TX_<operator>` is likewise exposed for explicit dispatch and has no automatic hook in this protocol.
 
+`ACCEPT_PEGIN_TX` output 1 is the user-take enabler, which `USER_TAKE_TX` spends through the take aggregated key. Its script tree has one leaf per committee member, in committee order. An operator's leaf is `<take_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`; a watchtower's leaf is a single `OP_RETURN`. During setup the committee presigns, with MuSig2, only the operator's own leaf of each `CANCEL_TAKE0_TX_<operator>`. At dispatch the operator adds its dispute-key signature over the same sighash. Only that operator can therefore spend the enabler through a script, and only with that transaction.
+
 `OPERATOR_TAKE_TX_<operator>` and `OPERATOR_WON_TX_<operator>` are dispatched automatically by `DisputeCoreProtocol` when reimbursement or dispute events make the corresponding path eligible.
 
 ## UserTake
