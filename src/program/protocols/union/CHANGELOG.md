@@ -122,6 +122,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   coordinate) instead of the 32-byte x-only X coordinate, so P2WPKH destinations built from
   an odd-parity key are spendable. Legacy 69-byte payloads are rejected outright; there is no
   migration, since the discarded parity bit cannot be recovered from stored x-only data.
+- `PROTOCOL_FUNDING_TX` outputs 0 and 1 (the start-enabler funding and, for operators, the initial deposit)
+  are now spendable only through one leaf, `<take_aggregated_key> OP_CHECKSIGVERIFY <owner_dispute_key>
+  OP_CHECKSIG`, where the owner is the member whose dispute core it is. The take aggregated key is also the
+  internal key, and the key path is never signed. Setup presigns the leaf with MuSig2 for the transactions that
+  spend each output (`WT_START_ENABLER_TX` and `WT_SELF_DISABLER_TX` for output 0, `OP_INITIAL_DEPOSIT_TX` and
+  `OP_SELF_DISABLER_TX` for output 1), and the owner adds its dispute-key signature when dispatching them. Other
+  members can no longer build these four transactions: dispatching one from a node that does not own the dispute
+  core fails, and an owner that stays offline leaves the outputs unspent. The witness is now two signatures, the
+  leaf and a control block instead of one key-path signature, so the transactions are larger and their `Auto`
+  and `Recover` amounts are recomputed. The outputs change, so the txids of `PROTOCOL_FUNDING_TX` descendants
+  change, and committees set up before this change are incompatible. `scripts::aggregated_and_member_script`
+  is the shared leaf, and `cancel_take0_script` returns it.
 
 ### Removed
 
