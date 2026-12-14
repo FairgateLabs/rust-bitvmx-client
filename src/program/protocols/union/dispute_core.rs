@@ -2,6 +2,7 @@ use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use crate::types::ResultDisposition;
 use crate::{
     bitvmx::Context,
+    error_handling::send_error_report,
     errors::BitVMXError,
     program::{
         participant::{ParticipantKeyDeclaration, ParticipantKeys, ParticipantRole, PublicKeyType},
@@ -33,8 +34,9 @@ use crate::{
     },
     spv_proof::get_spv_proof,
     types::{
-        OutgoingBitVMXApiMessages, ProgramContext, PROGRAM_TYPE_ACCEPT_PEGIN,
-        PROGRAM_TYPE_DISPUTE_CORE, PROGRAM_TYPE_DRP, PROGRAM_TYPE_FULL_PENALIZATION,
+        ErrorReport, ErrorReportKind, ErrorScope, OutgoingBitVMXApiMessages, ProgramContext,
+        PROGRAM_TYPE_ACCEPT_PEGIN, PROGRAM_TYPE_DISPUTE_CORE, PROGRAM_TYPE_DRP,
+        PROGRAM_TYPE_FULL_PENALIZATION,
     },
 };
 use bitcoin::{Amount, PublicKey, ScriptBuf, Transaction, Txid, Witness};
@@ -2815,10 +2817,21 @@ impl DisputeCoreProtocol {
                     })
             });
         let Some((slot, names, signatures)) = spent_leaf else {
-            error!(
-                id = self.ctx.my_idx,
+            let detail = format!(
                 "{}: witness is not a decodable spend of any slot leaf, so it carries no watchtower cosign data and OP_COSIGN_TX cannot be built",
                 tx_name
+            );
+            error!(id = self.ctx.my_idx, "{}", detail);
+            send_error_report(
+                &context.broker_channel,
+                &context.components_config.l2,
+                ErrorReport::new(
+                    ErrorScope::Program(self.ctx.id),
+                    ErrorReportKind::UndecodableWitness {
+                        txid: challenge.compute_txid(),
+                    },
+                    Some(detail),
+                ),
             );
             return Ok(());
         };
@@ -5322,7 +5335,7 @@ mod tests {
             ("another operator's slot leaf", other_operator_leaf),
         ];
 
-        for (label, witness) in cases {
+        for (index, (label, witness)) in cases.into_iter().enumerate() {
             fixture
                 .operator
                 .handle_wt_init_challenge(context, &name, &fixture.challenge(0, witness))
@@ -5350,6 +5363,26 @@ mod tests {
                     .unwrap()
                     .is_none(),
                 "{label}: no watchtower cosign data is stored"
+            );
+
+            let challenge_txid = fixture
+                .protocol
+                .transaction_by_name(&name)
+                .unwrap()
+                .compute_txid();
+            // L2 messages accumulate across cases: one report per case so far
+            let messages = fixture.env.l2_messages().unwrap();
+            assert_eq!(messages.len(), index + 1, "{label}: {messages:?}");
+            assert!(
+                matches!(
+                    messages.last(),
+                    Some(OutgoingBitVMXApiMessages::Error(ErrorReport {
+                        scope: ErrorScope::Program(program_id),
+                        kind: ErrorReportKind::UndecodableWitness { txid },
+                        detail: Some(_),
+                    })) if *program_id == fixture.operator.ctx.id && *txid == challenge_txid
+                ),
+                "{label}: L2 gets an UndecodableWitness report: {messages:?}"
             );
         }
     }
@@ -5395,6 +5428,10 @@ mod tests {
                     .unwrap(),
                 0,
                 "{label}"
+            );
+            assert!(
+                fixture.env.l2_messages().unwrap().is_empty(),
+                "{label}: nothing is reported to L2"
             );
             for (key_name, message) in messages {
                 let stored = context

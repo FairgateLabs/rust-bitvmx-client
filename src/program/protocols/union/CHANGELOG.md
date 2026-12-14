@@ -17,11 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   storage and protocol errors still propagate and never trigger a challenge. Committees set up before the change
   keep their old deposit outputs and get only this decoder behavior.
 - An operator that sees a `WT_INIT_CHALLENGE_TX` whose witness is not a decodable spend of one of
-  the slot leaves logs an error and does not dispatch `OP_COSIGN_TX`, since the witness carries no
-  watchtower cosign values to repeat. Before, decoding failed with `InvalidWitness` and the news was
-  retried every 10 seconds, without limit. An annex is ignored, as Bitcoin does before running the
-  leaf script, so a watchtower cannot make a valid challenge unanswerable by adding one. Lookup,
-  storage and protocol errors still propagate.
+  the slot leaves logs an error, sends L2 a program-scoped `UndecodableWitness { txid }` error report
+  and does not dispatch `OP_COSIGN_TX`, since the witness carries no watchtower cosign values to
+  repeat. Before, decoding failed with `InvalidWitness` and the news was retried every 10 seconds,
+  without limit. An annex is ignored, as Bitcoin does before running the leaf script, so a
+  watchtower cannot make a valid challenge unanswerable by adding one. Lookup, storage and protocol
+  errors still propagate.
 
 ### Added
 
