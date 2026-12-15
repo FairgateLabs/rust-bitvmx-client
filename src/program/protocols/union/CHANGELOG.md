@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - Publish `FundsAdvanceSPV` only for `ADVANCE_FUNDS_TX`; funding-input notifications must not be submitted as the user payment proof.
 - `PegOutAccepted` now carries the nonce and partial signature for the `USER_TAKE_TX` key spend, looked up by message id instead of taking the first stored entry.
+- A reimbursement kickoff whose witness does not reveal a decodable pegout ID (a spend path other than the
+  reimbursement leaf, or a malformed witness) is treated as not validated and `CHALLENGE_TX` is dispatched. Lookup,
+  storage and protocol errors still propagate and never trigger a challenge. Committees set up before the change
+  keep their old deposit outputs and get only this decoder behavior.
 
 ### Added
 
@@ -77,6 +81,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   when dispatching. Watchtowers can no longer spend the enabler, and an operator can spend it only
   through its own `CANCEL_TAKE0_TX`. The enabler script changes, so the contracts must build the
   same leaves (CON-06, union-bridge-contracts#196).
+- `OP_INITIAL_DEPOSIT_TX` outputs (one per slot) now use the committee dispute aggregated key as internal key,
+  and the key path is never signed. Their leaves, in order, are the reimbursement leaf (pegout ID Winternitz
+  signature and committee signature), the operator disabler leaf (committee signature) and a new recovery leaf
+  `<dispute_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`. `REIMBURSEMENT_KICKOFF_TX_<slot>`
+  is presigned only on the reimbursement leaf. The new `RECOVER_DISPUTE_FUNDS_TX_<slot>` spends one deposit output
+  through the recovery leaf and pays the operator's dispute key; only the operator that owns the dispute core can
+  dispatch it, with its own signature added at dispatch. Before, the operator recovered an unused deposit output
+  through the key path, which no longer exists. The outputs change, so the txids of the kickoff, challenge, reveal
+  and disabler transactions change, and committees set up before this change are incompatible. The shared leaf is
+  `scripts::aggregated_and_member_script`.
 - `verifiers/generic-verifier.elf`, the verifier that Union DRPs run, uses the RISC Zero 3.1.0 groth16 constants
   (GHSA-g6qg-9j8p-7j87) and accepts only proofs made with RISC Zero 3.1.0. `verifiers/union-verifier.yaml` follows
   the 72-byte check fork journal: a 32-byte operator take key, and the key parity, accepted flag, journal version and
