@@ -751,7 +751,12 @@ impl FullPenalizationProtocol {
                 &initial_deposit_name,
                 (initial_deposit_utxo.1 as usize).into(),
                 &op_disabler_name,
-                InputSpec::Auto(SighashType::taproot_all(), SpendMode::Script { leaf: 1 }),
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::Script {
+                        leaf: OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF,
+                    },
+                ),
                 None,
                 Some(initial_deposit_utxo.0),
             )?;
@@ -1274,7 +1279,7 @@ impl FullPenalizationProtocol {
 
             let output_type = get_initial_deposit_output_type(
                 amount.into(),
-                &committee.members[operator_index].dispute_key,
+                &committee.dispute_aggregated_key,
                 scripts.as_slice(),
             )?;
 
