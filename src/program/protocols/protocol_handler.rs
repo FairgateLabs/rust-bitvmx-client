@@ -898,10 +898,12 @@ pub trait ProtocolHandler {
         pb.add_speedup_output(protocol, &timeout_tx(to), amount_speedup, other_speedup)?;
 
         // This transaction ends the protocol. Send it to the party that wins on timeout instead of leaving it to the miner as fee.
-        protocol.add_transaction_output(
+        //TODO: We should recover but the TO needs to burn a little more fees that the original tx,
+        // otherwise it could remain in the mempool without being mined but blocking the TO tx
+        /*protocol.add_transaction_output(
             &timeout_tx(to),
             &OutputType::segwit_key(AmountType::Recover, other_speedup)?,
-        )?;
+        )?;*/
 
         // store the input and leaf for the timeout tx
         context.globals.set_var(
@@ -937,10 +939,12 @@ pub trait ProtocolHandler {
         )?;
 
         // This transaction also ends the protocol and would otherwise burn the remaining amount.
-        protocol.add_transaction_output(
+        //TODO: We should recover but the TO needs to burn a little more fees that the original tx,
+        // otherwise it could remain in the mempool without being mined but blocking the TO tx
+        /*protocol.add_transaction_output(
             &timeout_input_tx(to),
             &OutputType::segwit_key(AmountType::Recover, other_speedup)?,
-        )?;
+        )?;*/
 
         Ok(())
     }

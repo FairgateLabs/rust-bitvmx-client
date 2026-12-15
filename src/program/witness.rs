@@ -1,4 +1,4 @@
-use bitcoin::Witness;
+use bitcoin::{script::read_scriptint_non_minimal, Witness};
 use key_manager::winternitz::{self, WinternitzSignature, WinternitzType};
 
 use crate::errors::BitVMXError;
@@ -22,13 +22,12 @@ pub fn decode_witness(
 
         while processed < winternitz_signature_size * 2 {
             // Retrieve hash and digit at a time and ensure not to exceed the chunk size
-            if let (Some(hash), Some(mut digit)) = (iter.next(), iter.next()) {
-                if digit.is_empty() {
-                    digit = &[0];
-                }
+            if let (Some(hash), Some(hint)) = (iter.next(), iter.next()) {
+                let digit = read_digit_hint(hint)
+                    .ok_or_else(|| BitVMXError::InvalidWitness(witness.clone()))?;
 
                 hashes.extend_from_slice(hash);
-                digits.extend_from_slice(digit);
+                digits.push(digit);
                 processed += 2;
             } else {
                 // Witness ran out of elements before completing the signature
@@ -47,6 +46,15 @@ pub fn decode_witness(
     }
 
     Ok(signatures)
+}
+
+// Reads a digit hint like the on-chain check: a script number of up to 4 bytes, capped by OP_MIN
+fn read_digit_hint(hint: &[u8]) -> Option<u8> {
+    let value = read_scriptint_non_minimal(hint).ok()?;
+    if value < 0 {
+        return None;
+    }
+    Some(value.min(winternitz::W as i64) as u8)
 }
 
 #[cfg(test)]
@@ -186,5 +194,124 @@ mod tests {
         let result = decode_witness(vec![message_size], WinternitzType::HASH160, witness);
 
         assert!(matches!(result, Err(BitVMXError::InvalidWitness(_))));
+    }
+
+    fn signed_message() -> (Vec<u8>, WinternitzSignature) {
+        let message = vec![0xF3, 0x3F, 0xAF, 0x00, 0xFF, 0x12, 0x34, 0x56];
+        let message_digits = winternitz::message_digits_length(message.len());
+        let private_key = winternitz::Winternitz::new()
+            .generate_private_key(
+                b"test_master_secret_key_32_bytes",
+                WinternitzType::HASH160,
+                message_digits,
+                winternitz::checksum_length(message_digits),
+                0,
+            )
+            .unwrap();
+        let signature = winternitz::Winternitz::new().sign_message(
+            message_digits,
+            &winternitz::to_checksummed_message(&message),
+            &private_key,
+        );
+        (message, signature)
+    }
+
+    type HintEncoding = Box<dyn Fn(u8) -> Vec<u8>>;
+
+    fn witness_with_hints(
+        signature: &WinternitzSignature,
+        hint: impl Fn(u8) -> Vec<u8>,
+    ) -> Witness {
+        let mut witness = Witness::new();
+        for (hash, digit) in signature
+            .to_hashes()
+            .iter()
+            .zip(signature.checksummed_message_digits())
+        {
+            witness.push(hash);
+            witness.push(hint(digit));
+        }
+        witness
+    }
+
+    // The hint the protocol builder pushes
+    fn minimal_hint(digit: u8) -> Vec<u8> {
+        if digit == 0 {
+            vec![]
+        } else {
+            vec![digit]
+        }
+    }
+
+    #[test]
+    fn test_decode_reads_hints_like_the_script() {
+        let (message, signature) = signed_message();
+        let max = winternitz::W as u8;
+        let encodings: Vec<(&str, HintEncoding)> = vec![
+            ("minimal", Box::new(minimal_hint)),
+            (
+                "maximum digit as 16",
+                Box::new(move |digit| {
+                    if digit == max {
+                        vec![16]
+                    } else {
+                        minimal_hint(digit)
+                    }
+                }),
+            ),
+            (
+                "maximum digit as 255",
+                Box::new(move |digit| {
+                    if digit == max {
+                        vec![0xff, 0x00]
+                    } else {
+                        minimal_hint(digit)
+                    }
+                }),
+            ),
+            (
+                "every digit in two bytes",
+                Box::new(|digit| vec![digit, 0x00]),
+            ),
+            (
+                "zero as negative zero",
+                Box::new(|digit| if digit == 0 { vec![0x80] } else { vec![digit] }),
+            ),
+        ];
+
+        for (name, hint) in encodings {
+            let witness = witness_with_hints(&signature, hint);
+
+            let decoded = decode_witness(vec![message.len()], WinternitzType::HASH160, witness)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+
+            assert_eq!(decoded[0].message_bytes(), message, "{name}");
+            assert_eq!(
+                decoded[0].checksummed_message_digits(),
+                signature.checksummed_message_digits(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_rejects_hints_the_script_rejects() {
+        let (message, signature) = signed_message();
+
+        let negative = witness_with_hints(&signature, |digit| {
+            if digit == 3 {
+                vec![0x83]
+            } else {
+                minimal_hint(digit)
+            }
+        });
+        let too_long = witness_with_hints(&signature, |digit| vec![digit, 0, 0, 0, 0]);
+
+        for witness in [negative, too_long] {
+            assert!(matches!(
+                decode_witness(vec![message.len()], WinternitzType::HASH160, witness),
+                Err(BitVMXError::InvalidWitness(_))
+            ));
+        }
     }
 }
