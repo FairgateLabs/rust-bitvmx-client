@@ -453,6 +453,11 @@ pub struct PacketSettings {
     pub op_won_timelock: u16,
     pub claim_gate_timelock: u16,
     pub input_not_revealed_timelock: u16,
+    /// Blocks after `WT_INIT_CHALLENGE_TX` before `OP_NO_COSIGN_TX` is valid. The operator
+    /// dispatches `OP_COSIGN_TX` once `WT_INIT_CHALLENGE_TX` has `pegin_confirmations`, so it has
+    /// `op_no_cosign_timelock - pegin_confirmations` blocks to confirm. The contracts require at
+    /// least 6 blocks of margin. This is a deployment setting: raise it where fee pressure is
+    /// expected. See "Timing assumptions" in `docs/union-protocols.md`.
     pub op_no_cosign_timelock: u16,
     /// Blocks after `OP_COSIGN_TX` before `WT_NO_CHALLENGE_TX` is valid. `START_CH` has to confirm
     /// in the remaining `wt_no_challenge_timelock - pegin_confirmations` blocks; see "Timing
