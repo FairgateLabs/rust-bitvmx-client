@@ -17,7 +17,7 @@ use protocol_builder::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::{
@@ -33,9 +33,9 @@ use crate::{
                     add_speedups, collect_input_signatures, create_transaction_reference,
                     double_indexed_name, extract_double_index, extract_triple_index,
                     get_dispute_core_pid, get_initial_deposit_output_type,
-                    get_op_disabler_directory_output_value, indexed_name, save_penalized_member,
-                    send_dispute_tx_notification, triple_indexed_name, InputSigningInfo,
-                    WinternitzData,
+                    get_op_disabler_directory_output_value, indexed_name, lazy_disabler_height,
+                    load_kickoff_height, save_penalized_member, send_dispute_tx_notification,
+                    triple_indexed_name, InputSigningInfo, WinternitzData,
                 },
                 dispute_core::{
                     CHALLENGE_KEY, OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF,
@@ -1588,7 +1588,7 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
-    fn handle_op_disabler_directory_tx<BC: BitcoinCoordinatorApi>(
+    pub(crate) fn handle_op_disabler_directory_tx<BC: BitcoinCoordinatorApi>(
         &self,
         program_context: &ProgramContext<BC>,
         tx_name: &str,
@@ -1631,25 +1631,52 @@ impl FullPenalizationProtocol {
                 triple_indexed_name(STOP_OP_WON_TX, wt_index, op_index, slot_index);
             let (tx, speedup) = self.stop_operator_won_tx(&stop_op_won_name)?;
             txs.push((stop_op_won_name, tx, speedup));
-
-            let lazy_disabler_name =
-                triple_indexed_name(OP_LAZY_DISABLER_TX, wt_index, op_index, slot_index);
-
-            // This signature could fail if WT already used winternitz to sign reimbursement kickoff transaction to init the challenge.
-            // In this case, we want to skip creation of lazy disabler but we don't want to fail the whole batch just because of that.
-            let result = self.op_lazy_disabler_tx(&lazy_disabler_name, program_context);
-            if let Err(e) = &result {
-                warn!(
-                    id = self.ctx.my_idx,
-                    "Failed to create lazy disabler {}: {}. Skipping it.", lazy_disabler_name, e
-                );
-                continue;
-            }
-            let (tx, speedup) = result?;
-            txs.push((lazy_disabler_name, tx, speedup));
         }
 
         self.dispatch_batch(program_context, txs)?;
+
+        self.dispatch_lazy_disablers(program_context, &committee, wt_index, op_index)?;
+
+        Ok(())
+    }
+
+    /// Dispatches the lazy disabler of every slot whose kickoff this node has already seen confirmed.
+    ///
+    /// Lazy disablers spend the kickoff output once `short_timelock` blocks have passed since the
+    /// kickoff was confirmed, so they are dispatched with that target height. The kickoff news of the
+    /// remaining slots dispatch theirs, because the penalized member is already saved. Errors
+    /// propagate so the news step is rolled back and retried.
+    pub(crate) fn dispatch_lazy_disablers<BC: BitcoinCoordinatorApi>(
+        &self,
+        program_context: &ProgramContext<BC>,
+        committee: &Committee,
+        wt_index: usize,
+        op_index: usize,
+    ) -> Result<(), BitVMXError> {
+        let committee_id = self.full_penalization_data(program_context)?.committee_id;
+        let op_dispute_core_pid =
+            get_dispute_core_pid(committee_id, &committee.members[op_index].take_key);
+        for slot_index in 0..committee.packet_size as usize {
+            let Some(kickoff_height) =
+                load_kickoff_height(program_context, &op_dispute_core_pid, slot_index)?
+            else {
+                continue;
+            };
+
+            let lazy_disabler_name =
+                triple_indexed_name(OP_LAZY_DISABLER_TX, wt_index, op_index, slot_index);
+            let (tx, speedup) = self.op_lazy_disabler_tx(&lazy_disabler_name, program_context)?;
+            self.dispatch_with_height(
+                program_context,
+                &lazy_disabler_name,
+                tx,
+                speedup,
+                Some(lazy_disabler_height(
+                    kickoff_height,
+                    committee.settings.short_timelock,
+                )),
+            )?;
+        }
 
         Ok(())
     }
@@ -1660,21 +1687,34 @@ impl FullPenalizationProtocol {
         txs: Vec<(String, Transaction, Option<SpeedupData>)>,
     ) -> Result<(), BitVMXError> {
         for (tx_name, tx, speedup) in txs {
-            // Dispatch the transaction through the bitcoin coordinator
-            let txid = tx.compute_txid();
-            program_context.bitcoin_coordinator.dispatch(
-                tx,
-                speedup,
-                Context::ProgramId(self.ctx.id).to_string()?,
-                None,
-                self.requested_confirmations(program_context),
-            )?;
-
-            info!(
-                id = self.ctx.my_idx,
-                "{} dispatched with txid: {}", tx_name, txid
-            );
+            self.dispatch_with_height(program_context, &tx_name, tx, speedup, None)?;
         }
+
+        Ok(())
+    }
+
+    fn dispatch_with_height<BC: BitcoinCoordinatorApi>(
+        &self,
+        program_context: &ProgramContext<BC>,
+        tx_name: &str,
+        tx: Transaction,
+        speedup: Option<SpeedupData>,
+        block_height: Option<u32>,
+    ) -> Result<(), BitVMXError> {
+        // Dispatch the transaction through the bitcoin coordinator
+        let txid = tx.compute_txid();
+        program_context.bitcoin_coordinator.dispatch(
+            tx,
+            speedup,
+            Context::ProgramId(self.ctx.id).to_string()?,
+            block_height,
+            self.requested_confirmations(program_context),
+        )?;
+
+        info!(
+            id = self.ctx.my_idx,
+            "{} dispatched with txid: {} and target height: {:?}", tx_name, txid, block_height
+        );
 
         Ok(())
     }

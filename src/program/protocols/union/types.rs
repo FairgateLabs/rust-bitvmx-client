@@ -66,6 +66,9 @@ pub const OPERATOR_TAKE_TX: &str = "OPERATOR_TAKE_TX";
 pub const OPERATOR_WON_TX: &str = "OPERATOR_WON_TX";
 pub const OP_INITIAL_DEPOSIT_TX: &str = "OP_INITIAL_DEPOSIT_TX";
 pub const REIMBURSEMENT_KICKOFF_TX: &str = "REIMBURSEMENT_KICKOFF_TX";
+/// Confirmed block height of the reimbursement kickoff of a slot, stored (indexed by slot) in the
+/// operator's dispute core globals so lazy disablers can be scheduled once the timelock has elapsed.
+pub const REIMBURSEMENT_KICKOFF_HEIGHT: &str = "REIMBURSEMENT_KICKOFF_HEIGHT";
 pub const TWO_DISPUTE_PENALIZATION_TX: &str = "TWO_DISPUTE_PENALIZATION_TX";
 pub const CHALLENGE_TX: &str = "CHALLENGE_TX";
 pub const REVEAL_INPUT_TX: &str = "REVEAL_INPUT_TX";

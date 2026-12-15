@@ -19,7 +19,7 @@ use crate::{
         participant::ParticipantRole,
         protocols::union::types::{
             Committee, DisputeTxNotification, DisputeTxType, PenalizedMember, ACCEPT_PEGIN_TX,
-            MY_IDX, OP_CLAIM_GATE, SPEEDUP_VALUE, WT_CLAIM_GATE,
+            MY_IDX, OP_CLAIM_GATE, REIMBURSEMENT_KICKOFF_HEIGHT, SPEEDUP_VALUE, WT_CLAIM_GATE,
         },
         variables::{PartialUtxo, VariableTypes},
     },
@@ -536,6 +536,42 @@ pub fn load_penalized_member<BC: BitcoinCoordinatorApi>(
 
     let data: PenalizedMember = serde_json::from_str(&var.string()?)?;
     Ok(Some(data))
+}
+
+/// Records the confirmed height of the reimbursement kickoff of `slot_index` in the globals of the
+/// operator's dispute core `dispute_core_pid`. A repeated or reorged confirmation overwrites it.
+pub fn save_kickoff_height<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    dispute_core_pid: &Uuid,
+    slot_index: usize,
+    block_height: u32,
+) -> Result<(), BitVMXError> {
+    context.globals.set_var(
+        dispute_core_pid,
+        &indexed_name(REIMBURSEMENT_KICKOFF_HEIGHT, slot_index),
+        VariableTypes::Number(block_height),
+    )
+}
+
+/// Confirmed height of the reimbursement kickoff of `slot_index`, if this node has seen it.
+pub fn load_kickoff_height<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    dispute_core_pid: &Uuid,
+    slot_index: usize,
+) -> Result<Option<u32>, BitVMXError> {
+    match context.globals.get_var(
+        dispute_core_pid,
+        &indexed_name(REIMBURSEMENT_KICKOFF_HEIGHT, slot_index),
+    )? {
+        Some(var) => Ok(Some(var.number()?)),
+        None => Ok(None),
+    }
+}
+
+/// Height from which the lazy disabler spending a kickoff confirmed at `kickoff_height` is final
+/// (the kickoff output leaf is locked by `short_timelock` blocks).
+pub fn lazy_disabler_height(kickoff_height: u32, short_timelock: u16) -> u32 {
+    kickoff_height + short_timelock as u32
 }
 
 pub fn set_my_idx<BC: BitcoinCoordinatorApi>(

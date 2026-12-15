@@ -17,6 +17,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- Lazy disablers (`OP_LAZY_DISABLER_TX`) are dispatched with the confirmed kickoff height plus
+  `short_timelock` as their target height, in both event orders: when the kickoff is confirmed after
+  the operator was penalized, and when the operator is penalized after the kickoff (only for kickoffs
+  this node has already seen). Before, they were dispatched with no target height and failed while the
+  kickoff output was still locked. A signing or dispatch error of a lazy disabler now fails the news
+  step, which is retried, instead of skipping the slot. The kickoff news of a penalized operator also
+  sends its SPV notification. If a node also challenged the kickoff before the penalization, it may
+  dispatch both transactions for that slot; either one spends the kickoff output. Re-signing the
+  one-time challenge key is handled by the key manager, which returns the same signature for the same
+  message.
 - Dispute cores reject a prover whose pegout-ID keys differ from the ones it declared in
   the committee's other dispute cores, as they already did for slot-ID keys.
 - Dispute cores reject Winternitz keys whose message size or hash type differs from what
