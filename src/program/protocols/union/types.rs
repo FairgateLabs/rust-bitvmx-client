@@ -454,6 +454,9 @@ pub struct PacketSettings {
     pub claim_gate_timelock: u16,
     pub input_not_revealed_timelock: u16,
     pub op_no_cosign_timelock: u16,
+    /// Blocks after `OP_COSIGN_TX` before `WT_NO_CHALLENGE_TX` is valid. `START_CH` has to confirm
+    /// in the remaining `wt_no_challenge_timelock - pegin_confirmations` blocks; see "Timing
+    /// assumptions" in `docs/union-protocols.md`.
     pub wt_no_challenge_timelock: u16,
     pub request_pegin_timelock: u16,
 }
