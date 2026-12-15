@@ -1,5 +1,6 @@
+use super::kickoff::{storage, Hold};
 use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
-use crate::types::ResultDisposition;
+use crate::types::{NoOpReason, ResultDisposition, RetryReason};
 use std::collections::HashMap;
 
 use bitcoin::{PublicKey, ScriptBuf, Transaction, Txid};
@@ -15,7 +16,7 @@ use protocol_builder::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 use crate::{
@@ -35,7 +36,7 @@ use crate::{
                     dust_value, AdvanceFundsRequest, Committee, FundsAdvanceSPV, FundsAdvanced,
                     ACCEPT_PEGIN_TX, ADVANCE_FUNDS_INPUT, ADVANCE_FUNDS_TX,
                     LAST_OPERATOR_TAKE_UTXO, OP_INITIAL_DEPOSIT_FLAG, OP_INITIAL_DEPOSIT_TX,
-                    REIMBURSEMENT_KICKOFF_TX, USER_TAKE_FEE,
+                    USER_TAKE_FEE,
                 },
             },
         },
@@ -226,45 +227,10 @@ impl ProtocolHandler for AdvanceFundsProtocol {
         );
 
         if tx_name == ADVANCE_FUNDS_TX {
-            // Input funding transactions are monitored too, but their proofs must
-            // never be published as the advance-funds payment.
-            self.send_spv(context, tx_id)?;
-
-            let request: AdvanceFundsRequest = self.advance_funds_request(context)?;
-            let mut block_height = None;
-
-            if !self.is_initial_deposit_tx_dispatched(context, &self.committee_id(context)?)? {
-                self.dispatch_op_initial_deposit_tx(
-                    context,
-                    &request.committee_id,
-                    &request.my_take_pubkey,
-                )?;
-
-                // In the first reimbursement delay one block to ensure the initial deposit is dispatched
-                let TransactionStatus::Confirmed {
-                    block_height: tx_height,
-                    ..
-                } = tx_status
-                else {
-                    return Err(BitVMXError::InvalidTransactionStatus(format!(
-                        "Transaction {tx_id} is not confirmed"
-                    )));
-                };
-                block_height = Some(tx_height + 1);
+            if !matches!(tx_status, TransactionStatus::Confirmed { .. }) {
+                return Ok(ResultDisposition::NoOp(NoOpReason::Stale));
             }
-
-            let dispute_protocol_id =
-                get_dispute_core_pid(request.committee_id, &request.my_take_pubkey);
-
-            self.dispatch_reimbursement_tx(
-                context,
-                dispute_protocol_id,
-                request.slot_index,
-                block_height,
-            )?;
-
-            let tx = tx_status.tx_or_err()?;
-            self.update_advance_funds_input(context, &tx)?;
+            return self.confirm_advance(context, tx_id);
         }
 
         Ok(ResultDisposition::Success)
@@ -297,6 +263,95 @@ impl AdvanceFundsProtocol {
         Self { ctx }
     }
 
+    pub(super) fn confirm_advance<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_id: Txid,
+    ) -> Result<ResultDisposition, BitVMXError> {
+        let confirmations = self
+            .requested_confirmations(context)
+            .unwrap_or(context.finality);
+        let retry = ResultDisposition::Retry(RetryReason::NewsNotReady { retry_after: None });
+        let current = context.bitcoin_coordinator.get_transaction(tx_id)?;
+        let TransactionStatus::Confirmed {
+            ref tx,
+            block_hash,
+            block_height,
+            ..
+        } = current
+        else {
+            return Ok(retry);
+        };
+        if !current.is_finalized(confirmations) {
+            return Ok(retry);
+        }
+        let request = self.advance_funds_request(context)?;
+        let id = get_dispute_core_pid(request.committee_id, &request.my_take_pubkey);
+        let store = storage(&self.ctx)?;
+        let previous = Hold::load(store, (id, request.slot_index))?;
+        if let Some(hold) = &previous {
+            if hold.program != self.ctx.id
+                || hold.expected.txid != tx_id
+                || hold.expected.pegout_id != request.pegout_id
+            {
+                return Err(BitVMXError::InvalidState(
+                    "Conflicting payment for dispute slot".into(),
+                ));
+            }
+            if hold.proof_block == block_hash {
+                return Ok(ResultDisposition::NoOp(NoOpReason::Duplicate));
+            }
+        }
+        let script = op_return_script(request.pegout_id.clone())?;
+        if tx.compute_txid() != tx_id
+            || tx.output.get(1).map(|o| &o.script_pubkey) != Some(script.get_script())
+        {
+            return Err(BitVMXError::InvalidState(
+                "Advance does not match request".into(),
+            ));
+        }
+        let Some(block) = context
+            .bitcoin_coordinator
+            .get_block(block_height, &block_hash)?
+        else {
+            return Ok(retry);
+        };
+        Self::send_spv(
+            context,
+            self.ctx.id,
+            tx_id,
+            request.committee_id,
+            request.slot_index,
+            request.pegout_id.clone(),
+            block,
+        )?;
+        if let Some(mut hold) = previous {
+            hold.proof_block = block_hash;
+            hold.save(store)?;
+            return Ok(ResultDisposition::Success);
+        }
+        if !self.is_initial_deposit_tx_dispatched(context, &request.committee_id)? {
+            self.dispatch_op_initial_deposit_tx(
+                context,
+                &request.committee_id,
+                &request.my_take_pubkey,
+            )?;
+        }
+        self.update_advance_funds_input(context, tx)?;
+        let core = self.load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, id)?;
+        let deposit = core.get_transaction_id_by_name(OP_INITIAL_DEPOSIT_TX)?;
+        Hold::new(
+            &self.ctx,
+            request,
+            tx_id,
+            block_hash,
+            deposit,
+            confirmations,
+        )?
+        .enqueue(store)?;
+        Ok(ResultDisposition::Success)
+    }
+
     fn advance_funds_request<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
@@ -304,7 +359,7 @@ impl AdvanceFundsProtocol {
         let request = context
             .globals
             .get_var(&self.ctx.id, &AdvanceFundsRequest::name())?
-            .unwrap()
+            .ok_or_else(|| BitVMXError::InvalidState("Missing advance request".into()))?
             .string()?;
 
         let request: AdvanceFundsRequest = serde_json::from_str(&request)?;
@@ -397,45 +452,20 @@ impl AdvanceFundsProtocol {
         Ok(())
     }
 
-    fn dispatch_reimbursement_tx<BC: BitcoinCoordinatorApi>(
-        &self,
-        context: &ProgramContext<BC>,
-        dispute_protocol_id: Uuid,
-        slot_index: usize,
-        block_height: Option<u32>,
-    ) -> Result<(), BitVMXError> {
-        info!(
-            "Dispatching reimbursement kickoff transaction for slot index {} in dispute protocol {}",
-            slot_index, dispute_protocol_id
-        );
-
-        let dispute_core =
-            self.load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, dispute_protocol_id)?;
-
-        let tx_name = indexed_name(REIMBURSEMENT_KICKOFF_TX, slot_index);
-        let (tx, speedup) = dispute_core.get_transaction_by_name(&tx_name, context)?;
-        let txid = tx.compute_txid();
-
-        // Dispatch the transaction through the bitcoin coordinator
-        context.bitcoin_coordinator.dispatch(
-            tx.clone(),
-            speedup,
-            Context::ProgramId(dispute_core.context().id).to_string()?,
-            block_height, // Dispatch immediately
-            self.requested_confirmations(context),
-        )?;
-
-        info!("{} dispatched with txid: {}", tx_name, txid);
-        Ok(())
-    }
-
-    fn save_pegout_id<BC: BitcoinCoordinatorApi>(
+    pub(super) fn save_pegout_id<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
         dispute_protocol_id: Uuid,
         pegout_id: Vec<u8>,
         slot_index: usize,
     ) -> Result<(), BitVMXError> {
+        if Hold::load(storage(&self.ctx)?, (dispute_protocol_id, slot_index))?
+            .is_some_and(|hold| hold.expected.pegout_id != pegout_id)
+        {
+            return Err(BitVMXError::InvalidState(
+                "Dispute slot already bound to another advance".into(),
+            ));
+        }
         context.globals.set_var(
             &dispute_protocol_id,
             &indexed_name(PEGOUT_ID, slot_index),
@@ -606,44 +636,33 @@ impl AdvanceFundsProtocol {
         Ok(())
     }
 
-    fn send_spv<BC: BitcoinCoordinatorApi>(
-        &self,
+    pub(super) fn send_spv<BC: BitcoinCoordinatorApi>(
         context: &ProgramContext<BC>,
+        program: Uuid,
         txid: Txid,
+        committee_id: Uuid,
+        slot_index: usize,
+        pegout_id: Vec<u8>,
+        block: bitcoin_coordinator::FullBlock,
     ) -> Result<(), BitVMXError> {
-        let proof = match context.bitcoin_coordinator.get_confirming_block(txid) {
-            Ok(Some(block)) => Some(get_spv_proof(txid, block)?),
-            Ok(None) => {
-                warn!("Transaction {txid} is not confirmed yet, skipping SPV proof");
-                None
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to retrieve transaction info for txid {}: {:?}",
-                    txid, e
-                );
-                None
-            }
-        };
-
-        let request = self.advance_funds_request(context)?;
+        let proof = Some(get_spv_proof(txid, block)?);
 
         let response = FundsAdvanceSPV {
             txid,
-            committee_id: request.committee_id,
-            slot_index: request.slot_index,
-            pegout_id: request.pegout_id,
+            committee_id,
+            slot_index,
+            pegout_id,
             spv_proof: proof,
         };
 
         let data = serde_json::to_string(&OutgoingBitVMXApiMessages::Variable(
-            self.ctx.id,
+            program,
             FundsAdvanceSPV::name(),
             VariableTypes::String(serde_json::to_string(&response)?),
         ))?;
 
         info!(
-            id = self.ctx.my_idx,
+            %program,
             "Sending funds advance SPV data for AdvanceFunds: {}", data
         );
 

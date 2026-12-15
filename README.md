@@ -136,9 +136,9 @@ This table shows the mapping between request messages and their expected respons
 | Request Message | Expected Response Message | Notes |
 |---|---|---|
 | `GetTransaction(uuid, txid)` | `Transaction(uuid, transaction_status, name)` | Get transaction details |
-| `GetTransactionInfoByName(uuid, name)` | `TransactionInfo(uuid, name, transaction)` | Get transaction by name |
+| `GetTransactionInfoByName(uuid, name)` | `TransactionInfo(uuid, name, transaction)` | Get transaction by name. A pending reimbursement kickoff returns `NotFound`. |
 | `DispatchTransaction(uuid, transaction, confirmation_threshold, stuck_in_mempool_blocks)` | `Transaction(uuid, transaction_status, name)` or `ApiError(uuid, error)` | Dispatch a transaction; returns `ApiError` for an invalid confirmation threshold |
-| `DispatchTransactionName(uuid, name)` | `Transaction(uuid, transaction_status, name)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Dispatch transaction by name; returns `NotFound` when the program is absent and `ApiError` for an invalid or missing transaction name |
+| `DispatchTransactionName(uuid, name)` | `Transaction(uuid, transaction_status, name)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Dispatch transaction by name; returns `NotFound` when the program is absent and `ApiError` for an invalid or missing transaction name or a pending reimbursement kickoff |
 | `GetSPVProof(uuid, txid)` | `SPVProof(txid, spv_proof)` | Get SPV proof for transaction |
 
 #### Subscriptions

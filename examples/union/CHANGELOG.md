@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 ### Changed 
 
 - Example committee timelocks: `long_timelock` 14, `claim_gate_timelock` 12 and `request_pegin_timelock` 14, so the example meets the contract timelock checks. `PacketSettings::default()` is unchanged.
+- Register the actual advance txid and wait for kickoff inclusion in the export and shutdown examples.
 - Renamed `watchtower_disabler` example to `wt_disabler`.
 - `User.request_pegin` to support new request pegin tx structure. It now receive dispute keys as parameters.
 

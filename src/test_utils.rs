@@ -272,6 +272,7 @@ pub struct BitcoinCoordinatorMock {
     funding: RefCell<Vec<Utxo>>,
     acked: RefCell<Vec<AckNews>>,
     transactions: RefCell<HashMap<Txid, TransactionStatus>>,
+    pub block: RefCell<Option<FullBlock>>,
     news: RefCell<News>,
     next_monitor_error: RefCell<Option<BitcoinCoordinatorError>>,
     next_dispatch_error: RefCell<Option<BitcoinCoordinatorError>>,
@@ -298,6 +299,7 @@ impl BitcoinCoordinatorMock {
             funding: RefCell::new(Vec::new()),
             acked: RefCell::new(Vec::new()),
             transactions: RefCell::new(HashMap::new()),
+            block: RefCell::new(None),
             news: RefCell::new(News {
                 monitor_news: Vec::new(),
                 coordinator_news: Vec::new(),
@@ -692,7 +694,11 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
         _height: u32,
         _hash: &BlockHash,
     ) -> Result<Option<FullBlock>, BitcoinCoordinatorError> {
-        Ok(None)
+        Ok(self
+            .block
+            .borrow()
+            .clone()
+            .filter(|block| block.height == _height && block.hash == *_hash))
     }
 
     fn get_news(&self, _max_keys: Option<usize>) -> Result<News, BitcoinCoordinatorError> {

@@ -603,7 +603,11 @@ impl ProtocolHandler for DisputeCoreProtocol {
         } else if name == OP_INITIAL_DEPOSIT_TX {
             Ok(self.sign_owner_input(name, context, true)?)
         } else if name.starts_with(REIMBURSEMENT_KICKOFF_TX) {
-            Ok(self.reimbursement_kickoff_tx(name, context)?)
+            super::kickoff::Hold::released(
+                &self.ctx,
+                &context.key_manager.storage(),
+                extract_index(name, REIMBURSEMENT_KICKOFF_TX)?,
+            )
         } else if name.starts_with(CHALLENGE_TX) {
             Ok(self.challenge_tx(name, context)?)
         } else if name.starts_with(REVEAL_INPUT_TX) {
@@ -1860,7 +1864,7 @@ impl DisputeCoreProtocol {
         Ok((tx, Some(speedup_utxo.into())))
     }
 
-    fn reimbursement_kickoff_tx<BC: BitcoinCoordinatorApi>(
+    pub(super) fn reimbursement_kickoff_tx<BC: BitcoinCoordinatorApi>(
         &self,
         name: &str,
         context: &ProgramContext<BC>,

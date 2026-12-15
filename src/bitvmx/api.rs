@@ -830,6 +830,10 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                 name,
                 transaction,
             )),
+            Err(error @ BitVMXError::KickoffPending) => {
+                debug!(%id, %name, %error, "Transaction lookup pending");
+                Ok(OutgoingBitVMXApiMessages::NotFound(id, error.to_string()))
+            }
             Err(error) if is_fatal(&error) => Err(error),
             Err(error) => {
                 error!(
@@ -850,6 +854,7 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
     ) -> Result<Option<OutgoingBitVMXApiMessages>, BitVMXError> {
         match result {
             Ok(()) => Ok(None),
+            Err(error @ BitVMXError::KickoffPending) => {debug!(%id, %error, "Transaction dispatch pending"); Ok(Some(OutgoingBitVMXApiMessages::ApiError(id, error.to_string())))},
             Err(
                 error @ BitVMXError::BitcoinCoordinatorError(
                     BitcoinCoordinatorError::MonitorError(
@@ -1207,6 +1212,86 @@ mod tests {
 
     type BitVMX = super::BitVMX<BitcoinCoordinator>;
     type MockBitVMX = super::BitVMX<BitcoinCoordinatorMock>;
+    #[cfg(feature = "union")]
+    #[test]
+    fn pending_kickoff_requests_receive_terminal_replies() {
+        use crate::program::protocols::union::{
+            common::indexed_name, types::REIMBURSEMENT_KICKOFF_TX,
+        };
+        let mut env = TestBitVMXEnv::new("api-kickoff-held").unwrap();
+        use crate::program::protocols::union::kickoff::tests::{fixture, release_fixture};
+        let mut hold = fixture();
+        let id = hold.slot().0;
+        let store = env.bitvmx.get_store();
+        Program::new(
+            id,
+            crate::types::PROGRAM_TYPE_DISPUTE_CORE,
+            vec![crate::bitvmx::test_support::self_address(&env)],
+            0,
+            None,
+            &mut env.bitvmx.program_context,
+            store.clone(),
+        )
+        .unwrap();
+        let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, 3);
+        let request = |node: &mut MockBitVMX| {
+            send_api(
+                node,
+                IncomingBitVMXApiMessages::GetTransactionInfoByName(id, name.clone()),
+            )
+            .unwrap();
+            send_api(
+                node,
+                IncomingBitVMXApiMessages::DispatchTransactionName(id, name.clone()),
+            )
+            .unwrap();
+        };
+        request(&mut env.bitvmx);
+        hold.enqueue(&store).unwrap();
+        request(&mut env.bitvmx);
+        send_api(
+            &mut env.bitvmx,
+            IncomingBitVMXApiMessages::SetVar(
+                id,
+                "check".into(),
+                VariableTypes::String("ready".into()),
+            ),
+        )
+        .unwrap();
+        send_api(
+            &mut env.bitvmx,
+            IncomingBitVMXApiMessages::GetVar(id, "check".into()),
+        )
+        .unwrap();
+        let replies = api_replies(&mut env.bitvmx);
+        let pending = BitVMXError::KickoffPending.to_string();
+        for pair in replies[..4].chunks_exact(2) {
+            assert!(
+                matches!(&pair[0], OutgoingBitVMXApiMessages::NotFound(pid, msg) if *pid == id && msg == &pending)
+            );
+            assert!(
+                matches!(&pair[1], OutgoingBitVMXApiMessages::ApiError(pid, msg) if *pid == id && msg == &pending)
+            );
+        }
+        assert!(
+            matches!(replies.last(), Some(OutgoingBitVMXApiMessages::Variable(_, _, VariableTypes::String(value))) if value == "ready")
+        );
+        assert!(env.coordinator_mock().dispatched().is_empty());
+        let tx = release_fixture(&mut hold, &store, &env.bitvmx.key_store);
+        env.bitvmx
+            .program_context
+            .globals
+            .set_var(&id, "requested_confirmations", VariableTypes::Number(12))
+            .unwrap();
+        request(&mut env.bitvmx);
+        assert!(
+            matches!(api_replies(&mut env.bitvmx).last(), Some(OutgoingBitVMXApiMessages::TransactionInfo(pid, label, issued)) if *pid == id && *label == name && *issued == tx)
+        );
+        let dispatches = env.coordinator_mock().dispatched();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].tx, tx);
+        assert_eq!(dispatches[0].confirmation_trigger, Some(12));
+    }
 
     fn dummy_transaction() -> Transaction {
         Transaction {

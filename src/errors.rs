@@ -1,6 +1,6 @@
 use bitcoin::{consensus::encode::FromHexError, network::ParseNetworkError, Witness};
-use bitcoin_coordinator::{errors::BitcoinCoordinatorError, IndexerError};
 use bitcoin::{key::ParsePublicKeyError, sighash::SighashTypeParseError};
+use bitcoin_coordinator::{errors::BitcoinCoordinatorError, IndexerError};
 use bitvmx_broker::{
     identification::errors::IdentificationError, retry::RetryPolicyError, rpc::errors::BrokerError,
 };
@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 #[derive(Error, Debug)]
 pub enum BitVMXError {
+    #[error("Reimbursement kickoff pending")]
+    KickoffPending,
     /* =========================
      * Configuration & Init
      * ========================= */

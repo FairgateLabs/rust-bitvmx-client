@@ -700,11 +700,16 @@ impl Member {
         protocol_id: Uuid,
         tx_name: String,
     ) -> Result<Transaction> {
-        let _ = self
-            .bitvmx
-            .get_transaction_by_name(protocol_id, tx_name.clone());
-        thread::sleep(std::time::Duration::from_secs(5));
-        let tx = wait_until_msg!(&self.bitvmx, TransactionInfo(_, _, _tx) => _tx);
+        self.bitvmx
+            .get_transaction_by_name(protocol_id, tx_name.clone())?;
+        let reply = wait_for_message_blocking(&self.bitvmx, |message| match message {
+            TransactionInfo(id, name, _) => *id == protocol_id && *name == tx_name,
+            NotFound(id, _) => *id == protocol_id,
+            _ => false,
+        })?;
+        let TransactionInfo(_, _, tx) = reply else {
+            anyhow::bail!("Transaction {tx_name} is unavailable for program {protocol_id}");
+        };
         info!(
             "Protocol handler {} dispatching {}",
             protocol_id,
