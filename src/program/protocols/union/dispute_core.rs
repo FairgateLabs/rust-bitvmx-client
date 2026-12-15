@@ -789,8 +789,9 @@ fn wt_no_challenge_change_value(challenge_cost: u64) -> Result<u64, BitVMXError>
     Ok(change)
 }
 
-/// Dispute key of the operator named by WT_NO_CHALLENGE_TX_<wt>_<op>.
-fn wt_no_challenge_operator_key(
+/// Dispute key of the operator named by a double indexed transaction name, such as
+/// WT_NO_CHALLENGE_TX_<wt>_<op> or OP_COSIGN_TX_<wt>_<op>.
+fn named_operator_dispute_key(
     committee: &Committee,
     tx_name: &str,
 ) -> Result<PublicKey, BitVMXError> {
@@ -804,8 +805,9 @@ fn wt_no_challenge_operator_key(
         })
 }
 
-/// Speedup UTXO of WT_NO_CHALLENGE_TX: its last output, locked to the operator dispute key.
-fn wt_no_challenge_speedup(tx: &Transaction, op_dispute_key: &PublicKey) -> Utxo {
+/// Speedup UTXO of a transaction the operator dispatches (WT_NO_CHALLENGE_TX, OP_COSIGN_TX): its
+/// last output, locked to the operator dispute key.
+fn last_output_speedup(tx: &Transaction, op_dispute_key: &PublicKey) -> Utxo {
     Utxo::new(
         tx.compute_txid(),
         (tx.output.len() - 1) as u32,
@@ -1101,6 +1103,12 @@ impl DisputeCoreProtocol {
             protocol.add_transaction_output(
                 &op_cosign_name,
                 &Self::dispute_transaction_marker(*b"OS", data.member_index, op_index)?,
+            )?;
+            // The operator dispatches OP_COSIGN_TX at the relay-floor fee, so this last output is
+            // its only fee-bump path.
+            protocol.add_transaction_output(
+                &op_cosign_name,
+                &OutputType::segwit_key(SPEEDUP_VALUE, &committee.members[op_index].dispute_key)?,
             )?;
 
             protocol.add_transaction_output(
@@ -2770,8 +2778,8 @@ impl DisputeCoreProtocol {
 
         // The operator dispatches this transaction, so it keeps the speedup output.
         let committee = self.committee(context)?;
-        let op_dispute_key = wt_no_challenge_operator_key(&committee, name)?;
-        let speedup = wt_no_challenge_speedup(&tx, &op_dispute_key);
+        let op_dispute_key = named_operator_dispute_key(&committee, name)?;
+        let speedup = last_output_speedup(&tx, &op_dispute_key);
 
         Ok((tx, Some(speedup.into())))
     }
@@ -3075,7 +3083,11 @@ impl DisputeCoreProtocol {
         let tx = protocol.transaction_to_send(&name, &[input_args])?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
-        Ok((tx, None))
+        // The operator dispatches this transaction, so it keeps the speedup output.
+        let committee = self.committee(context)?;
+        let speedup = last_output_speedup(&tx, &named_operator_dispute_key(&committee, name)?);
+
+        Ok((tx, Some(speedup.into())))
     }
 
     fn handle_reveal_input_tx<BC: BitcoinCoordinatorApi>(
@@ -4908,10 +4920,26 @@ mod tests {
     // Graph of the watchtower 2 start enabler, with operators 0 and 1. The environment and
     // storage directory are returned so they outlive the protocol.
     fn wt_start_enabler_fixture() -> (TestProgramContextEnv, TestStorageDir, Protocol, Committee) {
+        let parts = wt_start_enabler_parts();
+        (parts.env, parts.dir, parts.protocol, parts.committee)
+    }
+
+    struct WtStartEnablerParts {
+        env: TestProgramContextEnv,
+        dir: TestStorageDir,
+        protocol: Protocol,
+        committee: Committee,
+        keys: Vec<ParticipantKeys>,
+        data: DisputeCoreData,
+        id: Uuid,
+    }
+
+    fn wt_start_enabler_parts() -> WtStartEnablerParts {
         let env = TestProgramContextEnv::new("dispute-marker-outputs").unwrap();
         let dir = TestStorageDir::new("dispute-marker-protocol");
+        let id = Uuid::new_v4();
         let handler = DisputeCoreProtocol::new(ProtocolContext::new(
-            Uuid::new_v4(),
+            id,
             PROGRAM_TYPE_DISPUTE_CORE,
             2,
             dir.storage(),
@@ -4929,7 +4957,18 @@ mod tests {
                 })
                 .collect(),
             take_aggregated_key: test_key(7),
-            dispute_aggregated_key: test_key(8),
+            // A registered aggregated key, so the graph can be built and its sighashes computed
+            dispute_aggregated_key: {
+                let signer = env
+                    .context
+                    .key_manager
+                    .next_keypair(BitcoinKeyType::P2tr)
+                    .unwrap();
+                env.context
+                    .key_manager
+                    .new_musig2_session(vec![signer, test_key(20)], signer)
+                    .unwrap()
+            },
             packet_size: 1,
             stream_denomination: 100_000,
             settings: PacketSettings::default(),
@@ -4980,13 +5019,21 @@ mod tests {
             member_index: 2,
             funding_utxo: ("00".repeat(32).parse().unwrap(), 0, None, None),
         };
-        let mut protocol = Protocol::new("dispute-marker-outputs");
+        let mut protocol = Protocol::new(PROGRAM_TYPE_DISPUTE_CORE);
         protocol.add_transaction(WT_START_ENABLER_TX).unwrap();
         handler
             .create_wt_start_enabler(&mut protocol, &data, &committee, &keys, &committee.settings)
             .unwrap();
 
-        (env, dir, protocol, committee)
+        WtStartEnablerParts {
+            env,
+            dir,
+            protocol,
+            committee,
+            keys,
+            data,
+            id,
+        }
     }
 
     #[test]
@@ -5003,7 +5050,7 @@ mod tests {
                 (
                     double_indexed_name(OP_COSIGN_TX, 2, op_index),
                     *b"OS",
-                    2,
+                    3,
                     false,
                 ),
                 (
@@ -5245,11 +5292,11 @@ mod tests {
 
             // The dispatcher takes the speedup key from the operator named in the transaction.
             assert_eq!(
-                wt_no_challenge_operator_key(&committee, &name).unwrap(),
+                named_operator_dispute_key(&committee, &name).unwrap(),
                 op_dispute_key
             );
         }
-        assert!(wt_no_challenge_operator_key(
+        assert!(named_operator_dispute_key(
             &committee,
             &double_indexed_name(WT_NO_CHALLENGE_TX, 2, 3)
         )
@@ -5274,7 +5321,7 @@ mod tests {
     }
 
     #[test]
-    fn wt_no_challenge_speedup_is_the_last_output_for_the_operator_key() {
+    fn last_output_speedup_is_the_last_output_for_the_operator_key() {
         let op_key = test_key(5);
         let tx = Transaction {
             version: bitcoin::transaction::Version::TWO,
@@ -5291,11 +5338,276 @@ mod tests {
                 },
             ],
         };
-        let utxo = wt_no_challenge_speedup(&tx, &op_key);
+        let utxo = last_output_speedup(&tx, &op_key);
         assert_eq!(utxo.txid, tx.compute_txid());
         assert_eq!(utxo.vout, 1);
         assert_eq!(utxo.amount, SPEEDUP_VALUE);
         assert_eq!(utxo.pub_key, op_key);
+    }
+
+    #[test]
+    fn op_cosign_keeps_its_outputs_and_ends_with_the_operator_speedup() {
+        let mut parts = wt_start_enabler_parts();
+        let protocol = &mut parts.protocol;
+        protocol.compute_minimum_output_values().unwrap();
+        let committee = &parts.committee;
+
+        for op_index in 0..2 {
+            let name = double_indexed_name(OP_COSIGN_TX, 2, op_index);
+            let tx = protocol.transaction_by_name(&name).unwrap();
+            let inputs = protocol.inputs(&name).unwrap();
+            let no_challenge = double_indexed_name(WT_NO_CHALLENGE_TX, 2, op_index);
+            let no_challenge_input = &protocol.inputs(&no_challenge).unwrap()[0];
+
+            // The output spent by WT_NO_CHALLENGE_TX stays at vout 0, then the marker, then the
+            // operator speedup.
+            assert_eq!(tx.output.len(), 3, "{name}");
+            assert_eq!(
+                tx.output[0].script_pubkey,
+                *no_challenge_input
+                    .output_type()
+                    .unwrap()
+                    .get_script_pubkey(),
+                "{name}"
+            );
+            assert!(tx.output[0].script_pubkey.is_p2tr());
+            assert_eq!(
+                tx.output[0].value,
+                no_challenge_input
+                    .output_type()
+                    .unwrap()
+                    .get_value_or_err()
+                    .unwrap(),
+                "{name}"
+            );
+            assert_eq!(tx.output[1].value, Amount::ZERO);
+            assert_eq!(
+                tx.output[1].script_pubkey.as_bytes(),
+                &[0x6a, 4, b'O', b'S', 2, op_index as u8]
+            );
+            let speedup = &tx.output[2];
+            assert_eq!(
+                speedup.script_pubkey,
+                ScriptBuf::new_p2wpkh(
+                    &committee.members[op_index]
+                        .dispute_key
+                        .wpubkey_hash()
+                        .unwrap()
+                ),
+                "{name}"
+            );
+            assert_eq!(speedup.value.to_sat(), SPEEDUP_VALUE);
+
+            // The fee stays at what the builder sizes for the transaction: no margin on top.
+            assert_eq!(tx.input.len(), 1);
+            let input_value = inputs[0]
+                .output_type()
+                .unwrap()
+                .get_value_or_err()
+                .unwrap()
+                .to_sat();
+            let output_sum: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+            let minimum_fee = protocol_builder::graph::estimate::estimate_min_relay_fee(
+                tx, &name, &inputs, 1, 10,
+            )
+            .unwrap();
+            assert_eq!(input_value - output_sum, minimum_fee, "{name}");
+            assert_eq!(
+                input_value,
+                protocol
+                    .transaction_by_name(&double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index))
+                    .unwrap()
+                    .output[0]
+                    .value
+                    .to_sat(),
+                "{name}"
+            );
+
+            // The cosign leaf is still the spend path, and OP_NO_COSIGN_TX still spends the
+            // timelock leaf of the same output.
+            assert!(matches!(
+                inputs[0].spend_mode(),
+                SpendMode::Script { leaf } if *leaf == WT_INIT_CHALLENGE_TX_COSIGN_LEAF
+            ));
+            let no_cosign = double_indexed_name(OP_NO_COSIGN_TX, 2, op_index);
+            let no_cosign_inputs = protocol.inputs(&no_cosign).unwrap();
+            assert!(matches!(
+                no_cosign_inputs[0].spend_mode(),
+                SpendMode::Script { leaf } if *leaf == WT_INIT_CHALLENGE_TX_TIMELOCK_LEAF
+            ));
+            assert_eq!(
+                protocol.transaction_by_name(&no_cosign).unwrap().input[0].sequence,
+                Sequence::from_height(committee.settings.op_no_cosign_timelock)
+            );
+        }
+    }
+
+    #[test]
+    fn last_output_speedup_covers_op_cosign() {
+        let parts = wt_start_enabler_parts();
+        for op_index in 0..2 {
+            let name = double_indexed_name(OP_COSIGN_TX, 2, op_index);
+            let tx = parts.protocol.transaction_by_name(&name).unwrap();
+            let key = named_operator_dispute_key(&parts.committee, &name).unwrap();
+            assert_eq!(key, parts.committee.members[op_index].dispute_key);
+            let utxo = last_output_speedup(tx, &key);
+            assert_eq!(utxo.txid, tx.compute_txid());
+            assert_eq!(utxo.vout, 2);
+            assert_eq!(utxo.amount, SPEEDUP_VALUE);
+            assert_eq!(utxo.pub_key, key);
+        }
+    }
+
+    /// Dispatches OP_COSIGN_TX through the operator's dispatch path, with the signatures it
+    /// consumes staged by hand, and checks what the coordinator receives.
+    #[test]
+    fn op_cosign_dispatch_registers_the_speedup_output() {
+        use bitcoin::secp256k1::{Keypair, Message};
+        use bitcoin::sighash::TapSighashType;
+        use protocol_builder::types::input::Signature;
+
+        for op_index in 0..2usize {
+            let mut parts = wt_start_enabler_parts();
+            let context = &parts.env.context;
+            let committee = parts.committee.clone();
+            let name = double_indexed_name(OP_COSIGN_TX, 2, op_index);
+            let id = parts.id;
+
+            // Operator's own dispute key, and the committee key the leaf checks first.
+            let secp = Secp256k1::new();
+            context
+                .key_manager
+                .import_secret_key(
+                    &format!("{:02x}", op_index as u8 + 4).repeat(32),
+                    bitcoin::Network::Regtest,
+                )
+                .unwrap();
+            let aggregated =
+                Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[8; 32]).unwrap());
+
+            parts.protocol.compute_minimum_output_values().unwrap();
+            parts
+                .protocol
+                .build(&context.key_manager, PROGRAM_TYPE_DISPUTE_CORE)
+                .unwrap();
+            let sighash = parts
+                .protocol
+                .get_hashed_message(&name, 0, WT_INIT_CHALLENGE_TX_COSIGN_LEAF as u32)
+                .unwrap()
+                .unwrap();
+            parts
+                .protocol
+                .update_input_signatures(
+                    &name,
+                    0,
+                    vec![Some(Signature::Taproot(bitcoin::taproot::Signature {
+                        signature: secp.sign_schnorr_no_aux_rand(
+                            &Message::from_digest(*sighash.as_ref()),
+                            &aggregated,
+                        ),
+                        sighash_type: TapSighashType::All,
+                    }))],
+                )
+                .unwrap();
+            parts.protocol.save(parts.dir.storage()).unwrap();
+
+            // Data the operator's handler reads for this watchtower's dispute core.
+            let globals = &context.globals;
+            globals
+                .set_var(
+                    &id,
+                    &DisputeCoreData::name(),
+                    VariableTypes::String(serde_json::to_string(&parts.data).unwrap()),
+                )
+                .unwrap();
+            globals
+                .set_var(
+                    &parts.data.committee_id,
+                    &Committee::name(),
+                    VariableTypes::String(serde_json::to_string(&committee).unwrap()),
+                )
+                .unwrap();
+            globals
+                .set_var(&id, INIT_CHALLENGE_SLOT, VariableTypes::Number(0))
+                .unwrap();
+            let wt_sign = |key_name: &str, message: &[u8]| {
+                let key = parts.keys[2].get_winternitz(key_name).unwrap();
+                context
+                    .key_manager
+                    .sign_winternitz_message_by_index(
+                        message,
+                        WinternitzType::HASH160,
+                        key.derivation_index().unwrap(),
+                    )
+                    .unwrap()
+            };
+            context
+                .witness
+                .set_witness(
+                    &id,
+                    &indexed_name(WT_COSIGN_SLOT_KEY, op_index),
+                    WitnessTypes::Winternitz(wt_sign(
+                        &indexed_name(WT_COSIGN_SLOT_KEY, op_index),
+                        &[1, 2, 3, 4],
+                    )),
+                )
+                .unwrap();
+            for word in 0..PEGOUT_ID_KEY_WORDS {
+                let key_name = double_indexed_name(WT_COSIGN_PEGOUT_ID_KEY, op_index, word);
+                context
+                    .witness
+                    .set_witness(
+                        &id,
+                        &key_name,
+                        WitnessTypes::Winternitz(wt_sign(&key_name, &[5, 6, 7, word as u8])),
+                    )
+                    .unwrap();
+            }
+
+            let operator = DisputeCoreProtocol::new(ProtocolContext::new(
+                id,
+                PROGRAM_TYPE_DISPUTE_CORE,
+                op_index,
+                parts.dir.storage(),
+            ));
+            operator
+                .dispatch(
+                    context,
+                    DisputeCoreTxType::OperatorCosign {
+                        wt_index: 2,
+                        op_index,
+                    },
+                )
+                .unwrap();
+
+            let dispatched = context.bitcoin_coordinator.dispatched();
+            assert_eq!(dispatched.len(), 1, "{name}");
+            let tx = &dispatched[0].tx;
+            assert_eq!(
+                tx.compute_txid(),
+                parts
+                    .protocol
+                    .transaction_by_name(&name)
+                    .unwrap()
+                    .compute_txid()
+            );
+            let speedup = dispatched[0]
+                .speedup_data
+                .as_ref()
+                .expect("OP_COSIGN_TX is registered with speedup data")
+                .utxo
+                .as_ref()
+                .unwrap();
+            assert_eq!(speedup.txid, tx.compute_txid());
+            assert_eq!(speedup.vout, (tx.output.len() - 1) as u32);
+            assert_eq!(speedup.vout, 2);
+            assert_eq!(speedup.amount, SPEEDUP_VALUE);
+            assert_eq!(speedup.pub_key, committee.members[op_index].dispute_key);
+            assert_eq!(
+                tx.output[2].script_pubkey,
+                ScriptBuf::new_p2wpkh(&speedup.pub_key.wpubkey_hash().unwrap())
+            );
+        }
     }
 
     /// Guards the hard coded CLAIM_INIT_TX output layout against the order in which

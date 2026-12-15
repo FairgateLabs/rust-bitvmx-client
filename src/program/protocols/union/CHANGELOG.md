@@ -13,9 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 ### Documentation
 
 - Timing assumption between `OP_COSIGN_TX`, `START_CH` and `WT_NO_CHALLENGE_TX` (`docs/union-protocols.md`).
+- `op_no_cosign_timelock` is documented as a deployment setting: the `OP_COSIGN_TX` confirmation window is `op_no_cosign_timelock - pegin_confirmations` blocks (`docs/union-protocols.md`, `PacketSettings`).
 
 ### Fixed
 
+- `OP_COSIGN_TX_<wt>_<op>` ends with a `SPEEDUP_VALUE` output to the operator's dispute key and is dispatched with speedup data, so it can be fee-bumped while pending. Its own fee stays at the builder's minimum relay fee; the speedup output is the only bump path, and the transaction must still be accepted by the mempool at that fee. The watchtower's dispute-core funding pays the extra output (`SPEEDUP_VALUE` plus its relay fee, 574 sat per challengeable operator). The transaction id of `OP_COSIGN_TX` and its descendants changes, so dispute cores must be set up again.
 - Use keys-only setup for reject-pegin, retaining single-member script signing and automatic dispatch without requiring MuSig2 nonces.
 
 - Publish `FundsAdvanceSPV` only for `ADVANCE_FUNDS_TX`; funding-input notifications must not be submitted as the user payment proof.
