@@ -67,7 +67,8 @@ const ALERT_INTERVAL_MS: u64 = 2 * 60 * 60 * 1000;
 
 impl Hold {
     pub(super) fn new(
-        ctx: &ProtocolContext,
+        program: Uuid,
+        my_idx: usize,
         request: AdvanceFundsRequest,
         txid: Txid,
         proof_block: BlockHash,
@@ -76,8 +77,8 @@ impl Hold {
     ) -> Result<Self, BitVMXError> {
         let created_at = NewsRetryQueue::now_ms()?;
         Ok(Self {
-            program: ctx.id,
-            my_idx: ctx.my_idx,
+            program,
+            my_idx,
             proof_block,
             deposit,
             confirmations,
@@ -661,108 +662,24 @@ pub(crate) mod tests {
         assert_eq!(messages.len(), 1);
         assert!(messages[0].msg.contains(&hash.to_string()));
     }
-    fn build_deposit(env: &TestProgramContextEnv, store: &Rc<Storage>, hold: &Hold) {
-        use super::super::{
-            common::create_transaction_reference,
-            types::{Committee, MemberData, OP_INITIAL_DEPOSIT_TX, SPEEDUP_KEY},
-        };
-        use crate::program::participant::ParticipantRole;
-        use key_manager::key_type::BitcoinKeyType;
-        use protocol_builder::{
-            builder::Protocol,
-            scripts::SignMode,
-            types::{
-                connection::InputSpec,
-                input::{SighashType, SpendMode},
-                output::AmountType,
-                OutputType,
-            },
-        };
-        let ctx = &env.context;
-        let id = hold.slot().0;
-        let name = format!("{PROGRAM_TYPE_DISPUTE_CORE}_{id}");
-        let mut protocol = Protocol::new(&name);
-        let manager = &ctx.key_manager;
-        let key = manager.next_keypair(BitcoinKeyType::P2tr).unwrap();
-        let committee = Committee {
-            members: vec![MemberData {
-                role: ParticipantRole::Prover,
-                take_key: hold.expected.operator_pubkey,
-                dispute_key: key,
-            }],
-            take_aggregated_key: key,
-            dispute_aggregated_key: key,
-            packet_size: 4,
-            stream_denomination: 100_000,
-            settings: Default::default(),
-        };
-        ctx.globals
-            .set_var(
-                &hold.expected.committee_id,
-                &Committee::name(),
-                VariableTypes::String(serde_json::to_string(&committee).unwrap()),
-            )
-            .unwrap();
-        ctx.globals
-            .set_var(&id, SPEEDUP_KEY, VariableTypes::PubKey(key))
-            .unwrap();
-        let output = OutputType::taproot(
-            AmountType::Value(bitcoin::Amount::from_sat(100_000)),
-            &key,
-            &[],
-        )
-        .unwrap();
-        create_transaction_reference(
-            &mut protocol,
-            "funding",
-            &mut vec![(hold.deposit, 0, None, Some(output))],
-        )
-        .unwrap();
-        protocol.add_transaction(OP_INITIAL_DEPOSIT_TX).unwrap();
-        protocol
-            .add_connection(
-                "deposit",
-                "funding",
-                0usize.into(),
-                OP_INITIAL_DEPOSIT_TX,
-                InputSpec::Auto(
-                    SighashType::taproot_all(),
-                    SpendMode::All {
-                        key_path_sign: SignMode::Single,
-                    },
-                ),
-                None,
-                Some(hold.deposit),
-            )
-            .unwrap();
-        for _ in 0..5 {
-            protocol
-                .add_transaction_output(
-                    OP_INITIAL_DEPOSIT_TX,
-                    &OutputType::segwit_key(
-                        AmountType::Value(bitcoin::Amount::from_sat(15_000)),
-                        &key,
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-        }
-        protocol.build_and_sign(manager, &name).unwrap();
-        protocol.save(store.clone()).unwrap();
-    }
-
-    #[test]
-    fn kickoff_advance_news_is_bound_to_one_payment_and_refreshes_only_its_proof() {
+    pub(crate) fn check_advance_news(
+        env: &mut TestProgramContextEnv,
+        store: Rc<Storage>,
+        committee_id: Uuid,
+        take_key: PublicKey,
+        deposit: Txid,
+    ) {
         use super::super::advance_funds::AdvanceFundsProtocol;
+        use super::super::common::set_my_idx;
         use crate::types::{NoOpReason, ResultDisposition};
         use protocol_builder::scripts::op_return_script;
 
         use crate::{program::program::Program, types::PROGRAM_TYPE_ADVANCE_FUNDS};
         use protocol_builder::builder::Protocol;
-        let mut env = TestProgramContextEnv::new("kickoff-news").unwrap();
-        let dir = TestStorageDir::new("kickoff-main");
-        let store = dir.storage();
         let mut hold = fixture();
+        hold.expected.committee_id = committee_id;
+        hold.expected.operator_pubkey = take_key;
+        hold.expected.slot_index = 0;
         let peers = vec![crate::program::participant::CommsAddress::new(
             env.context.comms.get_address(),
             env.context.comms.get_pubk_hash(),
@@ -786,7 +703,7 @@ pub(crate) mod tests {
             AdvanceFundsProtocol::new(ProtocolContext::new(hold.program, &name, 0, store.clone()));
         let request = AdvanceFundsRequest {
             committee_id: hold.expected.committee_id,
-            slot_index: 3,
+            slot_index: hold.expected.slot_index,
             pegout_id: hold.expected.pegout_id.clone(),
             my_take_pubkey: hold.expected.operator_pubkey,
             user_pubkey: hold.expected.operator_pubkey,
@@ -800,7 +717,8 @@ pub(crate) mod tests {
             )
             .unwrap();
         let btc = &ctx.bitcoin_coordinator;
-        let mut payment = transaction(hold.deposit, 3);
+        let funding = Txid::from_byte_array([8; 32]);
+        let mut payment = transaction(funding, 0);
         let bad = payment.compute_txid();
         btc.set_transaction_status(
             bad,
@@ -849,20 +767,22 @@ pub(crate) mod tests {
                 )
                 .unwrap()
         };
-        build_deposit(&env, &store, &hold);
         btc.block.replace(Some(bitcoin_coordinator::FullBlock {
             height: 10,
             hash: hold.proof_block,
             prev_hash: BlockHash::all_zeros(),
-            txs: vec![transaction(hold.deposit, 1), payment.clone()],
+            txs: vec![transaction(funding, 1), payment.clone()],
             estimated_fee_rate: 1,
         }));
+        set_my_idx(ctx, hold.slot().0, 1).unwrap();
         assert_eq!(notify(), ResultDisposition::Success);
         let slot = hold.slot();
         assert_eq!(pending(&store).unwrap(), vec![slot]);
         hold = Hold::load(&store, slot).unwrap().unwrap();
+        assert_eq!(hold.my_idx, 1);
+        assert_eq!(hold.deposit, deposit);
         assert_eq!(btc.dispatched().len(), 1);
-        assert_eq!(btc.dispatched()[0].tx.compute_txid(), hold.deposit);
+        assert_eq!(btc.dispatched()[0].tx.compute_txid(), deposit);
         let change = ctx
             .globals
             .get_var(
@@ -890,7 +810,7 @@ pub(crate) mod tests {
                 height: 10,
                 hash,
                 prev_hash: BlockHash::all_zeros(),
-                txs: vec![transaction(hold.deposit, 1), payment.clone()],
+                txs: vec![transaction(funding, 1), payment.clone()],
                 estimated_fee_rate: 1,
             }));
             assert!(matches!(notify(), ResultDisposition::Success));

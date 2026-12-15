@@ -577,6 +577,57 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
     }
 }
 
+#[cfg(all(test, feature = "union"))]
+#[test]
+fn kickoff_rotation_and_backoff_survive_empty_batches() {
+    use crate::program::protocols::union::kickoff::{tests::fixture, Hold};
+    use crate::test_utils::TestBitVMXEnv;
+    use bitcoin_coordinator::errors::BitcoinCoordinatorError;
+    use bitvmx_transaction_monitor::errors::MonitorError;
+    let mut env = TestBitVMXEnv::new("kickoff-rotation").unwrap();
+    let node = &mut env.bitvmx;
+    let slots: Vec<_> = (0..21)
+        .map(|_| {
+            let hold = fixture();
+            hold.enqueue(&node.store).unwrap();
+            hold.slot()
+        })
+        .collect();
+    let retry = |i| Hold::load(&node.store, slots[i]).unwrap().unwrap().retry_at;
+    assert_eq!(retry(0), 0);
+    node.process_bitcoin_updates().unwrap();
+    let fail =
+        || BitcoinCoordinatorError::MonitorError(MonitorError::InvalidConfirmationTrigger(1, 2, 3));
+    node.program_context
+        .bitcoin_coordinator
+        .fail_next_get_transaction(fail());
+    node.process_bitcoin_updates().unwrap();
+    let first = Hold::load(&node.store, slots[0]).unwrap().unwrap().retry_at;
+    assert!(first > NewsRetryQueue::now_ms().unwrap());
+    assert_eq!(
+        Hold::load(&node.store, slots[20])
+            .unwrap()
+            .unwrap()
+            .retry_at,
+        0
+    );
+    node.program_context
+        .bitcoin_coordinator
+        .fail_next_get_transaction(fail());
+    node.process_bitcoin_updates().unwrap();
+    assert!(
+        Hold::load(&node.store, slots[20])
+            .unwrap()
+            .unwrap()
+            .retry_at
+            > 0
+    );
+    assert_eq!(
+        Hold::load(&node.store, slots[0]).unwrap().unwrap().retry_at,
+        first
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,55 +941,4 @@ mod tests {
         assert_eq!(env.registrations_of(BLOCKED), 1);
         assert!(env.queued().is_empty());
     }
-}
-
-#[cfg(all(test, feature = "union"))]
-#[test]
-fn kickoff_rotation_and_backoff_survive_empty_batches() {
-    use crate::program::protocols::union::kickoff::{tests::fixture, Hold};
-    use crate::test_utils::TestBitVMXEnv;
-    use bitcoin_coordinator::errors::BitcoinCoordinatorError;
-    use bitvmx_transaction_monitor::errors::MonitorError;
-    let mut env = TestBitVMXEnv::new("kickoff-rotation").unwrap();
-    let node = &mut env.bitvmx;
-    let slots: Vec<_> = (0..21)
-        .map(|_| {
-            let hold = fixture();
-            hold.enqueue(&node.store).unwrap();
-            hold.slot()
-        })
-        .collect();
-    let retry = |i| Hold::load(&node.store, slots[i]).unwrap().unwrap().retry_at;
-    assert_eq!(retry(0), 0);
-    node.process_bitcoin_updates().unwrap();
-    let fail =
-        || BitcoinCoordinatorError::MonitorError(MonitorError::InvalidConfirmationTrigger(1, 2, 3));
-    node.program_context
-        .bitcoin_coordinator
-        .fail_next_get_transaction(fail());
-    node.process_bitcoin_updates().unwrap();
-    let first = Hold::load(&node.store, slots[0]).unwrap().unwrap().retry_at;
-    assert!(first > NewsRetryQueue::now_ms().unwrap());
-    assert_eq!(
-        Hold::load(&node.store, slots[20])
-            .unwrap()
-            .unwrap()
-            .retry_at,
-        0
-    );
-    node.program_context
-        .bitcoin_coordinator
-        .fail_next_get_transaction(fail());
-    node.process_bitcoin_updates().unwrap();
-    assert!(
-        Hold::load(&node.store, slots[20])
-            .unwrap()
-            .unwrap()
-            .retry_at
-            > 0
-    );
-    assert_eq!(
-        Hold::load(&node.store, slots[0]).unwrap().unwrap().retry_at,
-        first
-    );
 }

@@ -25,11 +25,11 @@ use crate::{
     program::{
         participant::ParticipantKeys,
         protocols::{
-            protocol_handler::{ProtocolContext, ProtocolHandler},
+            protocol_handler::{new_protocol_type, ProtocolContext, ProtocolHandler, ProtocolType},
             union::{
                 common::{
                     collect_input_signatures, create_transaction_reference, get_dispute_core_pid,
-                    get_operator_output_type, indexed_name, InputSigningInfo,
+                    get_my_idx, get_operator_output_type, indexed_name, InputSigningInfo,
                 },
                 dispute_core::PEGOUT_ID,
                 types::{
@@ -330,18 +330,17 @@ impl AdvanceFundsProtocol {
             hold.save(store)?;
             return Ok(ResultDisposition::Success);
         }
+        // Advance funds is a single-member program. The dispute core uses committee indices.
+        let my_idx = get_my_idx(context, id)?;
+        let core = new_protocol_type(id, PROGRAM_TYPE_DISPUTE_CORE, my_idx, store.clone())?;
         if !self.is_initial_deposit_tx_dispatched(context, &request.committee_id)? {
-            self.dispatch_op_initial_deposit_tx(
-                context,
-                &request.committee_id,
-                &request.my_take_pubkey,
-            )?;
+            self.dispatch_op_initial_deposit_tx(context, &core)?;
         }
         self.update_advance_funds_input(context, tx)?;
-        let core = self.load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, id)?;
         let deposit = core.get_transaction_id_by_name(OP_INITIAL_DEPOSIT_TX)?;
         Hold::new(
-            &self.ctx,
+            self.ctx.id,
+            my_idx,
             request,
             tx_id,
             block_hash,
@@ -421,20 +420,14 @@ impl AdvanceFundsProtocol {
     fn dispatch_op_initial_deposit_tx<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
-        committee_id: &Uuid,
-        pubkey: &PublicKey,
+        dispute_core: &ProtocolType,
     ) -> Result<(), BitVMXError> {
-        let dispute_protocol_id = get_dispute_core_pid(*committee_id, pubkey);
-
-        let dispute_core =
-            self.load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, dispute_protocol_id)?;
-
         let tx_name = OP_INITIAL_DEPOSIT_TX;
-        let (tx, speedup) = dispute_core.get_transaction_by_name(&tx_name, context)?;
+        let (tx, speedup) = dispute_core.get_transaction_by_name(tx_name, context)?;
         let txid = tx.compute_txid();
 
         context.bitcoin_coordinator.dispatch(
-            tx.clone(),
+            tx,
             speedup,
             Context::ProgramId(dispute_core.context().id).to_string()?,
             None,

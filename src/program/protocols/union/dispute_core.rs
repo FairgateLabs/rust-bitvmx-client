@@ -6570,6 +6570,7 @@ mod tests {
         storage: std::rc::Rc<storage_backend::storage::Storage>,
         _dir: TestStorageDir,
         id: Uuid,
+        committee_id: Uuid,
         protocol: Protocol,
         committee: Committee,
     }
@@ -6578,7 +6579,7 @@ mod tests {
         fn handler(&self, my_idx: usize) -> DisputeCoreProtocol {
             DisputeCoreProtocol::new(ProtocolContext::new(
                 self.id,
-                PROGRAM_TYPE_DISPUTE_CORE,
+                self.protocol.name(),
                 my_idx,
                 self.storage.clone(),
             ))
@@ -6643,8 +6644,9 @@ mod tests {
             stream_denomination: 100_000,
             settings: PacketSettings::default(),
         };
-        let id = Uuid::new_v4();
         let committee_id = Uuid::new_v4();
+        let id = get_dispute_core_pid(committee_id, &committee.members[owner_index].take_key);
+        let protocol_name = format!("{PROGRAM_TYPE_DISPUTE_CORE}_{id}");
         let speedup_key = key();
         let funding_amount = 10_000_000;
         let data = DisputeCoreData {
@@ -6682,13 +6684,14 @@ mod tests {
             storage,
             _dir: dir,
             id,
-            protocol: Protocol::new(PROGRAM_TYPE_DISPUTE_CORE),
+            committee_id,
+            protocol: Protocol::new(&protocol_name),
             committee,
         };
         let handler = fixture.handler(owner_index);
         let member = fixture.committee.members[owner_index].clone();
         let take_aggregated_key = fixture.committee.take_aggregated_key;
-        let mut protocol = Protocol::new(PROGRAM_TYPE_DISPUTE_CORE);
+        let mut protocol = Protocol::new(&protocol_name);
         let transaction_outputs = |protocol: &mut Protocol, name: &str| {
             protocol
                 .add_transaction_output(
@@ -6725,7 +6728,7 @@ mod tests {
             .add_funding_change(&mut protocol, &member.dispute_key, &data)
             .unwrap();
         protocol
-            .build(&fixture.env.context.key_manager, PROGRAM_TYPE_DISPUTE_CORE)
+            .build(&fixture.env.context.key_manager, &protocol_name)
             .unwrap();
 
         // The committee's setup signing: nonces, partial signatures, aggregated signature
@@ -6750,44 +6753,42 @@ mod tests {
                     &message_id,
                     sighash.as_ref().to_vec(),
                     &take_aggregated_key,
-                    PROGRAM_TYPE_DISPUTE_CORE,
+                    &protocol_name,
                     None,
                 )
                 .unwrap();
         }
         let my_nonces = key_manager
-            .get_my_pub_nonces(&take_aggregated_key, PROGRAM_TYPE_DISPUTE_CORE)
+            .get_my_pub_nonces(&take_aggregated_key, &protocol_name)
             .unwrap();
         let other_nonces = other_key_manager
-            .get_my_pub_nonces(&take_aggregated_key, PROGRAM_TYPE_DISPUTE_CORE)
+            .get_my_pub_nonces(&take_aggregated_key, &protocol_name)
             .unwrap();
         key_manager
             .aggregate_nonces(
                 &take_aggregated_key,
-                PROGRAM_TYPE_DISPUTE_CORE,
+                &protocol_name,
                 HashMap::from([(other_signer, other_nonces)]),
             )
             .unwrap();
         other_key_manager
             .aggregate_nonces(
                 &take_aggregated_key,
-                PROGRAM_TYPE_DISPUTE_CORE,
+                &protocol_name,
                 HashMap::from([(committee_signer, my_nonces)]),
             )
             .unwrap();
         let other_partials = other_key_manager
-            .get_my_partial_signatures(&take_aggregated_key, PROGRAM_TYPE_DISPUTE_CORE)
+            .get_my_partial_signatures(&take_aggregated_key, &protocol_name)
             .unwrap();
         key_manager
             .save_partial_signatures_multi(
                 &take_aggregated_key,
-                PROGRAM_TYPE_DISPUTE_CORE,
+                &protocol_name,
                 HashMap::from([(other_signer, other_partials)]),
             )
             .unwrap();
-        protocol
-            .sign(key_manager, PROGRAM_TYPE_DISPUTE_CORE)
-            .unwrap();
+        protocol.sign(key_manager, &protocol_name).unwrap();
         for name in fixture.spenders(owner_index) {
             assert!(protocol
                 .input_taproot_script_spend_signature(
@@ -6801,6 +6802,25 @@ mod tests {
         handler.save_protocol(protocol.clone()).unwrap();
         fixture.protocol = protocol;
         fixture
+    }
+
+    #[test]
+    fn first_advance_uses_the_dispute_core_member_index() {
+        let mut fixture = owner_spend_fixture(1);
+        let deposit = fixture
+            .protocol
+            .transaction_by_name(OP_INITIAL_DEPOSIT_TX)
+            .unwrap()
+            .compute_txid();
+        super::super::kickoff::tests::check_advance_news(
+            &mut fixture.env,
+            fixture.storage.clone(),
+            fixture.committee_id,
+            fixture.committee.members[1].take_key,
+            deposit,
+        );
+        let dispatched = fixture.env.context.bitcoin_coordinator.dispatched();
+        assert!(execute_owner_input(&fixture, &dispatched[0].tx));
     }
 
     #[test]
@@ -7596,7 +7616,7 @@ mod tests {
         let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, 0);
 
         // Kickoff, leaf 0: the production dispatch with the operator's pegout ID signature
-        let (kickoff, _) = owner.get_transaction_by_name(&name, context).unwrap();
+        let (kickoff, _) = owner.reimbursement_kickoff_tx(&name, context).unwrap();
         assert!(execute_script_input(&fixture.protocol, &kickoff, 0));
 
         // Round trip through the decoder used by the watchtowers
@@ -7621,7 +7641,7 @@ mod tests {
 
         // Slot 1's kickoff witness does not decode against slot 0's leaf, nor verify with another slot key
         let other = owner
-            .get_transaction_by_name(&indexed_name(REIMBURSEMENT_KICKOFF_TX, 1), context)
+            .reimbursement_kickoff_tx(&indexed_name(REIMBURSEMENT_KICKOFF_TX, 1), context)
             .unwrap()
             .0;
         assert!(decode_leaf_winternitz_witness(
@@ -7834,7 +7854,7 @@ mod tests {
         let slot = 1;
         let (kickoff, _) = fixture
             .handler(0)
-            .get_transaction_by_name(&indexed_name(REIMBURSEMENT_KICKOFF_TX, slot), context)
+            .reimbursement_kickoff_tx(&indexed_name(REIMBURSEMENT_KICKOFF_TX, slot), context)
             .unwrap();
 
         // Matching pegout ID: validated, stored and not challenged
@@ -7872,7 +7892,7 @@ mod tests {
         let slot = 0;
         let (kickoff, _) = fixture
             .handler(0)
-            .get_transaction_by_name(&indexed_name(REIMBURSEMENT_KICKOFF_TX, slot), context)
+            .reimbursement_kickoff_tx(&indexed_name(REIMBURSEMENT_KICKOFF_TX, slot), context)
             .unwrap();
         let (status, txid, name) =
             confirmed_kickoff(&fixture, slot, kickoff.input[0].witness.clone());
@@ -7962,7 +7982,7 @@ mod tests {
             .collect();
         let (valid, _) = fixture
             .handler(0)
-            .get_transaction_by_name(&name, &fixture.env.context)
+            .reimbursement_kickoff_tx(&name, &fixture.env.context)
             .unwrap();
         let witness = valid.input[0].witness.clone();
         let decode = |witness: &Witness| {
