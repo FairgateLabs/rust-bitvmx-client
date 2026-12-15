@@ -1646,7 +1646,7 @@ impl FullPenalizationProtocol {
     /// kickoff was confirmed, so they are dispatched with that target height. The kickoff news of the
     /// remaining slots dispatch theirs, because the penalized member is already saved. Errors
     /// propagate so the news step is rolled back and retried.
-    pub(crate) fn dispatch_lazy_disablers<BC: BitcoinCoordinatorApi>(
+    fn dispatch_lazy_disablers<BC: BitcoinCoordinatorApi>(
         &self,
         program_context: &ProgramContext<BC>,
         committee: &Committee,

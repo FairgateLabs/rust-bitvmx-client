@@ -9148,6 +9148,108 @@ mod tests {
                 .unwrap();
             add_speedups(&mut full_protocol, &lazy_name, &committee).unwrap();
         }
+        // The batch dispatched with them by the directory handler: the operator disabler and the stop
+        // operator won transaction of every slot, spending references to their production inputs
+        let dispute_key = committee.dispute_aggregated_key;
+        let fake_txid = |tag: u8, slot: usize| -> Txid {
+            format!("{:02x}{:02x}{}", tag, slot, "00".repeat(30))
+                .parse()
+                .unwrap()
+        };
+        for slot in 0..PROTECTION_SLOTS {
+            let disabler_name = triple_indexed_name(OP_DISABLER_TX, WATCHTOWER, OPERATOR, slot);
+            let deposit_name = double_indexed_name("FIXTURE_INITIAL_DEPOSIT", OPERATOR, slot);
+            let deposit_output = OutputType::taproot(
+                30_000,
+                &dispute_key,
+                &[
+                    timelock(1, &dispute_key, SignMode::Aggregate),
+                    timelock(2, &dispute_key, SignMode::Aggregate),
+                ],
+            )
+            .unwrap();
+            create_transaction_reference(
+                &mut full_protocol,
+                &deposit_name,
+                &mut vec![(fake_txid(0xa1, slot), 0, Some(30_000), Some(deposit_output))],
+            )
+            .unwrap();
+            full_protocol
+                .add_connection(
+                    "from_initial_deposit",
+                    &deposit_name,
+                    OutputSpec::Index(0),
+                    &disabler_name,
+                    InputSpec::Auto(SighashType::taproot_all(), SpendMode::Script { leaf: 1 }),
+                    None,
+                    Some(fake_txid(0xa1, slot)),
+                )
+                .unwrap();
+            full_protocol
+                .add_connection(
+                    "from_disabler_directory",
+                    &directory_name,
+                    OutputSpec::Last,
+                    &disabler_name,
+                    InputSpec::Auto(
+                        SighashType::taproot_all(),
+                        SpendMode::KeyOnly {
+                            key_path_sign: SignMode::Aggregate,
+                        },
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            add_speedups(&mut full_protocol, &disabler_name, &committee).unwrap();
+
+            let stop_name = triple_indexed_name(STOP_OP_WON_TX, WATCHTOWER, OPERATOR, slot);
+            let reveal_name = double_indexed_name(REVEAL_INPUT_TX, OPERATOR, slot);
+            create_transaction_reference(
+                &mut full_protocol,
+                &reveal_name,
+                &mut vec![(
+                    fake_txid(0xb2, slot),
+                    0,
+                    Some(30_000),
+                    Some(OutputType::taproot(30_000, &dispute_key, &[]).unwrap()),
+                )],
+            )
+            .unwrap();
+            full_protocol
+                .add_connection(
+                    "from_reveal_input",
+                    &reveal_name,
+                    OutputSpec::Index(0),
+                    &stop_name,
+                    InputSpec::Auto(
+                        SighashType::taproot_all(),
+                        SpendMode::KeyOnly {
+                            key_path_sign: SignMode::Aggregate,
+                        },
+                    ),
+                    None,
+                    Some(fake_txid(0xb2, slot)),
+                )
+                .unwrap();
+            full_protocol
+                .add_connection(
+                    "from_dis_directory",
+                    &directory_name,
+                    OutputSpec::Last,
+                    &stop_name,
+                    InputSpec::Auto(
+                        SighashType::taproot_all(),
+                        SpendMode::KeyOnly {
+                            key_path_sign: SignMode::Aggregate,
+                        },
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            add_speedups(&mut full_protocol, &stop_name, &committee).unwrap();
+        }
         full_protocol.compute_minimum_output_values().unwrap();
         full_protocol
             .build(&fixture.env.context.key_manager, &full_name)
@@ -9332,53 +9434,137 @@ mod tests {
         }
     }
 
+    fn directory_name() -> String {
+        double_indexed_name(OP_DISABLER_DIRECTORY_TX, WATCHTOWER, OPERATOR)
+    }
+
+    fn disabler_txid(fixture: &ProtectionFixture, slot: usize) -> Txid {
+        fixture
+            .full_protocol
+            .transaction_by_name(&triple_indexed_name(
+                OP_DISABLER_TX,
+                WATCHTOWER,
+                OPERATOR,
+                slot,
+            ))
+            .unwrap()
+            .compute_txid()
+    }
+
+    fn stop_op_won_txid(fixture: &ProtectionFixture, slot: usize) -> Txid {
+        fixture
+            .full_protocol
+            .transaction_by_name(&triple_indexed_name(
+                STOP_OP_WON_TX,
+                WATCHTOWER,
+                OPERATOR,
+                slot,
+            ))
+            .unwrap()
+            .compute_txid()
+    }
+
+    // The operator disabler and the stop operator won transaction of every slot are dispatched
+    // once, with no target height, as before
+    fn assert_batch_dispatched_once(fixture: &ProtectionFixture) {
+        for slot in 0..PROTECTION_SLOTS {
+            assert_eq!(
+                fixture.dispatches(disabler_txid(fixture, slot)),
+                vec![None],
+                "operator disabler {slot}"
+            );
+            assert_eq!(
+                fixture.dispatches(stop_op_won_txid(fixture, slot)),
+                vec![None],
+                "stop operator won {slot}"
+            );
+        }
+    }
+
     #[test]
-    fn penalization_after_the_kickoff_schedules_the_lazy_disablers_of_the_seen_kickoffs() {
+    fn directory_news_after_the_kickoffs_schedules_the_seen_lazy_disablers_and_the_untouched_batch()
+    {
         let fixture = protection_fixture();
         let context = &fixture.env.context;
         let full = fixture.full_penalization(WATCHTOWER);
-        fixture.penalize();
 
-        // No kickoff seen yet: nothing is dispatched (their kickoff news will do it)
-        full.dispatch_lazy_disablers(context, &fixture.committee, WATCHTOWER, OPERATOR)
-            .unwrap();
-        assert_eq!(fixture.total_dispatches(), 0);
-
+        // Slots 0 and 2 have a confirmed kickoff on this node, slots 1 and 3 have none
         set_kickoff_height(&fixture, 0, 200);
-        set_kickoff_height(&fixture, 1, 210);
-        full.dispatch_lazy_disablers(context, &fixture.committee, WATCHTOWER, OPERATOR)
+        set_kickoff_height(&fixture, 2, 230);
+
+        full.handle_op_disabler_directory_tx(context, &directory_name())
             .unwrap();
+
+        // The member is penalized by this step
+        assert!(load_penalized_member(
+            context,
+            fixture.committee_id,
+            OPERATOR,
+            ParticipantRole::Prover
+        )
+        .unwrap()
+        .is_some());
+        assert_batch_dispatched_once(&fixture);
         assert_eq!(
             fixture.dispatches(fixture.lazy_txid(0)),
             vec![Some(200 + fixture.short_timelock())]
         );
         assert_eq!(
-            fixture.dispatches(fixture.lazy_txid(1)),
-            vec![Some(210 + fixture.short_timelock())]
+            fixture.dispatches(fixture.lazy_txid(2)),
+            vec![Some(230 + fixture.short_timelock())]
         );
-        assert!(fixture.dispatches(fixture.lazy_txid(2)).is_empty());
-        assert_eq!(fixture.total_dispatches(), 2);
+        // Unknown slots are skipped: their kickoff news dispatch theirs
+        assert!(fixture.dispatches(fixture.lazy_txid(1)).is_empty());
+        assert_eq!(fixture.total_dispatches(), 2 * PROTECTION_SLOTS + 2);
+        assert!(fixture.dispatches(fixture.challenge_txid(0)).is_empty());
+
+        // The kickoff of slot 1 confirms afterwards and is protected by its own news
+        let node = fixture.dispute_core(WATCHTOWER);
+        let (status, txid, name) = fixture.kickoff_status(1, 300);
+        node.handle_reimbursement_kickoff_transaction(context, &status, txid, &name)
+            .unwrap();
+        assert_eq!(
+            fixture.dispatches(fixture.lazy_txid(1)),
+            vec![Some(300 + fixture.short_timelock())]
+        );
     }
 
     #[test]
-    fn a_dispatch_failure_propagates_instead_of_skipping_the_slot() {
+    fn directory_news_without_seen_kickoffs_dispatches_only_the_batch() {
+        let fixture = protection_fixture();
+        let context = &fixture.env.context;
+
+        fixture
+            .full_penalization(WATCHTOWER)
+            .handle_op_disabler_directory_tx(context, &directory_name())
+            .unwrap();
+        assert_batch_dispatched_once(&fixture);
+        assert_eq!(fixture.total_dispatches(), 2 * PROTECTION_SLOTS);
+        for slot in 0..SLOT_WITHOUT_LAZY_DISABLER {
+            assert!(fixture.dispatches(fixture.lazy_txid(slot)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lazy_disabler_dispatch_failure_fails_the_directory_step_and_the_retry_dispatches_it() {
         let fixture = protection_fixture();
         let context = &fixture.env.context;
         let full = fixture.full_penalization(WATCHTOWER);
-        fixture.penalize();
         set_kickoff_height(&fixture, 0, 200);
 
-        context.bitcoin_coordinator.fail_next_dispatch(
+        // The batch succeeds, then the lazy disabler's dispatch fails
+        context.bitcoin_coordinator.fail_dispatch_after(
+            2 * PROTECTION_SLOTS,
             bitcoin_coordinator::errors::BitcoinCoordinatorError::InvalidConfiguration(
                 "transient".to_string(),
             ),
         );
-        full.dispatch_lazy_disablers(context, &fixture.committee, WATCHTOWER, OPERATOR)
+        full.handle_op_disabler_directory_tx(context, &directory_name())
             .unwrap_err();
         assert!(fixture.dispatches(fixture.lazy_txid(0)).is_empty());
 
-        // The retry dispatches it
-        full.dispatch_lazy_disablers(context, &fixture.committee, WATCHTOWER, OPERATOR)
+        // The step is retried and dispatches the lazy disabler (the batch again, as before)
+        full.handle_op_disabler_directory_tx(context, &directory_name())
             .unwrap();
         assert_eq!(
             fixture.dispatches(fixture.lazy_txid(0)),
@@ -9387,18 +9573,18 @@ mod tests {
     }
 
     #[test]
-    fn a_signing_failure_propagates_instead_of_skipping_the_slot() {
+    fn a_lazy_disabler_signing_failure_fails_the_directory_step() {
         let fixture = protection_fixture();
         let context = &fixture.env.context;
         let full = fixture.full_penalization(WATCHTOWER);
-        fixture.penalize();
 
-        // A slot whose lazy disabler is not part of the graph cannot be signed: the error is not
-        // swallowed
+        // The fixture graph has no lazy disabler for the last slot, so it cannot be signed. The error
+        // is not swallowed: the step fails (the coordinator rolls it back and retries it)
+        set_kickoff_height(&fixture, 0, 200);
         set_kickoff_height(&fixture, SLOT_WITHOUT_LAZY_DISABLER, 200);
-        full.dispatch_lazy_disablers(context, &fixture.committee, WATCHTOWER, OPERATOR)
+        full.handle_op_disabler_directory_tx(context, &directory_name())
             .unwrap_err();
-        assert_eq!(fixture.total_dispatches(), 0);
+        assert_eq!(fixture.total_dispatches(), 2 * PROTECTION_SLOTS + 1);
     }
 
     #[test]
