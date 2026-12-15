@@ -12,6 +12,7 @@ introduce breaking changes between versions.
 
 ### Changed
 
+- A dispute channel whose auto-dispatched input is not set now returns `NewsNotReady` for the `START_CH` news instead of failing the reaction. The news is queued and handled again, and a program-scoped non-fatal error report tells L2 the input is missing. Reports may repeat on every retry.
 - **BREAKING**: Removed the `ProofReady` request and response, along with `BitVMXClient::proof_ready`.
   When a `GenerateZKP` job succeeds, the requester now receives `ZKPResult(uuid, proof, journal)`
   directly, so no follow-up request is needed. Use `GetZKPExecutionResult(uuid)` to query a job's
