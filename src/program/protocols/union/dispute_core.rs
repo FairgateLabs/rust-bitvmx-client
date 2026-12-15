@@ -25,6 +25,7 @@ use crate::{
                 },
                 dispute_transaction_tree::validate_member_count,
                 scripts,
+                timing::validate_op_won_timelock,
                 types::*,
             },
         },
@@ -454,6 +455,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
         let dispute_core_data = self.dispute_core_data(context)?;
 
         validate_member_count(committee.members.len())?;
+        validate_op_won_timelock(&committee.settings, context.finality)?;
 
         self.set_requested_confirmations(context, committee.settings.pegin_confirmations)?;
         self.validate_keys(&keys, context, dispute_core_data.committee_id)?;
@@ -5082,6 +5084,42 @@ mod tests {
         assert!(
             matches!(&result, Err(BitVMXError::InvalidParameter(message)) if message.contains(expected)),
             "expected an error about {expected}, got {result:?}"
+        );
+    }
+
+    /// The dispute core setup fails for an `op_won_timelock` the operator-won window can outlast.
+    #[test]
+    fn dispute_core_setup_rejects_an_op_won_timelock_that_is_too_short() {
+        let finality = TestProgramContextEnv::new("dispute-op-won-finality")
+            .unwrap()
+            .context
+            .finality;
+        // The bound itself is too short too
+        let bound = crate::program::protocols::union::timing::op_won_timelock_bound(
+            &PacketSettings::default(),
+            finality,
+        ) as u16;
+        for op_won_timelock in [900, 250, 150, bound] {
+            let mut committee = union_committee(2);
+            committee.settings.op_won_timelock = op_won_timelock;
+            let nodes = CommitteeNodes::new("dispute-op-won-short", &committee);
+            let handler = dispute_core(&nodes.nodes[0], &nodes.dir, nodes.committee_id, 0, 0);
+
+            let result = handler.build(vec![], HashMap::new(), &nodes.nodes[0].context);
+
+            assert_rejected(result, "op_won_timelock");
+            // Nothing was built or stored for the protocol
+            assert!(handler.load_protocol().is_err(), "{op_won_timelock}");
+        }
+
+        // The setup of a committee with the default settings goes past the check
+        let committee = union_committee(2);
+        let nodes = CommitteeNodes::new("dispute-op-won-default", &committee);
+        let handler = dispute_core(&nodes.nodes[0], &nodes.dir, nodes.committee_id, 0, 0);
+        let result = handler.build(vec![], HashMap::new(), &nodes.nodes[0].context);
+        assert!(
+            !matches!(&result, Err(BitVMXError::InvalidParameter(m)) if m.contains("op_won_timelock")),
+            "{result:?}"
         );
     }
 

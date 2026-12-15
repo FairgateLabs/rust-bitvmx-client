@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use crate::{
     program::{
-        participant::ParticipantRole, protocols::union::common::indexed_name,
+        participant::ParticipantRole,
+        protocols::union::{common::indexed_name, timing::DEFAULT_OP_WON_TIMELOCK},
         variables::PartialUtxo,
     },
     spv_proof::BtcTxSPVProof,
@@ -465,7 +466,7 @@ impl Default for PacketSettings {
             reject_pegin_confirmations: 1,
             short_timelock: 6,
             long_timelock: 12,
-            op_won_timelock: 250,
+            op_won_timelock: DEFAULT_OP_WON_TIMELOCK,
             claim_gate_timelock: 6,
             input_not_revealed_timelock: 14,
             op_no_cosign_timelock: 12,

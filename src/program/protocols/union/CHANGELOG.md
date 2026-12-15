@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- The default `op_won_timelock` is now 1,580 blocks (`DEFAULT_OP_WON_TIMELOCK`, was 250), the value of
+  `2 * DRP_TIMELOCK * ROUND_COUNT + UNION_PROTOCOL_DELAYS` (`union::timing`).
+- The dispute core setup fails when `op_won_timelock` does not exceed the time the operator-won window can
+  take with the committee's settings (`op_won_timelock_bound`: DRP steps at `2 * DRP_TIMELOCK` each plus the
+  confirmations and timelocks of the other hops), or when the node finality does not fit the DRP window
+  (`finality + 1 > DRP_TIMELOCK`). Committees that kept the old default or a short value must raise it.
+- Union dispute resolution setups (those that notify a dispute core) fail unless their timelock is
+  `DRP_TIMELOCK` (15 blocks) and their transaction count is at most `ROUND_COUNT` (46). Other DRPs are
+  unchanged.
+
 ### Fixed
 
 - Dispute cores reject a prover whose pegout-ID keys differ from the ones it declared in

@@ -221,7 +221,8 @@ impl DisputeChannelSetup {
         let timelock_blocks = match VERIFIER {
             DRPVerifier::Demo => DRP_TIMELOCK_BLOCKS,
             DRPVerifier::Generic => DRP_TIMELOCK_BLOCKS * 4,
-            DRPVerifier::Union => DRP_TIMELOCK_BLOCKS * 4, // Finetune this value. It also depend on the block's minning frequency (on regtest, testnet or mainnet)
+            // The Union DRP timelock is fixed: the operator-won timelock is computed from it (see `union::timing`)
+            DRPVerifier::Union => bitvmx_client::program::protocols::union::timing::DRP_TIMELOCK,
         };
 
         let dispute_configuration = DisputeConfiguration::new(

@@ -1,5 +1,7 @@
 use crate::ports::bitcoin_coordinator::BitcoinCoordinatorApi;
 use crate::types::ResultDisposition;
+#[cfg(feature = "union")]
+use crate::types::PROGRAM_TYPE_DISPUTE_CORE;
 pub mod challenge;
 pub mod config;
 pub mod execution;
@@ -183,6 +185,20 @@ pub const COST_BASE: u64 = 14_495;
 pub const COST_PER_ROUND: u64 = 2_956;
 pub const COST_PER_INPUT_TX: u64 = 739;
 pub const COST_MARGIN: u64 = 1_000; // The sum of the outputs of START_CHALLENGE and its own relay fee
+
+/// Number of DRP transactions the builder creates for `input_txs` and `total_rounds` of the n-ary
+/// search: the input transactions (not skipped), pre-commitment, commitment, post-commitment, two per
+/// round of the first search, execute and challenge, two per round of the second search after its
+/// first, and get-hashes-and-step and challenge-read.
+pub fn drp_step_count(input_txs: &[String], total_rounds: u8) -> u32 {
+    let inputs = input_txs
+        .iter()
+        .filter(|owner| owner.as_str() != "skip" && owner.as_str() != "prover_prev")
+        .count() as u32;
+    let rounds = total_rounds as u32;
+
+    inputs + 3 + 2 * rounds + 2 + 2 * rounds.saturating_sub(1) + 2
+}
 
 /// Cost of the dispute graph for a program with the given number of nary search rounds and input transactions.
 pub const fn protocol_cost_for(rounds: u8, input_txs: u64) -> u64 {
@@ -393,6 +409,20 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         let program_def = self.get_program_definition(context)?;
         self.validate_winternitz_keys(&keys, &program_def.0, context)?;
         let nary_def = program_def.0.nary_def();
+
+        // The Union DRP is bound to the constants the operator-won timelock is computed from
+        #[cfg(feature = "union")]
+        if config
+            .notify_protocol
+            .iter()
+            .any(|(program_type, _)| program_type == PROGRAM_TYPE_DISPUTE_CORE)
+        {
+            let (input_txs, ..) = get_txs_configuration(&self.ctx.id, context)?;
+            crate::program::protocols::union::timing::validate_union_drp(
+                config.timelock_blocks,
+                drp_step_count(&input_txs, nary_def.total_rounds()),
+            )?;
+        }
 
         let mut protocol = self.load_or_create_protocol();
 
@@ -1583,6 +1613,208 @@ mod tests {
                 matches!(&result, Err(BitVMXError::DisputeResolutionProtocolSetup(message)) if message.contains(&name)),
                 "{name}: {result:?}"
             );
+        }
+    }
+
+    // ---- the Union DRP is bound to the timing constants of the operator-won timelock ----
+
+    #[test]
+    fn counts_the_drp_transactions_of_the_builder() {
+        let owners = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // I + 4R + 5, skipped and previous-prover inputs are not transactions
+        assert_eq!(
+            drp_step_count(&owners(&["skip", "skip", "prover", "prover_prev"]), 10),
+            46
+        );
+        assert_eq!(
+            drp_step_count(&owners(&["verifier", "prover_cosign", "prover"]), 3),
+            3 + 4 * 3 + 5
+        );
+        // No underflow without rounds
+        assert_eq!(drp_step_count(&owners(&["prover"]), 0), 1 + 3 + 2 + 2);
+    }
+
+    #[cfg(feature = "union")]
+    mod union_drp {
+        use super::*;
+        use crate::program::protocols::dispute::{
+            config::DisputeConfiguration, input_handler::get_required_keys,
+        };
+        use crate::program::protocols::union::timing::{DRP_TIMELOCK, ROUND_COUNT};
+        use crate::program::variables::VariableTypes;
+        use crate::types::PROGRAM_TYPE_DISPUTE_CORE;
+
+        const UNION_VERIFIER: &str = "verifiers/union-verifier.yaml";
+
+        struct Drp {
+            env: TestProgramContextEnv,
+            handler: DisputeResolutionProtocol,
+            program_def: ProgramDefinition,
+            keys: Vec<ParticipantKeys>,
+            aggregated: HashMap<String, PublicKey>,
+            _dir: TestStorageDir,
+        }
+
+        fn test_key(env: &TestProgramContextEnv) -> PublicKey {
+            env.context
+                .key_manager
+                .next_keypair(key_manager::key_type::BitcoinKeyType::P2tr)
+                .unwrap()
+        }
+
+        /// A DRP set up for `program` with the given timelock and notify entries, ready to build.
+        fn drp(
+            name: &str,
+            program: &str,
+            timelock_blocks: u16,
+            notify_protocol: Vec<(String, Uuid)>,
+        ) -> Drp {
+            let env = TestProgramContextEnv::new(name).unwrap();
+            let dir = TestStorageDir::new(&format!("{name}-protocol"));
+            let id = Uuid::new_v4();
+            let handler = DisputeResolutionProtocol::new(ProtocolContext::new(
+                id,
+                PROGRAM_TYPE_DRP,
+                0,
+                dir.storage(),
+            ));
+            let program_def = ProgramDefinition::from_config(program).unwrap();
+            let aggregated_key = test_key(&env);
+            let config = DisputeConfiguration::new(
+                id,
+                aggregated_key,
+                (("00".repeat(32).parse().unwrap(), 0, None, None), 1),
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                timelock_blocks,
+                program.to_string(),
+                None,
+                notify_protocol,
+                None,
+            );
+            env.context
+                .globals
+                .set_var(
+                    &id,
+                    DisputeConfiguration::NAME,
+                    VariableTypes::String(serde_json::to_string(&config).unwrap()),
+                )
+                .unwrap();
+            // The values of the constant inputs of the program
+            for tx in 0..16 {
+                env.context
+                    .globals
+                    .set_var(
+                        &id,
+                        &program_input(tx, None),
+                        VariableTypes::Input(vec![0; 256]),
+                    )
+                    .unwrap();
+            }
+            get_required_keys(&id, &program_def, &env.context, &ParticipantRole::Prover).unwrap();
+
+            let mut keys = declarations(&env, &handler, &program_def);
+            for participant in keys.iter_mut() {
+                participant
+                    .mapping
+                    .insert("speedup".to_string(), PublicKeyType::Public(test_key(&env)));
+            }
+            let aggregated = HashMap::from([("aggregated_1".to_string(), test_key(&env))]);
+
+            Drp {
+                env,
+                handler,
+                program_def,
+                keys,
+                aggregated,
+                _dir: dir,
+            }
+        }
+
+        fn build(drp: &Drp) -> Result<(), BitVMXError> {
+            drp.handler
+                .build(drp.keys.clone(), drp.aggregated.clone(), &drp.env.context)
+        }
+
+        fn is_union_drp_error(result: &Result<(), BitVMXError>, expected: &str) -> bool {
+            matches!(result, Err(BitVMXError::InvalidParameter(m)) if m.contains(expected))
+        }
+
+        fn dispute_core_notify() -> Vec<(String, Uuid)> {
+            vec![(PROGRAM_TYPE_DISPUTE_CORE.to_string(), Uuid::new_v4())]
+        }
+
+        #[test]
+        fn the_union_verifier_has_the_configured_round_count() {
+            let drp = drp("drp-union-steps", UNION_VERIFIER, DRP_TIMELOCK, vec![]);
+            let (input_txs, ..) =
+                get_txs_configuration(&drp.handler.ctx.id, &drp.env.context).unwrap();
+            assert_eq!(
+                drp_step_count(&input_txs, drp.program_def.nary_def().total_rounds()),
+                ROUND_COUNT
+            );
+        }
+
+        #[test]
+        fn a_union_drp_with_another_timelock_fails_its_setup() {
+            let drp = drp(
+                "drp-union-timelock",
+                UNION_VERIFIER,
+                60,
+                dispute_core_notify(),
+            );
+            let result = build(&drp);
+            assert!(is_union_drp_error(&result, "DRP timelock"), "{result:?}");
+            // Nothing of the graph was stored
+            assert!(drp.handler.load_protocol().is_err());
+        }
+
+        #[test]
+        fn a_union_drp_with_the_configured_timelock_passes_the_check() {
+            let drp = drp(
+                "drp-union-ok",
+                UNION_VERIFIER,
+                DRP_TIMELOCK,
+                dispute_core_notify(),
+            );
+            // The dispute needs funding data this fixture does not set: it fails later, not in the check
+            let result = build(&drp);
+            assert!(
+                !is_union_drp_error(&result, "DRP timelock")
+                    && !is_union_drp_error(&result, "transactions"),
+                "{result:?}"
+            );
+        }
+
+        #[test]
+        fn a_union_drp_with_more_steps_fails_its_setup() {
+            // The union verifier with a narrower search has more rounds
+            let dir = TestStorageDir::new("drp-union-more-steps-yaml");
+            let path = format!("{}/union-narrow.yaml", dir.path());
+            let yaml = std::fs::read_to_string(UNION_VERIFIER)
+                .unwrap()
+                .replace("nary_search: 8", "nary_search: 4");
+            std::fs::create_dir_all(dir.path()).unwrap();
+            std::fs::write(&path, yaml).unwrap();
+
+            let drp = drp(
+                "drp-union-steps-limit",
+                &path,
+                DRP_TIMELOCK,
+                dispute_core_notify(),
+            );
+            let result = build(&drp);
+            assert!(is_union_drp_error(&result, "transactions"), "{result:?}");
+            assert!(drp.handler.load_protocol().is_err());
+        }
+
+        #[test]
+        fn a_drp_without_a_dispute_core_notification_is_not_checked() {
+            let drp = drp("drp-generic-timelock", UNION_VERIFIER, 60, vec![]);
+            let result = build(&drp);
+            assert!(!is_union_drp_error(&result, "DRP timelock"), "{result:?}");
         }
     }
 }
