@@ -239,6 +239,7 @@ A `Request`-scoped report is delivered to whoever issued that request, not to L2
 | `InsufficientFunds { available, required }` | A funding UTXO could not cover a speedup fee. |
 | `FundingNotAvailable` | No funding UTXO is available at all. |
 | `InvalidFundingUtxo { amount, min_required }` | A funding UTXO was provided but is unusable. |
+| `UndecodableWitness { txid }` | A confirmed transaction that the program has to answer carries a witness the client cannot decode, so the program cannot answer it. Program-scoped. |
 
 `detail` is optional free text for logs and operators; never match on it.
 
