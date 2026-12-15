@@ -197,6 +197,13 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
     ///
     /// A fatal error stops the node and leaves the news untouched. Any other error is reported and logged, and the news
     /// is queued like a retry after `DEFAULT_NEWS_RETRY_DELAY`.
+    ///
+    /// A reaction that is rolled back leaves no coordinator registration behind. The coordinator is built on the same
+    /// client store (`BitVMX::new` passes `store.clone()` to its factory, and the coordinator creates its monitor and its
+    /// storage on that store), so a registration, a monitor subscription or a pending speedup written by the reaction
+    /// joins the step's global transaction. Nothing is broadcast inside a step: registering only records the
+    /// transaction, and broadcasting happens in a later tick. Error reports to L2, broker messages and logs are not
+    /// rolled back, so they can repeat on every retry.
     fn react_to_monitor_news(
         &mut self,
         news: MonitorNews,
@@ -293,6 +300,10 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         &mut self,
         news: &MonitorNews,
     ) -> Result<ResultDisposition, BitVMXError> {
+        #[cfg(test)]
+        if let Some(owner) = self.news_owner.as_mut() {
+            return owner(news, &self.program_context);
+        }
         match (&news.target, &news.kind) {
             (MonitorTarget::Transaction(_), NewsKind::Transaction { txid, status, .. }) => {
                 //TODO: Handle reorg case with due_to_reorg
@@ -520,5 +531,320 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             .flatten()
             .and_then(|value| value.bool().ok())
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config,
+        news_retry_queue::NewsRetryQueue,
+        test_utils::{BitcoinCoordinatorMock, TestStorageDir},
+    };
+    use bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version, Transaction, Txid};
+    use bitcoin_coordinator::{errors::BitcoinCoordinatorError, types::News};
+    use std::{
+        cell::Cell,
+        fs,
+        rc::Rc,
+        sync::atomic::{AtomicU16, Ordering},
+    };
+    use storage_backend::error::StorageError;
+
+    const BLOCKED: &str = "blocked";
+    const UNRELATED: &str = "unrelated";
+
+    type TestBitVMX = BitVMX<BitcoinCoordinatorMock>;
+
+    /// A node on a store-backed coordinator mock, which can be restarted on the same storage.
+    struct LoopEnv {
+        bitvmx: Option<TestBitVMX>,
+        config: Config,
+        ready: Rc<Cell<bool>>,
+        _dir: TestStorageDir,
+    }
+
+    fn news(context: &str, n: u8) -> MonitorNews {
+        MonitorNews::new(
+            MonitorTarget::Transaction(Txid::from_byte_array([n; 32])),
+            context.to_string(),
+            NewsKind::UnreachableTx,
+        )
+    }
+
+    /// The transaction a reaction registers, so its effect shows in the coordinator store.
+    fn reaction_tx(context: &str) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::from_consensus(context.len() as u32),
+            input: vec![],
+            output: vec![],
+        }
+    }
+
+    impl LoopEnv {
+        fn new(prefix: &str) -> Self {
+            let dir = TestStorageDir::new(prefix);
+            fs::create_dir_all(dir.path()).unwrap();
+            let mut config = Config::new(Some("config/development.yaml".to_string())).unwrap();
+            config.storage.path = format!("{}/storage.db", dir.path());
+            config.key_storage.path = format!("{}/keys.db", dir.path());
+            config.comms.storage_path = format!("{}/comms.db", dir.path());
+            config.broker.storage.path = format!("{}/broker.db", dir.path());
+            static NEXT_PORT: AtomicU16 = AtomicU16::new(26100);
+            config
+                .comms
+                .address
+                .set_port(NEXT_PORT.fetch_add(1, Ordering::Relaxed));
+            config.broker.port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            let mut env = Self {
+                bitvmx: None,
+                config,
+                ready: Rc::new(Cell::new(false)),
+                _dir: dir,
+            };
+            env.start();
+            env
+        }
+
+        /// Starts the node on the storage as it is, with the blocked news not ready until `ready` is set.
+        fn start(&mut self) {
+            let mut bitvmx = TestBitVMX::new_mock_with_store(self.config.clone()).unwrap();
+            let ready = self.ready.clone();
+            bitvmx.news_owner = Some(Box::new(move |news, context| {
+                // Every reaction registers a transaction, as a protocol dispatching one would.
+                context.bitcoin_coordinator.dispatch(
+                    reaction_tx(&news.context),
+                    None,
+                    news.context.clone(),
+                    None,
+                    None,
+                )?;
+                if news.context == BLOCKED && !ready.get() {
+                    return Ok(ResultDisposition::Retry(RetryReason::NewsNotReady {
+                        retry_after: Some(Duration::ZERO),
+                    }));
+                }
+                Ok(ResultDisposition::Success)
+            }));
+            self.bitvmx = Some(bitvmx);
+            // The first pass only syncs and subscribes.
+            self.pass();
+        }
+
+        /// Stops the node and starts it again on the same storage.
+        fn restart(&mut self) {
+            self.bitvmx = None;
+            self.start();
+        }
+
+        fn node(&mut self) -> &mut TestBitVMX {
+            self.bitvmx.as_mut().unwrap()
+        }
+
+        fn pass(&mut self) {
+            self.node().process_bitcoin_updates().unwrap();
+        }
+
+        fn stage(&mut self, items: Vec<MonitorNews>) {
+            self.node().coordinator_mock().set_news(News {
+                monitor_news: items,
+                coordinator_news: vec![],
+            });
+        }
+
+        fn queued(&mut self) -> Vec<(Uuid, crate::news_retry_queue::NewsRetryEntry)> {
+            self.node()
+                .news_retry_queue
+                .due(NewsRetryQueue::now_ms().unwrap() + 60_000)
+                .unwrap()
+        }
+
+        fn registered(&mut self) -> Vec<Txid> {
+            self.node().coordinator_mock().registered()
+        }
+
+        fn registrations_of(&mut self, context: &str) -> usize {
+            let txid = reaction_tx(context).compute_txid();
+            self.registered().iter().filter(|id| **id == txid).count()
+        }
+
+        fn is_acked(&mut self, item: &MonitorNews) -> bool {
+            !self
+                .node()
+                .coordinator_mock()
+                .get_news(None)
+                .unwrap()
+                .monitor_news
+                .contains(item)
+        }
+    }
+
+    #[test]
+    fn a_news_that_is_not_ready_does_not_block_the_rest() {
+        let mut env = LoopEnv::new("news-not-ready-no-starvation");
+        let (blocked, unrelated) = (news(BLOCKED, 1), news(UNRELATED, 2));
+        env.stage(vec![blocked.clone(), unrelated.clone()]);
+
+        env.pass();
+
+        // The unrelated news was handled and acked. The blocked one was acked and queued once, and
+        // its reaction left no registration.
+        assert!(env.is_acked(&unrelated));
+        assert_eq!(env.registrations_of(UNRELATED), 1);
+        assert!(env.is_acked(&blocked));
+        assert_eq!(env.registrations_of(BLOCKED), 0);
+        let queued = env.queued();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1.news, blocked);
+        assert_eq!(queued[0].1.attempts, 1);
+
+        // Repeated passes while it is not ready retry it, keep one entry and register nothing.
+        env.pass();
+        env.pass();
+        let queued = env.queued();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1.attempts, 3);
+        assert_eq!(env.registrations_of(BLOCKED), 0);
+        assert_eq!(env.registrations_of(UNRELATED), 1);
+    }
+
+    #[test]
+    fn a_late_input_settles_the_queued_news_exactly_once() {
+        let mut env = LoopEnv::new("news-late-input");
+        env.stage(vec![news(BLOCKED, 1)]);
+        env.pass();
+        assert_eq!(env.queued().len(), 1);
+
+        env.ready.set(true);
+        env.pass();
+        assert_eq!(env.registrations_of(BLOCKED), 1);
+        assert!(env.queued().is_empty());
+
+        // Nothing is handled again afterwards.
+        env.pass();
+        env.pass();
+        assert_eq!(env.registrations_of(BLOCKED), 1);
+        assert_eq!(env.registered().len(), 1);
+    }
+
+    #[test]
+    fn a_queued_news_survives_a_restart_and_settles_once() {
+        let mut env = LoopEnv::new("news-restart");
+        env.stage(vec![news(BLOCKED, 1)]);
+        env.pass();
+        assert_eq!(env.queued().len(), 1);
+
+        env.restart();
+        // The acked news is not fetched again; the queue entry is handed back.
+        assert_eq!(env.queued().len(), 1);
+        env.pass();
+        assert_eq!(env.registrations_of(BLOCKED), 0);
+
+        env.ready.set(true);
+        env.pass();
+        env.pass();
+        assert_eq!(env.registrations_of(BLOCKED), 1);
+        assert!(env.queued().is_empty());
+    }
+
+    #[test]
+    fn a_failure_after_the_ack_is_staged_rolls_the_ack_back() {
+        let mut env = LoopEnv::new("news-push-failure");
+        let blocked = news(BLOCKED, 1);
+        env.stage(vec![blocked.clone()]);
+        env.node()
+            .news_retry_queue
+            .fail_next_push(BitVMXError::InvalidState("injected".to_string()));
+
+        env.pass();
+
+        // The ack was staged before the queue write failed: neither is kept.
+        assert!(!env.is_acked(&blocked));
+        assert!(env.queued().is_empty());
+        assert_eq!(env.registrations_of(BLOCKED), 0);
+
+        env.pass();
+        assert!(env.is_acked(&blocked));
+        assert_eq!(env.queued().len(), 1);
+    }
+
+    #[test]
+    fn an_ack_failure_leaves_the_news_to_be_fetched_again() {
+        let mut env = LoopEnv::new("news-ack-failure");
+        let blocked = news(BLOCKED, 1);
+        env.stage(vec![blocked.clone()]);
+        env.node()
+            .coordinator_mock()
+            .fail_next_ack(BitcoinCoordinatorError::Internal("injected".to_string()));
+
+        env.pass();
+        assert!(!env.is_acked(&blocked));
+        assert!(env.queued().is_empty());
+
+        env.pass();
+        assert!(env.is_acked(&blocked));
+        assert_eq!(env.queued().len(), 1);
+    }
+
+    #[test]
+    fn a_failure_settling_the_queue_entry_rolls_the_registration_back() {
+        let mut env = LoopEnv::new("news-remove-failure");
+        env.stage(vec![news(BLOCKED, 1)]);
+        env.pass();
+        assert_eq!(env.queued().len(), 1);
+
+        env.ready.set(true);
+        env.node()
+            .news_retry_queue
+            .fail_next_remove(BitVMXError::InvalidState("injected".to_string()));
+        env.pass();
+
+        // The reaction registered a transaction, then removing the entry failed: both rolled back.
+        assert_eq!(env.registrations_of(BLOCKED), 0);
+        let queued = env.queued();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1.attempts, 2);
+
+        // The retry delay passes.
+        let id = queued[0].0;
+        env.node()
+            .news_retry_queue
+            .reschedule(&id, Duration::ZERO)
+            .unwrap();
+        env.pass();
+        assert_eq!(env.registrations_of(BLOCKED), 1);
+        assert!(env.queued().is_empty());
+    }
+
+    #[test]
+    fn a_fatal_storage_failure_stops_the_node_and_recovers_after_a_restart() {
+        let mut env = LoopEnv::new("news-fatal-failure");
+        let blocked = news(BLOCKED, 1);
+        env.stage(vec![blocked.clone()]);
+        env.node()
+            .news_retry_queue
+            .fail_next_push(BitVMXError::StorageError(StorageError::WriteError));
+
+        // The node stops with the error and nothing of the step is kept.
+        let error = env.node().process_bitcoin_updates().unwrap_err();
+        assert!(matches!(
+            error,
+            BitVMXError::StorageError(StorageError::WriteError)
+        ));
+        assert!(!env.is_acked(&blocked));
+        assert!(env.queued().is_empty());
+
+        // After a restart the news is fetched again and queued.
+        env.restart();
+        env.stage(vec![blocked.clone()]);
+        env.pass();
+        assert!(env.is_acked(&blocked));
+        assert_eq!(env.queued().len(), 1);
+        env.ready.set(true);
+        env.pass();
+        assert_eq!(env.registrations_of(BLOCKED), 1);
+        assert!(env.queued().is_empty());
     }
 }
