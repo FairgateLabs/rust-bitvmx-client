@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed 
 
+- The Union DRP timelock is `DRP_TIMELOCK` (15 blocks) instead of four times the default timelock.
 - Renamed `watchtower_disabler` example to `wt_disabler`.
 - `User.request_pegin` to support new request pegin tx structure. It now receive dispute keys as parameters.
 

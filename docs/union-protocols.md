@@ -186,6 +186,29 @@ Two automatic routes load transactions owned by other protocol handlers:
 
 For this reason, those protocols must be set up before the corresponding runtime event can occur.
 
+### Operator-won timelock
+
+`op_won_timelock` is the number of blocks after which the operator can take its reimbursement with `OPERATOR_WON_TX`.
+`STOP_OP_WON_TX` has to be able to confirm before that, counted from the operator's `REVEAL_INPUT_TX`, even when each
+party uses all the time its timeouts give it. The dispute core setup computes that bound from the committee's settings
+(`union::timing::op_won_timelock_bound`) and fails when `op_won_timelock` does not exceed it.
+
+With `T` = `DRP_TIMELOCK` (15), `S` = `ROUND_COUNT` (46), `c` = `pegin_confirmations`, `f` = the node finality,
+`K` = `op_no_cosign_timelock`, `N` = `wt_no_challenge_timelock`, `G` = `claim_gate_timelock` and one block of inclusion
+delay per hop, the bound is the sum of: `c + 1` (watchtower reacts to the reveal), `K` (operator cosign), `N`
+(watchtower challenge), `2 * T * S` (DRP steps), `max(2T, f) + 1` (last DRP timeout), `f + 1`, `max(T, f) + 1`, `f + 1`
+and `f + 1` (verifier wins, claim gate), `max(G, c) + 1` (claim gate success) and `c + 1` twice (disabler directory and
+`STOP_OP_WON_TX`). Each DRP step costs up to `2T`, not `T`: the connector output of every step has a `2T` relative
+timelock. The default settings need 1,500 blocks with a finality of 6 and at most 1,524 with a finality of 14, below
+the default `op_won_timelock` of 1,580 (`2 * 15 * 46 + 200`).
+
+Assumptions: every response lands no later than the opponent's timeout becomes eligible (the finality must satisfy
+`f + 1 <= T`), honest parties react at their confirmation thresholds, and the Union DRP uses the timelock and step count
+above; Union DRP setups (those that notify a dispute core) fail otherwise. The bound is a budget under these
+assumptions, not an unconditional maximum. Graphs that were already signed keep their timelocks, so committees must be
+set up again to use the new default. The on-chain `opWonTimelock` of the contracts is a `uint8` and cannot hold these
+values; that is tracked in union-bridge-contracts #2.
+
 ## AcceptPegin
 
 The Rust implementation is named `AcceptPegInProtocol`.
