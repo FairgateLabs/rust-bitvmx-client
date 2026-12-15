@@ -130,6 +130,20 @@ Dispute core also stores the corresponding Winternitz public keys and later-capt
 
 Some values such as generated slot/pegout keys, `MY_IDX`, speedup keys, and `REVEAL_IN_PROGRESS` are internal setup or state-machine data. They are not external configuration. `OP_COSIGN_UTXOS` is currently stored as an internal setup artifact and has no cross-protocol reader.
 
+### Funding outputs and owner-only spends
+
+`PROTOCOL_FUNDING_TX` output 0 funds `WT_START_ENABLER_TX` and, for operators, output 1 funds
+`OP_INITIAL_DEPOSIT_TX`. Each output has the take aggregated key as its internal key, and its key path is never
+signed. Its only leaf is `<take_aggregated_key> OP_CHECKSIGVERIFY <owner_dispute_key> OP_CHECKSIG`, where the owner
+is the member whose dispute core it is. During setup the committee presigns, with MuSig2, this leaf for the two
+transactions that spend the output: `WT_START_ENABLER_TX` and `WT_SELF_DISABLER_TX` for output 0, and
+`OP_INITIAL_DEPOSIT_TX` and `OP_SELF_DISABLER_TX` for output 1. At dispatch the owner adds its dispute-key
+signature over the same sighash, so the witness is `[owner signature, aggregated signature, leaf, control block]`,
+with the aggregated signature last because the leaf checks it first. Only the owning member's node can dispatch
+these four transactions; the others reject the request. Because the owner's signature is required, a dispute core
+whose owner never dispatches leaves its funding outputs unspent. Dispute cores created before this rule have
+different outputs and transaction ids, so committees must be set up again.
+
 ### Pegout ID cosigning
 
 Pegout IDs are cosigned through Winternitz witnesses. Each slot leaf in
@@ -139,6 +153,23 @@ the WT to sign that same 32-byte value. `OP_COSIGN_TX` verifies the WT's release
 witness and requires the operator to cosign the same value. Setup already generates
 separate WT and OP cosigning keys for its eight 4-byte words; these word signatures
 also supply the pegout ID input to the dispute resolution protocol.
+
+The `WT_START_ENABLER_TX` output spent by `WT_INIT_CHALLENGE_TX_<wt>_<op>` holds one leaf per slot, and leaf
+`i` is the init challenge script of slot `i`. Its internal key is the dispute aggregated key and its key path is
+never signed, so the watchtower can only spend it through a slot leaf, which needs the slot and pegout ID
+signatures that the operator reveals. The challenged operator reads the slot and the watchtower's cosign values
+from that leaf's witness, ignoring an annex as Bitcoin does before running the leaf script; the watchtower's
+signature is the only one on that input, so it can add one. A witness that is not a decodable spend of a slot leaf
+carries no cosign values: the operator logs an error, sends L2 a program-scoped `UndecodableWitness { txid }`
+error report and does not dispatch `OP_COSIGN_TX`.
+
+`WT_INIT_CHALLENGE_TX` output 0 uses the dispute aggregated key as its internal key, and its key path is
+never signed. Its cosign leaf is `<aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key>
+OP_CHECKSIGVERIFY <Winternitz checks>`, and its timelock leaf is `<csv> OP_CSV OP_DROP <aggregated_key>
+OP_CHECKSIGVERIFY <watchtower_dispute_key> OP_CHECKSIG`. During setup the committee presigns, with MuSig2,
+the cosign leaf only for `OP_COSIGN_TX` and the timelock leaf only for `OP_NO_COSIGN_TX`. At dispatch the
+operator or the watchtower adds its dispute-key signature over the same sighash; the aggregated signature
+goes last in the witness because the leaf checks it first.
 
 ### Transaction markers and owner notifications
 
@@ -161,6 +192,28 @@ transaction type, and Bitcoin SPV proof when available.
 These pair-wide events use `slot_index: 0`, following the existing convention for
 notifications without a slot. Claim-gate start and stop transactions do not emit
 these notifications.
+
+### Initial deposit outputs
+
+`OP_INITIAL_DEPOSIT_TX` has one deposit output per slot. Each one uses the committee dispute aggregated key as
+internal key, and its key path is never signed. Its leaves, in order, are:
+
+1. the reimbursement leaf, spent only by `REIMBURSEMENT_KICKOFF_TX_<slot>`. It requires the operator's Winternitz
+   signature over the pegout ID and the committee signature;
+2. the operator disabler leaf, a committee signature spent by the operator disabler transactions;
+3. the recovery leaf `<dispute_aggregated_key> OP_CHECKSIGVERIFY <operator_dispute_key> OP_CHECKSIG`, spent only by
+   `RECOVER_DISPUTE_FUNDS_TX_<slot>`.
+
+During setup the committee presigns, with MuSig2, each leaf only for the transaction that spends it, so the kickoff
+has a committee signature only for the reimbursement leaf. `RECOVER_DISPUTE_FUNDS_TX_<slot>` returns one unused
+deposit output to the operator's dispute key. Its witness is `[owner signature, aggregated signature, leaf, control
+block]`, and only the operator that owns the dispute core can dispatch it; other nodes reject the request.
+
+When a kickoff is confirmed, the watchtowers decode the pegout ID from the reimbursement leaf witness. A witness that
+is not a spend of that leaf, or that has no decodable signatures, counts as not validated and the watchtower
+dispatches `CHALLENGE_TX_<slot>`. Errors reading the protocol, the stored data or the witness storage are not a
+validation result: they propagate and the news step is retried. Dispute cores created before this change have
+different outputs and transaction ids, so committees must be set up again.
 
 ### Automatic dispatch hooks
 
@@ -185,6 +238,16 @@ Two automatic routes load transactions owned by other protocol handlers:
 - Penalization and disabler actions are obtained from `FullPenalizationProtocol`.
 
 For this reason, those protocols must be set up before the corresponding runtime event can occur.
+
+### Timing assumptions
+
+After `OP_COSIGN_TX` reaches the configured confirmation threshold (`pegin_confirmations`), the owning watchtower dispatches the DRP `START_CH`. The operator's `WT_NO_CHALLENGE_TX` becomes valid `wt_no_challenge_timelock` blocks after `OP_COSIGN_TX` is mined. `START_CH` must therefore confirm within `wt_no_challenge_timelock - pegin_confirmations` blocks. The contracts require this margin to be at least 6 blocks. The client does not react to `OP_COSIGN_TX` before the confirmation threshold, and it does not adjust the `START_CH` fee based on a competing `WT_NO_CHALLENGE_TX`. Deployments that need a larger margin should raise `wt_no_challenge_timelock`.
+
+The operator dispatches `OP_COSIGN_TX` once `WT_INIT_CHALLENGE_TX` reaches `pegin_confirmations`. `OP_NO_COSIGN_TX` becomes valid `op_no_cosign_timelock` blocks after `WT_INIT_CHALLENGE_TX` is mined, so `OP_COSIGN_TX` has `op_no_cosign_timelock - pegin_confirmations` blocks to confirm. The contracts require this margin to be at least 6 blocks, and the examples and `PacketSettings::default()` use exactly that. A stream configured before that contracts check keeps its timelocks until it is updated. `op_no_cosign_timelock` is a deployment setting: deployments that expect fee pressure should raise it.
+
+`OP_COSIGN_TX` pays the builder's minimum relay fee (about 1 sat/vB) and ends with a speedup output for the operator's dispute key, which the operator uses to bump it; the client dispatches it with that speedup data. The speedup output is the only fee-bump path. The coordinator does not submit a transaction and its speedup transaction as a package, so `OP_COSIGN_TX` must be accepted by the mempool at its own fee: when the mempool minimum fee is above that floor, the speedup output does not help. The watchtower's dispute-core funding pays the extra `SPEEDUP_VALUE` output and the relay fee of its 31 bytes, per challengeable operator.
+
+`WT_NO_CHALLENGE_TX` pays a fixed fee of four times the fee `estimate_fee()` gives for its inputs and outputs at 1 sat/vB. It returns the rest of the challenge funds to the watchtower's dispute key and ends with a speedup output for the operator's dispute key, which the operator uses to bump it.
 
 ## AcceptPegin
 
@@ -605,9 +668,11 @@ The transaction tags and owner-specific SPV notifications are described in
 
 The first directory transaction is dispatched by `DisputeCoreProtocol` after the corresponding claim gate succeeds. Individual disablers may also be requested by dispute core when it detects an already-penalized member during reimbursement, reveal, or cosign processing.
 
-### Current implementation note
+### Stop-operator-won requests
 
-`DisputeCoreProtocol` can request `STOP_OP_WON_TX_<wt>_<op>_<slot>` directly when it encounters an operator already penalized during reveal processing. `FullPenalizationProtocol` builds this action and uses it in its automatic directory fan-out, but its current `get_transaction_by_name` dispatcher does not include the `STOP_OP_WON_TX` prefix. Consequently, that direct cross-protocol request currently returns `InvalidTransactionName`; the directory-triggered fan-out remains available because it calls the internal builder directly.
+`DisputeCoreProtocol` can request `STOP_OP_WON_TX_<wt>_<op>_<slot>` by name when it observes the reveal of an operator that is already penalized. The directory fan-out registers the same transaction for every slot; if the reveal was not mined yet at that time, the registration fails and is sent again when the reveal is observed.
+
+If the stop transaction cannot be built or registered, the watchtower removes the failed registration and dispatches the regular challenge for the reveal instead. A registration that is accepted and later fails is reported to L2 like any other dispatch failure.
 
 ## RejectPegin
 

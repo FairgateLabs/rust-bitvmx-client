@@ -175,6 +175,8 @@ impl ProtocolHandler for FullPenalizationProtocol {
             Ok(self.disabler_directory_tx(name, context, ParticipantRole::Verifier)?)
         } else if name.starts_with(WT_COSIGN_DISABLER_TX) {
             Ok(self.wt_cosign_disabler_tx(name, context)?)
+        } else if name.starts_with(STOP_OP_WON_TX) {
+            Ok(self.stop_operator_won_tx(name)?)
         } else {
             Err(BitVMXError::InvalidTransactionName(name.to_string()))
         }
@@ -751,7 +753,12 @@ impl FullPenalizationProtocol {
                 &initial_deposit_name,
                 (initial_deposit_utxo.1 as usize).into(),
                 &op_disabler_name,
-                InputSpec::Auto(SighashType::taproot_all(), SpendMode::Script { leaf: 1 }),
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::Script {
+                        leaf: OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF,
+                    },
+                ),
                 None,
                 Some(initial_deposit_utxo.0),
             )?;
@@ -933,7 +940,7 @@ impl FullPenalizationProtocol {
             .utxo()?)
     }
 
-    fn stop_operator_won_tx(
+    pub(super) fn stop_operator_won_tx(
         &self,
         name: &str,
     ) -> Result<(Transaction, Option<SpeedupData>), BitVMXError> {
@@ -1274,7 +1281,7 @@ impl FullPenalizationProtocol {
 
             let output_type = get_initial_deposit_output_type(
                 amount.into(),
-                &committee.members[operator_index].dispute_key,
+                &committee.dispute_aggregated_key,
                 scripts.as_slice(),
             )?;
 

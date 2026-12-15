@@ -31,6 +31,14 @@ Implemented behavior:
 - a failed nonfatal item does not roll back or prevent independently processed
   items from the same fetched batch;
 - missing-program monitor news is logged and acknowledged as stale;
+- a dispute channel whose auto-dispatched input is not set returns
+  `NewsNotReady` for the `START_CH` news and reports it, scoped to the program;
+  the news is queued and handled again when the input is set;
+- a reaction that is rolled back leaves no coordinator registration behind: the
+  coordinator is built on the client store, so its registrations, monitor
+  subscriptions and pending speedups join the step's transaction, and nothing
+  is broadcast inside a step. Error reports to L2 are not rolled back, so a
+  report from a reaction that is retried may repeat;
 - coordinator business outcomes are reported with request, program, or node
   scope where their context permits it;
 - Bitcoin RPC transport failures are classified separately from ordinary RPC

@@ -32,11 +32,33 @@ pub struct NewsRetryEntry {
 
 pub struct NewsRetryQueue {
     storage: Rc<Storage>,
+    #[cfg(test)]
+    fail_next_push: std::cell::RefCell<Option<BitVMXError>>,
+    #[cfg(test)]
+    fail_next_remove: std::cell::RefCell<Option<BitVMXError>>,
 }
 
 impl NewsRetryQueue {
     pub fn new(storage: Rc<Storage>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            #[cfg(test)]
+            fail_next_push: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            fail_next_remove: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Make the next `push` fail.
+    #[cfg(test)]
+    pub fn fail_next_push(&self, error: BitVMXError) {
+        *self.fail_next_push.borrow_mut() = Some(error);
+    }
+
+    /// Make the next `remove` fail.
+    #[cfg(test)]
+    pub fn fail_next_remove(&self, error: BitVMXError) {
+        *self.fail_next_remove.borrow_mut() = Some(error);
     }
 
     /// Current Unix time in milliseconds.
@@ -65,6 +87,10 @@ impl NewsRetryQueue {
 
     /// Queues a news for the first time, to be retried after `delay`.
     pub fn push(&self, news: MonitorNews, delay: Duration) -> Result<(), BitVMXError> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next_push.borrow_mut().take() {
+            return Err(error);
+        }
         let id = Uuid::new_v4();
         let entry = NewsRetryEntry {
             news,
@@ -108,6 +134,10 @@ impl NewsRetryQueue {
 
     /// Removes an entry once its news was handled.
     pub fn remove(&self, id: &Uuid) -> Result<(), BitVMXError> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next_remove.borrow_mut().take() {
+            return Err(error);
+        }
         self.storage.remove(Self::entry_key(id)?, None)?;
         let mut ids = self.get_ids()?;
         ids.retain(|queued| queued != id);
