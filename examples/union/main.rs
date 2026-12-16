@@ -22,8 +22,9 @@ use crate::{
         master_wallet::MasterWallet,
     },
 };
-use ::bitcoin::{hashes::Hash, Network, OutPoint, PublicKey, Transaction, Txid};
+use ::bitcoin::{Network, OutPoint, PublicKey, Transaction, Txid};
 use anyhow::Result;
+use bitvmx_bitcoin_rpc::bitcoin_client::BitcoinClientApi;
 use bitvmx_client::{
     program::{
         participant::ParticipantRole,
@@ -346,6 +347,7 @@ pub fn cli_solidity_txs() -> Result<()> {
     let ((slot_index, stream_value, accept_pegin_tx, request_pegin_tx), pegin_accepted) =
         request_and_accept_pegin_signed(&mut committee, &mut user)?;
     let op_index = advance_funds(&mut committee, user.public_key()?, slot_index, false)?;
+    wait_for_kickoff(&committee, op_index, slot_index)?;
 
     // Committee Musig2 data for the user take, set up without dispatching it
     let user_take_tx = get_user_take_tx(
@@ -791,8 +793,7 @@ pub fn cli_input_not_revealed() -> Result<()> {
         ChallengeReason::funds_advanced(),
     )?;
 
-    let blocks_to_wait = PEGIN_CONFIRMATIONS as u32 + 4; // Wait some blocks to mine ADVANCE_FUNDS_TX and REIMBURSEMENT_KICKOFF_TX. Fine tunning may be required.
-    wait_for_blocks(&committee.bitcoin_client, blocks_to_wait)?;
+    wait_for_kickoff(&committee, op_index, slot_index)?;
 
     // Kill operator client after some blocks to simulate offline behavior
     committee.members[op_index].bitvmx.shutdown();
@@ -1171,6 +1172,50 @@ pub fn request_pegout() -> Result<()> {
     Ok(())
 }
 
+fn advance_txid(committee: &Committee, operator: usize, slot: usize) -> Result<Txid> {
+    let id = get_advance_funds_pid(committee.committee_id(), slot);
+    let response = macros::wait_for_message_blocking(
+        &committee.members[operator].bitvmx,
+        |msg| matches!(msg, OutgoingBitVMXApiMessages::Variable(pid, name, _) if *pid == id && *name == FundsAdvanced::name()),
+    )?;
+    let OutgoingBitVMXApiMessages::Variable(_, _, VariableTypes::String(json)) = response else {
+        anyhow::bail!("Expected funds advanced notification");
+    };
+    Ok(serde_json::from_str::<FundsAdvanced>(&json)?.txid)
+}
+
+fn wait_for_kickoff(committee: &Committee, operator: usize, slot: usize) -> Result<()> {
+    let member = &committee.members[operator];
+    let id = get_dispute_core_pid(
+        committee.committee_id(),
+        &member.keyring.take_pubkey.unwrap(),
+    );
+    let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, slot);
+    // Allow for advance, deposit and kickoff inclusion in the example fee profile.
+    let budget = (3 * get_blocks_to_wait()).max(PEGIN_CONFIRMATIONS as u32 + 20);
+    for _ in 0..budget {
+        committee.bitcoin_client.wait_for_blocks(1)?;
+        member.bitvmx.get_transaction_by_name(id, name.clone())?;
+        let response = macros::wait_for_message_blocking(&member.bitvmx, |msg| match msg {
+            OutgoingBitVMXApiMessages::TransactionInfo(pid, tx_name, _) => {
+                *pid == id && *tx_name == name
+            }
+            OutgoingBitVMXApiMessages::NotFound(pid, _) => *pid == id,
+            _ => false,
+        })?;
+        if let OutgoingBitVMXApiMessages::TransactionInfo(_, _, tx) = response {
+            if committee
+                .bitcoin_client
+                .get_raw_transaction_info(&tx.compute_txid())?
+                .is_some_and(|info| info.confirmations.unwrap_or(0) > 0)
+            {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("Timed out waiting for kickoff inclusion")
+}
+
 pub fn advance_funds(
     committee: &mut Committee,
     user_pubkey: PublicKey,
@@ -1193,7 +1238,7 @@ pub fn advance_funds(
     )?;
 
     // Register this information with the info in AdvanceFundsRegistered event from RSK contract.
-    let txid = Txid::all_zeros(); // Placeholder for the actual transaction ID of the advance funds transaction
+    let txid = advance_txid(committee, operator_id, slot_index)?;
     committee.advance_funds_registered(slot_index, &pegout_id, &selected_operator_pubkey, &txid)?;
 
     if should_wait {
@@ -1202,28 +1247,7 @@ pub fn advance_funds(
             get_blocks_to_wait() + committee.settings.long_timelock as u32 + 10,
         )?;
 
-        // Wait for the FundsAdvanced message
-        let (program_id, name, variable_type) = wait_until_msg!(&committee.members[operator_id].bitvmx, OutgoingBitVMXApiMessages::Variable(_program_id, _name, _type) =>(_program_id, _name, _type));
-        if name != FundsAdvanced::name() {
-            return Err(anyhow::anyhow!(
-                "Expected FundsAdvanced variable after advance funds, got {} from {}",
-                name,
-                program_id
-            ));
-        }
-
-        let data: FundsAdvanced = match variable_type {
-            VariableTypes::String(spv_json) => serde_json::from_str(&spv_json)?,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Expected String variable type after advance funds, got {:?}",
-                    variable_type
-                ))
-            }
-        };
-
-        info!("FundsAdvanced message received: {:?}", data);
-        committee.members[operator_id].wait_for_spv_proof(data.txid)?;
+        committee.members[operator_id].wait_for_spv_proof(txid)?;
     }
 
     info!("Advance funds complete.");
@@ -1310,13 +1334,20 @@ fn challenge(
         )?;
     }
 
-    // If funds_advanced is true, watchtowers wont even know about funds_advance
+    let txid = advance_txid(committee, operator_index, slot_index)?;
+    committee.members[operator_index].advance_funds_registered(
+        committee_id,
+        slot_index,
+        pegout_id.to_vec(),
+        &operator_pubkey,
+        &txid,
+    )?;
     if !chr.funds_advanced {
-        // Placeholder for the actual transaction ID of the advance funds transaction
-        let txid = Txid::all_zeros();
-
-        // Register this information with the info in AdvanceFundsRegistered event from RSK contract.
-        committee.advance_funds_registered(slot, &id, &pubkey, &txid)?;
+        for (index, member) in committee.members.iter().enumerate() {
+            if index != operator_index {
+                member.advance_funds_registered(committee_id, slot, id.clone(), &pubkey, &txid)?;
+            }
+        }
     }
 
     set_drp_input(

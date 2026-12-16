@@ -36,10 +36,7 @@ use key_manager::{
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, rc::Rc, thread::sleep, time::Duration};
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -89,6 +86,8 @@ pub struct BitVMX<BC: BitcoinCoordinatorApi = BitcoinCoordinator> {
     message_queue: MessageQueue,
     /// Monitor news whose reaction asked to be retried later. They are already acked in the coordinator.
     news_retry_queue: NewsRetryQueue,
+    #[cfg(feature = "union")]
+    kickoff_cursor: usize,
     coordinator_throttle: Throttle,
     bitvmx_throttle: Throttle,
     wallet: Option<Wallet>,
@@ -300,6 +299,8 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             tick_count: 0,
             message_queue,
             news_retry_queue,
+            #[cfg(feature = "union")]
+            kickoff_cursor: 0,
             coordinator_throttle,
             bitvmx_throttle,
             wallet,

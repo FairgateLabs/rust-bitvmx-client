@@ -6,6 +6,7 @@ pub mod dispute_core_claim_gate;
 pub mod dispute_transaction_tree;
 pub mod errors;
 pub mod full_penalization;
+pub(crate) mod kickoff;
 pub mod macros;
 pub mod pairwise_penalization;
 pub mod reject_pegin;

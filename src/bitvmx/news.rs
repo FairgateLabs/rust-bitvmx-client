@@ -138,6 +138,8 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         if !self.chain_synced {
             // The coordinator has ticked and caught up, so the indexer is initialized. Runs once per start.
             Self::run_state_transaction(&store, &key_store, || self.subscribe_to_new_blocks())?;
+            #[cfg(feature = "union")]
+            crate::program::protocols::union::kickoff::Hold::log_pending(&store)?;
             info!("Sync complete, starting normal operation");
             self.chain_synced = true;
             return Ok(true);
@@ -146,6 +148,10 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         // Queued retries go first. A news queued below is not due before the next call.
         let settled_retries = self.process_due_news_retries()?;
 
+        #[cfg(feature = "union")]
+        let new_block = monitor_news
+            .iter()
+            .any(|item| matches!(item.kind, NewsKind::Block(_)));
         let had_monitor_news = !monitor_news.is_empty();
         for news in monitor_news {
             self.react_to_monitor_news(news, None)?;
@@ -162,7 +168,44 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                 Ok(())
             })?;
         }
-        Ok(had_monitor_news || had_coordinator_news || settled_retries)
+        let work = had_monitor_news || had_coordinator_news || settled_retries;
+        #[cfg(feature = "union")]
+        let work = self.process_kickoffs(new_block)? || work;
+        Ok(work)
+    }
+
+    #[cfg(feature = "union")]
+    fn process_kickoffs(&mut self, new_block: bool) -> Result<bool, BitVMXError> {
+        use crate::program::protocols::union::kickoff::{pending, Hold};
+        const LIMIT: usize = 20;
+        let mut slots = pending(&self.store)?;
+        if slots.is_empty() {
+            return Ok(false);
+        }
+        let now = NewsRetryQueue::now_ms()?;
+        let offset = self.kickoff_cursor % slots.len();
+        slots.rotate_left(offset);
+        self.kickoff_cursor = offset + LIMIT;
+        let mut released = false;
+        for slot in slots.into_iter().take(LIMIT) {
+            let Some(hold) = Hold::load(&self.store, slot)? else {
+                return Err(BitVMXError::InvalidState(
+                    "Missing pending reimbursement".into(),
+                ));
+            };
+            match self.run_tx_step("reimbursement", |this| {
+                hold.clone()
+                    .poll(&this.store, &this.program_context, now, new_block)
+            })? {
+                Some(done) => released |= done,
+                None => self
+                    .run_tx_step("reimbursement retry", |this| {
+                        hold.clone().backoff(&this.store, now)
+                    })
+                    .map(|_| ())?,
+            }
+        }
+        Ok(released)
     }
 
     /// Subscribes the client to every new block. Called only after the coordinator has ticked and caught up, because
@@ -532,6 +575,57 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
             .and_then(|value| value.bool().ok())
             .unwrap_or(false)
     }
+}
+
+#[cfg(all(test, feature = "union"))]
+#[test]
+fn kickoff_rotation_and_backoff_survive_empty_batches() {
+    use crate::program::protocols::union::kickoff::{tests::fixture, Hold};
+    use crate::test_utils::TestBitVMXEnv;
+    use bitcoin_coordinator::errors::BitcoinCoordinatorError;
+    use bitvmx_transaction_monitor::errors::MonitorError;
+    let mut env = TestBitVMXEnv::new("kickoff-rotation").unwrap();
+    let node = &mut env.bitvmx;
+    let slots: Vec<_> = (0..21)
+        .map(|_| {
+            let hold = fixture();
+            hold.enqueue(&node.store).unwrap();
+            hold.slot()
+        })
+        .collect();
+    let retry = |i| Hold::load(&node.store, slots[i]).unwrap().unwrap().retry_at;
+    assert_eq!(retry(0), 0);
+    node.process_bitcoin_updates().unwrap();
+    let fail =
+        || BitcoinCoordinatorError::MonitorError(MonitorError::InvalidConfirmationTrigger(1, 2, 3));
+    node.program_context
+        .bitcoin_coordinator
+        .fail_next_get_transaction(fail());
+    node.process_bitcoin_updates().unwrap();
+    let first = Hold::load(&node.store, slots[0]).unwrap().unwrap().retry_at;
+    assert!(first > NewsRetryQueue::now_ms().unwrap());
+    assert_eq!(
+        Hold::load(&node.store, slots[20])
+            .unwrap()
+            .unwrap()
+            .retry_at,
+        0
+    );
+    node.program_context
+        .bitcoin_coordinator
+        .fail_next_get_transaction(fail());
+    node.process_bitcoin_updates().unwrap();
+    assert!(
+        Hold::load(&node.store, slots[20])
+            .unwrap()
+            .unwrap()
+            .retry_at
+            > 0
+    );
+    assert_eq!(
+        Hold::load(&node.store, slots[0]).unwrap().unwrap().retry_at,
+        first
+    );
 }
 
 #[cfg(test)]

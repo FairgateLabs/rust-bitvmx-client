@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   dispatch both transactions for that slot; either one spends the kickoff output. Re-signing the
   one-time challenge key is handled by the key manager, which returns the same signature for the same
   message.
+- Persist pending reimbursements until registration matches and the initial deposit is confirmed.
 - Dispute cores reject a prover whose pegout-ID keys differ from the ones it declared in
   the committee's other dispute cores, as they already did for slot-ID keys.
 - Dispute cores reject Winternitz keys whose message size or hash type differs from what

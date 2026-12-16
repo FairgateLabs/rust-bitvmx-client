@@ -97,7 +97,7 @@ These values are not prerequisites for building the protocol. They are written l
 
 | Scope | Name | Producer | Use in dispute core |
 | --- | --- | --- | --- |
-| Selected operator's dispute-core ID | `PEGOUT_ID_<slot>` | `AdvanceFundsProtocol` during build | Supplies the pegout ID committed by the operator when constructing the reimbursement kickoff. The Union example also has a direct setter for manual reimbursement testing. |
+| Selected operator's dispute-core ID | `PEGOUT_ID_<slot>` | `AdvanceFundsProtocol` during build | Supplies the pegout ID committed by the operator when constructing the reimbursement kickoff. The peg-out ID alone does not release a pending reimbursement. |
 | `committee_id` | `ADVANCED_FUNDS_<slot>` | Contract/event integration, represented by `AdvanceFundsRegistered` in the example | Records the registered advance-funds transaction, pegout ID, and selected operator. Dispute core compares it with the reimbursement witness. Missing data, a different operator, or a different pegout ID makes the reimbursement challengeable. |
 | `committee_id` | `OPERATOR_PENALIZED_<member>` | `FullPenalizationProtocol` | Avoids starting a new challenge against an operator already penalized and dispatches the applicable disabler instead. |
 | `committee_id` | `WATCHTOWER_PENALIZED_<member>` | `FullPenalizationProtocol` | Avoids the normal cosign path for an already-penalized watchtower and dispatches the applicable disablers instead. |
@@ -548,9 +548,9 @@ Both notifications are sent only by the selected operator because it is the sole
 | Hook | Automatic behavior |
 | --- | --- |
 | Setup completed | Signs and immediately dispatches `ADVANCE_FUNDS_TX`, then sends `funds_advanced` to L2 with its txid. No external dispatch call is required. |
-| Advance-funds transaction observed | Sends `funds_advance_spv` to L2. If `OP_INITIAL_DEPOSIT_FLAG` is false, loads the selected operator's `DisputeCoreProtocol`, dispatches its initial deposit, and sets the flag. It then dispatches `REIMBURSEMENT_KICKOFF_TX_<slot>` from the same dispute-core instance and rolls the operator change into `ADVANCE_FUNDS_INPUT` when present. |
+| Advance-funds transaction observed | Sends `funds_advance_spv` to L2. If `OP_INITIAL_DEPOSIT_FLAG` is false, loads the selected operator's `DisputeCoreProtocol`, dispatches its initial deposit, and sets the flag. It stores a pending reimbursement and rolls the operator change into `ADVANCE_FUNDS_INPUT` when present. |
 
-For the first reimbursement, the kickoff is scheduled one block after the observed advance-funds block so the newly dispatched initial deposit can precede it. If the initial-deposit flag was already set, the reimbursement kickoff is dispatched without that additional scheduled block.
+The node checks pending reimbursements on synced Bitcoin coordinator ticks, including after restart. It releases the kickoff once the local registration matches the committee, slot, operator take key, peg-out ID and payment txid, the payment retains its required confirmations and the initial deposit has confirmed. Ensure historical Bitcoin transaction lookup is available. Pending reimbursements survive restarts and have no timeout. The node refreshes the proof if the payment moves to another block while pending. Polling ends at release. Reconcile later reorganizations and outstanding work before downgrading.
 
 ## FullPenalization
 

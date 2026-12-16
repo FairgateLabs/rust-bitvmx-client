@@ -5,6 +5,10 @@ introduce breaking changes between versions.
 
 ## Unreleased
 
+### Changed
+
+- Named queries for pending reimbursement kickoffs return `NotFound` and named dispatch returns `ApiError` until release.
+
 ### Added
 
 - `comms.public_address`: optional `IP:port` returned by `GetCommInfo` instead of the listen
