@@ -222,7 +222,7 @@ The protocol is event driven. The following describes dispatch behavior without 
 | Hook | Automatic behavior |
 | --- | --- |
 | Setup completed | Only for the dispute-core instance owned by the local participant, dispatches protocol funding and the watchtower start enabler. The latter should eventually be dispatched only when a challenge needs it. |
-| Reimbursement kickoff observed | The monitored operator schedules its operator-take path after the long timelock. Other members validate the registered advance-funds data and either schedule a challenge after the short timelock or route to a disabler if the operator is already penalized. An SPV notification is also sent to the configured L2 component. |
+| Reimbursement kickoff observed | The monitored operator schedules its operator-take path after the long timelock. Other members validate the registered advance-funds data and either schedule a challenge after the short timelock or, if the operator is already penalized, schedule the lazy disabler for that slot at the kickoff height plus the short timelock (no challenge is dispatched for a penalized operator). An SPV notification is also sent to the configured L2 component. |
 | Challenge observed | The challenged operator cancels its pending operator-take dispatch and reveals the committed input. Other members schedule the input-not-revealed fallback. |
 | Input not revealed observed | Every remaining member dispatches its `CLAIM_INIT_TX` if needed and its `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` through full penalization. The challenged operator takes no action. |
 | Reveal observed | The operator schedules its operator-won path. Watchtowers cancel input-not-revealed and start the watchtower/operator challenge handshake, unless penalization state requires a disabler. A second concurrent reveal triggers the double-reveal penalization path. |
@@ -248,6 +248,18 @@ The operator dispatches `OP_COSIGN_TX` once `WT_INIT_CHALLENGE_TX` reaches `pegi
 `OP_COSIGN_TX` pays the builder's minimum relay fee (about 1 sat/vB) and ends with a speedup output for the operator's dispute key, which the operator uses to bump it; the client dispatches it with that speedup data. The speedup output is the only fee-bump path. The coordinator does not submit a transaction and its speedup transaction as a package, so `OP_COSIGN_TX` must be accepted by the mempool at its own fee: when the mempool minimum fee is above that floor, the speedup output does not help. The watchtower's dispute-core funding pays the extra `SPEEDUP_VALUE` output and the relay fee of its 31 bytes, per challengeable operator.
 
 `WT_NO_CHALLENGE_TX` pays a fixed fee of four times the fee `estimate_fee()` gives for its inputs and outputs at 1 sat/vB. It returns the rest of the challenge funds to the watchtower's dispute key and ends with a speedup output for the operator's dispute key, which the operator uses to bump it.
+
+### Kickoffs of penalized operators
+
+`OP_LAZY_DISABLER_TX_<wt>_<op>_<slot>` spends the kickoff output leaf of the member after `short_timelock` blocks, so
+it is only final once the kickoff is that deep. When a reimbursement kickoff is confirmed, the dispute core of the
+operator on every node stores its height (`REIMBURSEMENT_KICKOFF_HEIGHT_<slot>`). A node schedules the lazy disabler
+with the target height `kickoff height + short_timelock`, whichever event comes second: the kickoff news of an
+already penalized operator, or the operator-disabler directory news for a slot whose kickoff was already seen.
+`CHALLENGE_TX_<slot>` and the lazy disabler share the one-time Winternitz key `CHALLENGE_KEY_<slot>`; the key manager
+returns the same signature for the same message, so either can be built after the other. If the node dispatched the
+challenge before the operator was penalized, both transactions may be dispatched for the slot; either one spends the
+kickoff output and the other fails as spent.
 
 ## AcceptPegin
 
@@ -662,7 +674,7 @@ The transaction tags and owner-specific SPV notifications are described in
 | --- | --- |
 | Setup completed | Sends L2 the persisted Merkle root and txid-to-proof map. It does not dispatch a penalization transaction. |
 | WT stopper consumer observed | Only the owning WT dispatches its matching claim-start transaction in its own dispute core. The consumer spends the WT's input-not-revealed enabler and the corresponding `CLAIM_INIT_TX` WT stopper, preventing the operator from using that stopper to cancel the claim. Its single output holds `SPEEDUP_VALUE` and is locked to the WT's dispute key for CPFP. |
-| Operator-disabler directory observed | Stores `OPERATOR_PENALIZED_<op>`. Every participant other than the penalized operator attempts to dispatch, for every slot, the operator disabler, the path that prevents a later operator-won action, and the lazy-operator disabler. If a lazy disabler cannot be signed because its one-time witness was already used, that item is skipped without aborting the rest of the batch. |
+| Operator-disabler directory observed | Stores `OPERATOR_PENALIZED_<op>`. Every participant other than the penalized operator attempts to dispatch, for every slot, the operator disabler, the path that prevents a later operator-won action, and the lazy-operator disabler. The lazy disablers are not part of the batch: they are dispatched afterwards, only for slots whose kickoff this node has already seen confirmed, with the kickoff height plus `short_timelock` as target height; the kickoff news of the other slots dispatch theirs. A signing or dispatch error fails the step, which is retried. |
 | Watchtower-disabler directory observed | Stores `WATCHTOWER_PENALIZED_<wt>`. Every participant other than the penalized watchtower attempts to dispatch the watchtower disabler for each operator path covered by that watchtower. |
 | Other full-penalization transaction observed | Logs the notification only; no additional shared state or fan-out is triggered. |
 

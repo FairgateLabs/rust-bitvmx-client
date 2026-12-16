@@ -275,6 +275,7 @@ pub struct BitcoinCoordinatorMock {
     news: RefCell<News>,
     next_monitor_error: RefCell<Option<BitcoinCoordinatorError>>,
     next_dispatch_error: RefCell<Option<BitcoinCoordinatorError>>,
+    dispatch_error_at: RefCell<Option<(usize, BitcoinCoordinatorError)>>,
     next_transaction_error: RefCell<Option<BitcoinCoordinatorError>>,
     /// Set by `with_store`. Registrations, subscriptions and acks are then also written to this store,
     /// joining the caller's global transaction like the real coordinator, so a rolled back step leaves
@@ -303,6 +304,7 @@ impl BitcoinCoordinatorMock {
             }),
             next_monitor_error: RefCell::new(None),
             next_dispatch_error: RefCell::new(None),
+            dispatch_error_at: RefCell::new(None),
             next_transaction_error: RefCell::new(None),
             store: RefCell::new(None),
             next_ack_error: RefCell::new(None),
@@ -486,6 +488,25 @@ impl BitcoinCoordinatorMock {
         *self.next_dispatch_error.borrow_mut() = Some(error);
     }
 
+    /// Make the dispatch that comes after `dispatched` successful ones fail (once).
+    pub fn fail_dispatch_after(&self, dispatched: usize, error: BitcoinCoordinatorError) {
+        *self.dispatch_error_at.borrow_mut() = Some((dispatched, error));
+    }
+
+    fn take_dispatch_error(&self) -> Option<BitcoinCoordinatorError> {
+        if let Some(error) = self.next_dispatch_error.borrow_mut().take() {
+            return Some(error);
+        }
+        let mut staged = self.dispatch_error_at.borrow_mut();
+        match staged.take() {
+            Some((count, error)) if count == self.dispatched.borrow().len() => Some(error),
+            other => {
+                *staged = other;
+                None
+            }
+        }
+    }
+
     /// Make the next transaction query fail.
     pub fn fail_next_get_transaction(&self, error: BitcoinCoordinatorError) {
         *self.next_transaction_error.borrow_mut() = Some(error);
@@ -534,7 +555,7 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
         confirmation_trigger: Option<u32>,
         stuck_in_mempool_blocks: Option<u32>,
     ) -> Result<(), BitcoinCoordinatorError> {
-        if let Some(error) = self.next_dispatch_error.borrow_mut().take() {
+        if let Some(error) = self.take_dispatch_error() {
             return Err(error);
         }
         if let Some(store) = self.store() {
@@ -559,7 +580,7 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
         target_block_height: Option<u32>,
         confirmation_trigger: Option<u32>,
     ) -> Result<(), BitcoinCoordinatorError> {
-        if let Some(error) = self.next_dispatch_error.borrow_mut().take() {
+        if let Some(error) = self.take_dispatch_error() {
             return Err(error);
         }
         if let Some(store) = self.store() {
