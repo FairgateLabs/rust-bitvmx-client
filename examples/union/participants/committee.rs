@@ -3,7 +3,7 @@ use bitcoin::{Network, Txid};
 use bitvmx_client::program::participant::CommsAddress;
 use bitvmx_client::program::protocols::union::common::{
     estimate_fee, get_accept_pegin_pid, get_dispute_aggregated_key_pid, get_take_aggreated_key_pid,
-    get_user_take_pid,
+    get_user_take_pid, op_disabler_directory_fee, wt_disabler_directory_fee,
 };
 use bitvmx_client::program::protocols::union::types::{
     dust_value, MemberData, PacketSettings, PegInAccepted, PegOutAccepted, ACCEPT_PEGIN_TX,
@@ -412,7 +412,7 @@ impl Committee {
         // Considerate each WT disabler directory output
         return dust_value() * operator_counts * 2 as u64
             + SPEEDUP_VALUE
-            + estimate_fee(2, operator_counts as usize * 2, 1);
+            + wt_disabler_directory_fee(operator_counts as usize);
     }
 
     fn get_funding_op_disabler_directory_value(&self) -> u64 {
@@ -420,7 +420,7 @@ impl Committee {
 
         return (SPEEDUP_VALUE * members_count as u64 / 2) * PACKET_SIZE as u64
             + SPEEDUP_VALUE
-            + estimate_fee(2, PACKET_SIZE as usize + 1, 1);
+            + op_disabler_directory_fee(PACKET_SIZE as usize);
     }
 
     pub fn get_total_funds_value(&self) -> u64 {

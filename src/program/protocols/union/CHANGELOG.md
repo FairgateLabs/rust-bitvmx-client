@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- The presigned `OP_DISABLER_DIRECTORY_TX` and `WT_DISABLER_DIRECTORY_TX` fee estimates now use a taproot-aware size model (taproot key-path inputs and taproot outputs) instead of the P2WPKH-shaped `estimate_fee()`. The old estimate undercounted these taproot-heavy transactions, so for larger committees and packet sizes their fee fell below 1 sat/vB. The funding amounts of the `OP_INITIAL_DEPOSIT_TX` and `WT_START_ENABLER_TX` directory outputs change, and so do their transaction ids, so dispute cores must be set up again. New helpers: `estimate_taproot_keypath_vsize`, `estimate_taproot_keypath_fee`, `op_disabler_directory_fee`, `wt_disabler_directory_fee`, `op_disabler_directory_funding` and `wt_disabler_directory_funding`.
 - Lazy disablers (`OP_LAZY_DISABLER_TX`) are dispatched with the confirmed kickoff height plus
   `short_timelock` as their target height, in both event orders: when the kickoff is confirmed after
   the operator was penalized, and when the operator is penalized after the kickoff (only for kickoffs
