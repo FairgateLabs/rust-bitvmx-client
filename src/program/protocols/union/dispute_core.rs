@@ -42,6 +42,7 @@ use crate::{
 };
 use bitcoin::{Amount, PublicKey, ScriptBuf, Transaction, Txid, Witness};
 use bitcoin_coordinator::{MonitorTarget, TransactionStatus};
+use bitcoin_script::script;
 use bitcoin_scriptexec::scriptint_vec;
 use core::result::Result::Ok;
 use key_manager::winternitz::{message_bytes_length, WinternitzPublicKey, WinternitzType};
@@ -489,6 +490,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
         let dispute_core_data = self.dispute_core_data(context)?;
 
         validate_member_count(committee.members.len())?;
+        validate_input_not_revealed_timelock(committee.settings.input_not_revealed_timelock)?;
 
         self.set_requested_confirmations(context, committee.settings.pegin_confirmations)?;
         self.validate_keys(&keys, context, dispute_core_data.committee_id)?;
@@ -844,6 +846,37 @@ fn last_output_speedup(tx: &Transaction, op_dispute_key: &PublicKey) -> Utxo {
         SPEEDUP_VALUE,
         op_dispute_key,
     )
+}
+
+/// Relative lock (blocks) on the REVEAL_INPUT_TX input spending CHALLENGE_TX output 0. The operator
+/// can reveal only once the challenge is confirmed, so it cannot pin the challenge in the mempool
+/// with its own descendants.
+const REVEAL_INPUT_RELATIVE_LOCK: u16 = 1;
+
+/// `<REVEAL_INPUT_RELATIVE_LOCK> OP_CSV OP_DROP`, appended to the reveal leaf.
+fn reveal_relative_lock_script() -> ScriptBuf {
+    script!({ REVEAL_INPUT_RELATIVE_LOCK as u32 } OP_CSV OP_DROP).compile()
+}
+
+/// The not-revealed path must stay later than the reveal path's own relative lock.
+fn validate_input_not_revealed_timelock(timelock: u16) -> Result<(), BitVMXError> {
+    if timelock <= REVEAL_INPUT_RELATIVE_LOCK {
+        return Err(BitVMXError::InvalidParameter(format!(
+            "input_not_revealed_timelock must be greater than {REVEAL_INPUT_RELATIVE_LOCK}, got {timelock}"
+        )));
+    }
+    Ok(())
+}
+
+/// Output index in CHALLENGE_TX of a watchtower's speedup output. The operator has no such
+/// output, so members after it shift down by one; asking for the operator's is an error.
+fn challenge_speedup_vout(my_idx: usize, operator_index: usize) -> Result<u32, BitVMXError> {
+    if my_idx == operator_index {
+        return Err(BitVMXError::InvalidParameter(
+            "The operator has no CHALLENGE_TX speedup output".to_string(),
+        ));
+    }
+    Ok(1 + my_idx as u32 - (my_idx > operator_index) as u32)
 }
 
 impl DisputeCoreProtocol {
@@ -1636,7 +1669,7 @@ impl DisputeCoreProtocol {
             &vec![(key_name, slot_id_key)],
             self.get_sign_mode(dispute_core_data.member_index),
             false,
-            None,
+            Some(vec![reveal_relative_lock_script()]),
         )?;
 
         let not_reveal_script = protocol_builder::scripts::timelock(
@@ -1656,7 +1689,7 @@ impl DisputeCoreProtocol {
             .into(),
             &reveal_input,
             InputSpec::Auto(SighashType::taproot_all(), SpendMode::ScriptsOnly),
-            None,
+            Some(REVEAL_INPUT_RELATIVE_LOCK),
             None,
         )?;
 
@@ -1782,10 +1815,14 @@ impl DisputeCoreProtocol {
         )?;
 
         for i in 0..keys.len() {
-            // Challenge outputs are CPFP speedups.
-            let speedup_output =
-                OutputType::segwit_key(AmountType::Auto, keys[i].get_public(SPEEDUP_KEY)?)?;
-            protocol.add_transaction_output(&challenge, &speedup_output)?;
+            // Challenge outputs are CPFP speedups for the watchtowers. The operator gets none: it
+            // has no reason to accelerate its own challenge, and an output it could spend before
+            // the challenge confirms would let it pin the transaction with its own descendants.
+            if i != operator_index {
+                let speedup_output =
+                    OutputType::segwit_key(AmountType::Auto, keys[i].get_public(SPEEDUP_KEY)?)?;
+                protocol.add_transaction_output(&challenge, &speedup_output)?;
+            }
 
             // These outputs enable each member's WT_STOPPER_CONSUMER_TX, so lock them
             // with the member dispute keys.
@@ -1928,15 +1965,23 @@ impl DisputeCoreProtocol {
         let tx = protocol.transaction_to_send(&name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {} tx", name);
 
-        // Speedup data
-        let speedup_utxo = Utxo::new(
-            tx.compute_txid(),
-            1 + self.ctx.my_idx as u32,
-            SPEEDUP_VALUE,
-            &self.my_speedup_key(context)?,
-        );
+        // Speedup data. The operator has no CHALLENGE speedup output, so it dispatches without it.
+        let operator_index = self.dispute_core_data(context)?.member_index;
+        let speedup_data: Option<SpeedupData> = if self.ctx.my_idx == operator_index {
+            None
+        } else {
+            Some(
+                Utxo::new(
+                    tx.compute_txid(),
+                    challenge_speedup_vout(self.ctx.my_idx, operator_index)?,
+                    SPEEDUP_VALUE,
+                    &self.my_speedup_key(context)?,
+                )
+                .into(),
+            )
+        };
 
-        Ok((tx, Some(speedup_utxo.into())))
+        Ok((tx, speedup_data))
     }
 
     fn wt_init_challenge_tx<BC: BitcoinCoordinatorApi>(
@@ -7404,6 +7449,167 @@ mod tests {
         .unwrap();
         while exec.exec_next().is_ok() {}
         exec.result().unwrap().success
+    }
+
+    #[test]
+    fn challenge_has_no_speedup_output_for_the_operator() {
+        let fixture = deposit_fixture();
+        let committee = &fixture.committee;
+        let operator_index = 0;
+        let p2wpkh = |key: &PublicKey| ScriptBuf::new_p2wpkh(&key.wpubkey_hash().unwrap());
+        let speedup_script =
+            |member: usize| p2wpkh(fixture.keys[member].get_public(SPEEDUP_KEY).unwrap());
+
+        for slot in 0..DEPOSIT_SLOTS {
+            let challenge = fixture
+                .protocol
+                .transaction_by_name(&indexed_name(CHALLENGE_TX, slot))
+                .unwrap();
+            // vout 0 (reveal / not reveal) plus one speedup output per watchtower
+            assert_eq!(challenge.output.len(), 1 + committee.members.len() - 1);
+            assert!(challenge
+                .output
+                .iter()
+                .all(|o| o.script_pubkey != speedup_script(operator_index)));
+
+            // Each watchtower's getter vout points at its own key
+            for member in (0..committee.members.len()).filter(|m| *m != operator_index) {
+                let vout = challenge_speedup_vout(member, operator_index).unwrap() as usize;
+                assert_eq!(challenge.output[vout].script_pubkey, speedup_script(member));
+                assert_eq!(challenge.output[vout].value.to_sat(), SPEEDUP_VALUE);
+            }
+        }
+    }
+
+    #[test]
+    fn challenge_speedup_vout_skips_the_operator() {
+        // Operator in the middle: members before it keep their vout, members after shift down
+        assert_eq!(challenge_speedup_vout(0, 2).unwrap(), 1);
+        assert_eq!(challenge_speedup_vout(1, 2).unwrap(), 2);
+        assert_eq!(challenge_speedup_vout(3, 2).unwrap(), 3);
+        assert_eq!(challenge_speedup_vout(1, 0).unwrap(), 1);
+        assert_eq!(challenge_speedup_vout(2, 0).unwrap(), 2);
+        // The operator has no such output and is never mapped to another member's
+        assert!(challenge_speedup_vout(2, 2).is_err());
+    }
+
+    #[test]
+    fn reveal_input_waits_for_the_confirmed_challenge() {
+        let fixture = deposit_fixture();
+        let committee = &fixture.committee;
+        let owner = fixture.handler(0);
+        let secp = Secp256k1::new();
+
+        for slot in 0..DEPOSIT_SLOTS {
+            let slot_key = fixture.keys[0]
+                .get_winternitz(&indexed_name(SLOT_ID_KEY, slot))
+                .unwrap();
+            let reveal = |extra: Option<Vec<ScriptBuf>>| {
+                protocol_builder::scripts::verify_winternitz_signatures_aux(
+                    &committee.members[0].dispute_key,
+                    &vec![(indexed_name(SLOT_ID_KEY, slot), slot_key)],
+                    owner.get_sign_mode(0),
+                    false,
+                    extra,
+                )
+                .unwrap()
+            };
+            let not_reveal = protocol_builder::scripts::timelock(
+                committee.settings.input_not_revealed_timelock,
+                &committee.dispute_aggregated_key,
+                SignMode::Aggregate,
+            );
+            let output_for = |reveal: ProtocolScript| {
+                let info = protocol_builder::scripts::build_taproot_spend_info(
+                    &secp,
+                    &XOnlyPublicKey::from(committee.dispute_aggregated_key),
+                    &[reveal, not_reveal.clone()],
+                )
+                .unwrap();
+                ScriptBuf::new_p2tr_tweaked(info.output_key())
+            };
+
+            let challenge = fixture
+                .protocol
+                .transaction_by_name(&indexed_name(CHALLENGE_TX, slot))
+                .unwrap();
+            // The reveal leaf carries `1 OP_CSV OP_DROP`, and the output is not the old one
+            assert_eq!(
+                challenge.output[0].script_pubkey,
+                output_for(reveal(Some(vec![reveal_relative_lock_script()])))
+            );
+            assert_ne!(challenge.output[0].script_pubkey, output_for(reveal(None)));
+
+            // REVEAL_INPUT_TX spends it with a one block relative lock
+            let reveal_tx = fixture
+                .protocol
+                .transaction_by_name(&indexed_name(REVEAL_INPUT_TX, slot))
+                .unwrap();
+            let input = reveal_tx
+                .input
+                .iter()
+                .find(|i| i.previous_output.txid == challenge.compute_txid())
+                .unwrap();
+            assert_eq!(input.previous_output.vout, 0);
+            assert_eq!(input.sequence, Sequence::from_height(1));
+        }
+    }
+
+    #[test]
+    fn reveal_relative_lock_script_checks_the_input_sequence() {
+        use bitcoin_scriptexec::{Exec, ExecCtx, Options, TxTemplate};
+        let run = |sequence: Sequence| {
+            let tx = Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![bitcoin::TxIn {
+                    previous_output: bitcoin::OutPoint::null(),
+                    script_sig: ScriptBuf::new(),
+                    sequence,
+                    witness: Witness::new(),
+                }],
+                output: vec![],
+            };
+            let mut script = reveal_relative_lock_script().into_bytes();
+            script.push(0x51); // OP_PUSHNUM_1, as the reveal leaf ends
+            let script = ScriptBuf::from_bytes(script);
+            let leaf_hash = bitcoin::taproot::TapLeafHash::from_script(
+                &script,
+                bitcoin::taproot::LeafVersion::TapScript,
+            );
+            let mut exec = Exec::new(
+                ExecCtx::Tapscript,
+                Options::default(),
+                TxTemplate {
+                    tx,
+                    prevouts: vec![bitcoin::TxOut {
+                        value: bitcoin::Amount::from_sat(1_000),
+                        script_pubkey: ScriptBuf::new(),
+                    }],
+                    input_idx: 0,
+                    taproot_annex_scriptleaf: Some((leaf_hash, None)),
+                },
+                script,
+                vec![],
+            )
+            .unwrap();
+            while exec.exec_next().is_ok() {}
+            exec.result().map(|r| r.success).unwrap_or(false)
+        };
+        assert!(!run(Sequence::MAX));
+        assert!(!run(Sequence::from_height(0)));
+        assert!(run(Sequence::from_height(1)));
+    }
+
+    #[test]
+    fn input_not_revealed_timelock_must_exceed_the_reveal_lock() {
+        assert!(validate_input_not_revealed_timelock(0).is_err());
+        assert!(validate_input_not_revealed_timelock(1).is_err());
+        assert!(validate_input_not_revealed_timelock(2).is_ok());
+        assert!(validate_input_not_revealed_timelock(
+            PacketSettings::default().input_not_revealed_timelock
+        )
+        .is_ok());
     }
 
     #[test]

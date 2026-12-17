@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- `CHALLENGE_TX_<slot>` no longer has a speedup output for the operator that owns the dispute core; the watchtowers' speedup outputs shift down by one after the operator's position (`challenge_speedup_vout`). The operator dispatches nothing from it, so it needs no such output, and an output the operator could spend before the challenge confirms would let it hold the challenge back with its own descendants.
+- The reveal leaf of `CHALLENGE_TX_<slot>` output 0 now also requires a one-block relative lock (`1 OP_CSV OP_DROP`), and `REVEAL_INPUT_TX_<slot>` spends it with that lock, so it can only enter the mempool once the challenge is confirmed. The setup now rejects an `input_not_revealed_timelock` of 1 or less. Both changes alter the presigned graphs, txids and sighashes of new dispute cores, so all committee members must upgrade together; dispute cores already set up keep their old graph. This is a partial mitigation; the challenge route through `START_CH` and other items are tracked separately.
 - `WT_NO_CHALLENGE_TX_<wt>_<op>` now pays a fixed fee of 4x the `estimate_fee()` estimate for its inputs and outputs (1,000 sat). It returns the rest to the watchtower's dispute key and ends with a `SPEEDUP_VALUE` output to the operator's dispute key, which is used to bump it. This replaces the zero-value `OP_RETURN` output and changes the transaction id, so dispute cores must be set up again.
 
 ### Documentation
