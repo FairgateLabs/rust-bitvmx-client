@@ -130,14 +130,15 @@ This table shows the mapping between request messages and their expected respons
 | `GetProtocolVisualization(uuid)` | `ProtocolVisualization(uuid, visualization)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Get protocol visualization; returns `NotFound` when the program is absent and `ApiError` for non-fatal visualization failures |
 | `DiscardDispatcherJob(uuid, job_id, reason)` | `JobDiscarded(uuid, job_id)` or `ApiError(uuid, error)` | The configured L2 operator stops automatic retries for an unresolved runtime Garbler/Emulator job. Repeated discard is idempotent; setup and ZKP jobs cannot be discarded through this operation. |
 
+
 #### Transaction Management
 
 | Request Message | Expected Response Message | Notes |
 |---|---|---|
 | `GetTransaction(uuid, txid)` | `Transaction(uuid, transaction_status, name)` | Get transaction details |
-| `GetTransactionInfoByName(uuid, name)` | `TransactionInfo(uuid, name, transaction)` | Get transaction by name |
+| `GetTransactionInfoByName(uuid, name)` | `TransactionInfo(uuid, name, transaction)` | Get transaction by name. A pending reimbursement kickoff returns `NotFound`. |
 | `DispatchTransaction(uuid, transaction, confirmation_threshold, stuck_in_mempool_blocks)` | `Transaction(uuid, transaction_status, name)` or `ApiError(uuid, error)` | Dispatch a transaction; returns `ApiError` for an invalid confirmation threshold |
-| `DispatchTransactionName(uuid, name)` | `Transaction(uuid, transaction_status, name)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Dispatch transaction by name; returns `NotFound` when the program is absent and `ApiError` for an invalid or missing transaction name |
+| `DispatchTransactionName(uuid, name)` | `Transaction(uuid, transaction_status, name)`, `NotFound(uuid, error)`, or `ApiError(uuid, error)` | Dispatch transaction by name; returns `NotFound` when the program is absent and `ApiError` for an invalid or missing transaction name or a pending reimbursement kickoff |
 | `GetSPVProof(uuid, txid)` | `SPVProof(txid, spv_proof)` | Get SPV proof for transaction |
 
 #### Subscriptions
@@ -241,6 +242,7 @@ A `Request`-scoped report is delivered to whoever issued that request, not to L2
 | `InsufficientFunds { available, required }` | A funding UTXO could not cover a speedup fee. |
 | `FundingNotAvailable` | No funding UTXO is available at all. |
 | `InvalidFundingUtxo { amount, min_required }` | A funding UTXO was provided but is unusable. |
+| `UndecodableWitness { txid }` | A confirmed transaction that the program has to answer carries a witness the client cannot decode, so the program cannot answer it. Program-scoped. |
 
 `detail` is optional free text for logs and operators; never match on it.
 

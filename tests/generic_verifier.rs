@@ -190,7 +190,7 @@ pub fn test_all_aux(
 
     // Set the const input with the elf id of the risc0 verifier function
     let const_input = VariableTypes::Input(
-        hex::decode("311021d9b7a1a876e7fa25caabaa0ebc9c944782d530521059113caefa0b81d1").unwrap(),
+        hex::decode("18950ec7d14fbd3d37f37ee75fc1df78558010d32efbf7a3f7e863cce00bb771").unwrap(),
     )
     .set_msg(prog_id, &program_input(1, None))?;
     let _ = send_all(&pair_0_1_channels, &const_input);
@@ -233,7 +233,7 @@ pub fn test_all_aux(
     helper.wait_tx_name(1, program::protocols::dispute::START_CH)?;
 
     // Proover set the groth16 proof as input
-    let proof = "bb95aed6bc21f863c163de106478ccd0cfb4d5ac8867babcad8d9a1c628c2085f2e8d8e72d80f6c5af2368fd771b91de1cd7599db1f4aa86cbf7a71c3eb8a20181dfa283ea17881478abf468135bb88f234d19a93468524661a60889a3c409027e46211e6c5ec8c4e3eb3b17ccaa12db5123a116f9e1bcf1358c078141a71fad";
+    let proof = "95cfdd232b91f19d503f5fbfed38fe37f168078a48e9ddff6a9f09678d8533052dca75754e3fe355a03fe3c641ba5635af4187818743703d246f1abe597f7b19ea2c5249a6cd8e88ef4bcf3ba580f6bb6270458d2a8f8c05c77926ac7b6d04ac652b5a03ad8645dbf54900b64d1203e638c4d9fb169c03e807d25e757f9cf326";
     helper.set_input_and_send(hex::decode(proof).unwrap(), 2, 0, prog_id)?;
 
     let role = match force_winner {

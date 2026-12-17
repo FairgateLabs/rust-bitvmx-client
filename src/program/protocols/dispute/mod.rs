@@ -15,7 +15,7 @@ use bitcoin_script_riscv::riscv::{
         is_lower_than, var_to_decisions_in_altstack, verify_challenge_step, StackTables,
     },
 };
-use bitcoin_script_stack::stack::StackTracker;
+use bitcoin_script_stack::stack::{StackTracker, StackVariable};
 use emulator::{
     constants::REGISTERS_BASE_ADDRESS, decision::nary_search::NArySearchType,
     loader::program_definition::ProgramDefinition,
@@ -40,7 +40,7 @@ use crate::{
     bitvmx::Context,
     errors::BitVMXError,
     program::{
-        participant::{ParticipantKeyDeclaration, ParticipantKeys, ParticipantRole, PublicKeyType},
+        participant::{ParticipantKeyDeclaration, ParticipantKeys, ParticipantRole},
         protocols::{
             claim::ClaimGate,
             dispute::{
@@ -77,7 +77,27 @@ pub const CHALLENGE_READ: &str = "CHALLENGE_READ"; // For the second N-ary searc
 pub const TIMELOCK_BLOCKS_KEY: &str = "TIMELOCK_BLOCKS";
 pub const VERIFIER_FINAL: &str = "VERIFIER_FINAL";
 
-pub(super) fn build_trace_vars(rounds: u8) -> Vec<(String, usize)> {
+/// Joins the low nibbles of the verifier's selections `{prefix}1` ..= `{prefix}{rounds}` into
+/// one variable of `rounds` nibbles. Each selection is signed as a byte but only its low nibble
+/// is used, so the high nibble must be zero (SCR-007 item 7, as SCR-004 does for the micro).
+pub fn join_selection_bits(
+    stack: &mut StackTracker,
+    stackvars: &HashMap<String, StackVariable>,
+    prefix: &str,
+    rounds: u8,
+    name: &str,
+) -> StackVariable {
+    for i in 1..rounds + 1 {
+        let var = stackvars[&format!("{prefix}{i}")];
+        let high = stack.move_var_sub_n(var, 0);
+        let zero = stack.number(0);
+        stack.equals(high, true, zero, true);
+        stack.move_var_sub_n(var, 0);
+    }
+    stack.join_in_stack(rounds as u32, None, Some(name))
+}
+
+pub fn build_trace_vars(rounds: u8) -> Vec<(String, usize)> {
     let mut vars = vec![
         ("prover_write_address".to_string(), 4),
         ("prover_write_value".to_string(), 4),
@@ -256,7 +276,6 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         program_context: &mut ProgramContext<BC>,
     ) -> Result<ParticipantKeyDeclaration, BitVMXError> {
         let program_def = self.get_program_definition(&program_context)?.0;
-        let nary_def = program_def.nary_def();
 
         let aggregated_1 = program_context
             .key_manager
@@ -275,13 +294,11 @@ impl ProtocolHandler for DisputeResolutionProtocol {
             ("speedup".to_string(), speedup.into()),
         ];
 
-        for required_input in
-            get_required_keys(&self.ctx.id, &program_def, program_context, &self.role())?
-        {
+        for (name, size) in self.winternitz_keys(&self.role(), &program_def, program_context)? {
             let key = program_context
                 .key_manager
-                .next_winternitz(4, WinternitzType::HASH160)?;
-            keys.push((required_input, key.into()));
+                .next_winternitz(size, WinternitzType::HASH160)?;
+            keys.push((name, key.into()));
         }
 
         if self.role() == ParticipantRole::Prover {
@@ -293,93 +310,6 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                     ("prover_continue2", 0u8).into(),
                 ],
             )?;
-        }
-
-        if self.role() == ParticipantRole::Prover {
-            let trace_vars = build_trace_vars(nary_def.total_rounds());
-            let translation_keys = build_translation_keys_2nd_nary(nary_def.total_rounds());
-
-            let last_step = program_context
-                .key_manager
-                .next_winternitz(8, WinternitzType::HASH160)?;
-            keys.push(("prover_last_step".to_string(), last_step.into()));
-
-            let last_hash = program_context
-                .key_manager
-                .next_winternitz(20, WinternitzType::HASH160)?;
-            keys.push(("prover_last_hash".to_string(), last_hash.into()));
-
-            for (name, size) in &trace_vars {
-                if name.starts_with("prover") {
-                    let key = program_context
-                        .key_manager
-                        .next_winternitz(*size, WinternitzType::HASH160)?;
-                    keys.push((name.to_string(), key.into()));
-                }
-            }
-            for (name, size) in &translation_keys {
-                if name.starts_with("prover") {
-                    let key = program_context
-                        .key_manager
-                        .next_winternitz(*size, WinternitzType::HASH160)?;
-                    keys.push((name.to_string(), key.into()));
-                }
-            }
-        }
-
-        if self.role() == ParticipantRole::Verifier {
-            keys.push((
-                "verifier_last_step_tk".to_string(),
-                program_context
-                    .key_manager
-                    .next_winternitz(8, WinternitzType::HASH160)?
-                    .into(),
-            ));
-
-            let ver_keys = get_verifier_keys()?
-                .iter()
-                .map(|(name, size)| {
-                    let key = program_context
-                        .key_manager
-                        .next_winternitz(*size, WinternitzType::HASH160)?;
-                    Ok::<_, BitVMXError>((name.to_string(), PublicKeyType::Winternitz(key)))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            keys.extend_from_slice(&ver_keys);
-        }
-
-        //generate keys for the nary search
-        let nary_def = program_def.nary_def();
-        info!("Nary def: {:?}", nary_def);
-        for i in 1..nary_def.total_rounds() + 1 {
-            if self.role() == ParticipantRole::Prover {
-                let hashes = nary_def.hashes_for_round(i);
-                for h in 1..hashes + 1 {
-                    let key = program_context
-                        .key_manager
-                        .next_winternitz(20, WinternitzType::HASH160)?;
-                    let key2 = program_context
-                        .key_manager
-                        .next_winternitz(20, WinternitzType::HASH160)?;
-                    keys.push((format!("prover_hash_{}_{}", i, h), key.into()));
-                    keys.push((format!("prover_hash2_{}_{}", i, h), key2.into()));
-                    // for the second n-ary search
-                }
-            } else {
-                let _bits = nary_def.bits_for_round(i);
-                let key = program_context
-                    .key_manager
-                    .next_winternitz(1, WinternitzType::HASH160)?;
-                keys.push((format!("verifier_selection_bits_{}", i), key.into()));
-                if i > 1 {
-                    // verifier_selection_bits2_1 is generated as part of READ_VALUE_NARY_SEARCH_CHALLENGE
-                    let key2 = program_context
-                        .key_manager
-                        .next_winternitz(1, WinternitzType::HASH160)?;
-                    keys.push((format!("verifier_selection_bits2_{}", i), key2.into()));
-                }
-                // for the second n-ary search
-            }
         }
 
         ParticipantKeyDeclaration::new(keys, vec!["aggregated_1".to_string()])
@@ -418,8 +348,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        tx_news::handle_tx_news(&self, tx_id, vout, tx_status, program_context)?;
-        Ok(ResultDisposition::Success)
+        tx_news::handle_tx_news(&self, tx_id, vout, tx_status, program_context)
     }
 
     fn build<BC: BitcoinCoordinatorApi>(
@@ -461,6 +390,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
             (prover_speedup_pub, verifier_speedup_pub, SignMode::Single);
 
         let program_def = self.get_program_definition(context)?;
+        self.validate_winternitz_keys(&keys, &program_def.0, context)?;
         let nary_def = program_def.0.nary_def();
 
         let mut protocol = self.load_or_create_protocol();
@@ -949,10 +879,12 @@ impl ProtocolHandler for DisputeResolutionProtocol {
 
         // Last transaction of the protocol, so the remaining amount would be burned as fee.
         // Send it to the verifier, who is the party that reaches this transaction.
-        protocol.add_transaction_output(
+        //TODO: We should recover but the TO needs to burn a little more fees that the original tx,
+        // otherwise it could remain in the mempool without being mined but blocking the TO tx
+        /*protocol.add_transaction_output(
             VERIFIER_FINAL,
             &OutputType::segwit_key(AmountType::Recover, verifier_speedup_pub)?,
-        )?;
+        )?;*/
 
         claim_verifier.add_claimer_win_connection(&mut protocol, VERIFIER_FINAL)?;
         // Sizes every connector output marked Auto by walking the graph backwards. The funding output stays fixed.
@@ -988,6 +920,79 @@ impl WithClaimGateConfig for DisputeResolutionProtocol {
 impl DisputeResolutionProtocol {
     pub fn new(context: ProtocolContext) -> Self {
         Self { ctx: context }
+    }
+
+    /// Winternitz keys, and their sizes in bytes, that the participant with `role` declares.
+    fn winternitz_keys<BC: BitcoinCoordinatorApi>(
+        &self,
+        role: &ParticipantRole,
+        program_def: &ProgramDefinition,
+        context: &ProgramContext<BC>,
+    ) -> Result<Vec<(String, usize)>, BitVMXError> {
+        let nary_def = program_def.nary_def();
+        let rounds = nary_def.total_rounds();
+        let mut keys: Vec<(String, usize)> =
+            get_required_keys(&self.ctx.id, program_def, context, role)?
+                .into_iter()
+                .map(|name| (name, 4))
+                .collect();
+
+        if role.is_prover() {
+            keys.push(("prover_last_step".to_string(), 8));
+            keys.push(("prover_last_hash".to_string(), 20));
+            keys.extend(
+                build_trace_vars(rounds)
+                    .into_iter()
+                    .chain(build_translation_keys_2nd_nary(rounds))
+                    .filter(|(name, _)| name.starts_with("prover")),
+            );
+            for i in 1..rounds + 1 {
+                for h in 1..nary_def.hashes_for_round(i) + 1 {
+                    keys.push((format!("prover_hash_{}_{}", i, h), 20));
+                    // for the second n-ary search
+                    keys.push((format!("prover_hash2_{}_{}", i, h), 20));
+                }
+            }
+        } else {
+            keys.push(("verifier_last_step_tk".to_string(), 8));
+            keys.extend(get_verifier_keys()?);
+            for i in 1..rounds + 1 {
+                keys.push((format!("verifier_selection_bits_{}", i), 1));
+                if i > 1 {
+                    // verifier_selection_bits2_1 is generated as part of READ_VALUE_NARY_SEARCH_CHALLENGE
+                    keys.push((format!("verifier_selection_bits2_{}", i), 1));
+                }
+            }
+        }
+
+        Ok(keys)
+    }
+
+    /// Checks that every Winternitz key of the prover (0) and the verifier (1) has the size its
+    /// name implies.
+    fn validate_winternitz_keys<BC: BitcoinCoordinatorApi>(
+        &self,
+        keys: &[ParticipantKeys],
+        program_def: &ProgramDefinition,
+        context: &ProgramContext<BC>,
+    ) -> Result<(), BitVMXError> {
+        for (participant, role) in [ParticipantRole::Prover, ParticipantRole::Verifier]
+            .iter()
+            .enumerate()
+        {
+            for (name, size) in self.winternitz_keys(role, program_def, context)? {
+                keys[participant]
+                    .get_winternitz(&name)?
+                    .validate_for(size, WinternitzType::HASH160)
+                    .map_err(|error| {
+                        BitVMXError::DisputeResolutionProtocolSetup(format!(
+                            "Winternitz key {} of participant {}: {}",
+                            name, participant, error
+                        ))
+                    })?;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_tx_with_speedup_data<BC: BitcoinCoordinatorApi>(
@@ -1106,7 +1111,7 @@ impl DisputeResolutionProtocol {
         stack.get_script()
     }
 
-    fn get_reverse_and_strip_scripts(
+    pub fn get_reverse_and_strip_scripts(
         vars: &Vec<(String, usize)>,
         program_definitions: &ProgramDefinition,
         nary_search_type: NArySearchType,
@@ -1130,25 +1135,34 @@ impl DisputeResolutionProtocol {
                 stack.drop(prover_continue);
                 let step_n = stack.move_var(stackvars["prover_step_number"]);
                 stack.drop(step_n);
-                let stripped = stack.move_var_sub_n(stackvars["prover_write_micro"], 0);
-                stack.drop(stripped);
-                let stripped = stack.move_var_sub_n(stackvars["prover_read_pc_micro"], 0);
-                stack.drop(stripped);
+                // SCR-004: the micro is signed as a byte but the instruction scripts use one
+                // nibble. The step hash covers the whole byte, so the high nibble must be zero.
+                for micro in ["prover_write_micro", "prover_read_pc_micro"] {
+                    let high = stack.move_var_sub_n(stackvars[micro], 0);
+                    let zero = stack.number(0);
+                    stack.equals(high, true, zero, true);
+                }
+                // EMU-003: nothing is ever written at step 0 (the initial state), and the
+                // emulator reports unused reads with LAST_STEP_INIT, so a read last_step of 0
+                // is always a lie. No challenge leaf can prove it, so reject it here: every
+                // EXECUTE leaf shares this script, and the trace can't be published with it.
                 let last_step_1 = stack.move_var(stackvars["prover_read_1_last_step"]);
-                stack.drop(last_step_1);
+                let zero = stack.number_u64(0);
+                stack.equality(last_step_1, true, zero, true, false, true);
                 let last_step_2 = stack.move_var(stackvars["prover_read_2_last_step"]);
-                stack.drop(last_step_2);
+                let zero = stack.number_u64(0);
+                stack.equality(last_step_2, true, zero, true, false, true);
                 let step_hash = stack.move_var(stackvars["prover_step_hash_tk"]);
                 stack.drop(step_hash);
                 let next_hash = stack.move_var(stackvars["prover_next_hash_tk"]);
                 stack.drop(next_hash);
-                for i in 1..rounds + 1 {
-                    let selection_bits_0 = stack
-                        .move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                    stack.drop(selection_bits_0);
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                }
-                let selection = stack.join_in_stack(rounds as u32, None, Some("selection_bits"));
+                let selection = join_selection_bits(
+                    &mut stack,
+                    &stackvars,
+                    "verifier_selection_bits_",
+                    rounds,
+                    "selection_bits",
+                );
                 verify_challenge_step(
                     &mut stack,
                     stackvars["prover_conflict_step_tk"],
@@ -1165,13 +1179,13 @@ impl DisputeResolutionProtocol {
                 stack.drop(step_hash);
                 let next_hash = stack.move_var(stackvars["prover_next_hash_tk2"]);
                 stack.drop(next_hash);
-                for i in 1..rounds + 1 {
-                    let selection_bits_0 = stack
-                        .move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-                    stack.drop(selection_bits_0);
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-                }
-                let selection = stack.join_in_stack(rounds as u32, None, Some("selection_bits"));
+                let selection = join_selection_bits(
+                    &mut stack,
+                    &stackvars,
+                    "verifier_selection_bits2_",
+                    rounds,
+                    "selection_bits",
+                );
                 // stack.drop(selection);
                 verify_challenge_step(
                     &mut stack,
@@ -1235,13 +1249,13 @@ impl DisputeResolutionProtocol {
         if nary_search_type == NArySearchType::ConflictStep {
             let tables = &StackTables::new(&mut stack, false, false, 0b111, 0b111, 0);
 
-            for i in 1..rounds + 1 {
-                let selection_bits_0 =
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                stack.drop(selection_bits_0);
-                stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-            }
-            let selection = stack.join_in_stack(rounds as u32, None, Some("selection_bits"));
+            let selection = join_selection_bits(
+                &mut stack,
+                &stackvars,
+                "verifier_selection_bits_",
+                rounds,
+                "selection_bits",
+            );
 
             // Convert the last step to the same format as the selection bits to be able to compare them.
             var_to_decisions_in_altstack(
@@ -1263,25 +1277,20 @@ impl DisputeResolutionProtocol {
             stack.op_verify(); // verify(last_step <= selection)
             tables.drop(&mut stack);
         } else {
-            for i in 1..rounds + 1 {
-                let selection_bits_0 =
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-                stack.drop(selection_bits_0);
-                stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits_{}", i)], 0);
-            }
-
-            let selection_first_nary =
-                stack.join_in_stack(rounds as u32, None, Some("selection_bits_1"));
-
-            for i in 1..rounds + 1 {
-                let selection_bits_0 =
-                    stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-                stack.drop(selection_bits_0);
-                stack.move_var_sub_n(stackvars[&format!("verifier_selection_bits2_{}", i)], 0);
-            }
-
-            let selection_second_nary =
-                stack.join_in_stack(rounds as u32, None, Some("selection_bits_2"));
+            let selection_first_nary = join_selection_bits(
+                &mut stack,
+                &stackvars,
+                "verifier_selection_bits_",
+                rounds,
+                "selection_bits_1",
+            );
+            let selection_second_nary = join_selection_bits(
+                &mut stack,
+                &stackvars,
+                "verifier_selection_bits2_",
+                rounds,
+                "selection_bits_2",
+            );
             // The prover can challenge only if the selected step in the second nary search is greater than the one in the first nary search.
             // Note that this time the prover can't challenge if the selected step is the same in both searches, the verifier has to challenge
             // if in the second nary search the prover changed the hash of the selected step in the first nary search.
@@ -1490,5 +1499,89 @@ impl DisputeResolutionProtocol {
         stack.equals(verifier_last_step, true, prover_last_step, true);
 
         stack.get_script()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::participant::PublicKeyType;
+    use crate::test_utils::{TestProgramContextEnv, TestStorageDir};
+    use crate::types::PROGRAM_TYPE_DRP;
+    use uuid::Uuid;
+
+    /// The prover (0) and verifier (1) declarations, with every Winternitz key the program needs.
+    fn declarations(
+        env: &TestProgramContextEnv,
+        handler: &DisputeResolutionProtocol,
+        program_def: &ProgramDefinition,
+    ) -> Vec<ParticipantKeys> {
+        [ParticipantRole::Prover, ParticipantRole::Verifier]
+            .iter()
+            .map(|role| {
+                let keys = handler
+                    .winternitz_keys(role, program_def, &env.context)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(name, size)| (name, wots(env, size)))
+                    .collect();
+                ParticipantKeys::new(keys, vec![]).unwrap()
+            })
+            .collect()
+    }
+
+    fn wots(env: &TestProgramContextEnv, size: usize) -> PublicKeyType {
+        PublicKeyType::Winternitz(
+            env.context
+                .key_manager
+                .next_winternitz(size, WinternitzType::HASH160)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn rejects_winternitz_keys_of_another_size() {
+        let env = TestProgramContextEnv::new("drp-key-sizes").unwrap();
+        let dir = TestStorageDir::new("drp-key-sizes-protocol");
+        let handler = DisputeResolutionProtocol::new(ProtocolContext::new(
+            Uuid::new_v4(),
+            PROGRAM_TYPE_DRP,
+            1,
+            dir.storage(),
+        ));
+        let program_def =
+            ProgramDefinition::from_config("verifiers/add-test-with-verifier.yaml").unwrap();
+
+        let honest = declarations(&env, &handler, &program_def);
+        handler
+            .validate_winternitz_keys(&honest, &program_def, &env.context)
+            .unwrap();
+
+        // The prover's last step and hash split at another byte, and a verifier input of 5 bytes
+        let verifier_input = handler
+            .winternitz_keys(&ParticipantRole::Verifier, &program_def, &env.context)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .find(|name| name.starts_with("verifier_program_input"))
+            .unwrap();
+        let cases = [
+            (0, "prover_last_step".to_string(), 9),
+            (0, "prover_last_hash".to_string(), 19),
+            (1, verifier_input, 5),
+        ];
+        for (participant, name, size) in cases {
+            let mut keys = honest.clone();
+            keys[participant]
+                .mapping
+                .insert(name.clone(), wots(&env, size));
+
+            let result = handler.validate_winternitz_keys(&keys, &program_def, &env.context);
+
+            assert!(
+                matches!(&result, Err(BitVMXError::DisputeResolutionProtocolSetup(message)) if message.contains(&name)),
+                "{name}: {result:?}"
+            );
+        }
     }
 }

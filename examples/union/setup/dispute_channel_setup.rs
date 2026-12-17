@@ -241,19 +241,19 @@ impl DisputeChannelSetup {
 
         match VERIFIER {
             DRPVerifier::Union => {
-                let journal_size: u32 = 76 / 4;
+                let journal_size: u32 = 72 / 4;
                 let journal_size_input = journal_size.to_le_bytes().to_vec();
                 info!("journal_size_input: {:?}", journal_size_input);
 
-                let elf_id = "0bef5ad87b9c1fa0d1b61b17db019b7af7fb3050fec33afdef0c698ef54d7a0b"; // Placeholder for the actual ELF ID of the verifier
+                let elf_id = "96a1d998c90d6c6d85badd6cfe32f216e547361efdc8fc4164e466af246a6429"; // Placeholder for the actual ELF ID of the verifier
                 let elf_id_input = hex::decode(elf_id).unwrap();
 
                 let operator_id_hex =
                     "1111111111111111111111111111111111111111111111111111111111111111"; // Placeholder for the actual operator ID, should be a UUID
-                let mut operator_id = hex::decode(operator_id_hex).unwrap();
-                operator_id.extend_from_slice(&[0u8; 4]); // 0 padding
+                let operator_id = hex::decode(operator_id_hex).unwrap();
+                let operator_id_parity = 0x02;
 
-                let input_6 = [1u8, 0, 1, 0]; // true + version 0 + padding
+                let input_6 = [operator_id_parity, 1u8, 1, 0]; // parity + true + version + padding
 
                 // Set DRP constants defined in union-verifier.yaml
                 set_program_input(&bitvmx, drp_id, 0, journal_size_input.clone())?;
@@ -266,7 +266,7 @@ impl DisputeChannelSetup {
                 let journal_size_input = journal_size.to_le_bytes().to_vec();
                 info!("journal_size_input: {:?}", journal_size_input);
 
-                let elf_id = "311021d9b7a1a876e7fa25caabaa0ebc9c944782d530521059113caefa0b81d1"; // Placeholder for the actual ELF ID of the verifier
+                let elf_id = "18950ec7d14fbd3d37f37ee75fc1df78558010d32efbf7a3f7e863cce00bb771"; // Placeholder for the actual ELF ID of the verifier
                 let elf_id_input = hex::decode(elf_id).unwrap();
 
                 // Fake data generation. DO NOT USE IN PRODUCTION.

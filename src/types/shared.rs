@@ -273,6 +273,11 @@ pub enum ErrorReportKind {
         amount: u64,
         min_required: u64,
     },
+    /// A confirmed transaction that the program has to answer carries a witness the client
+    /// cannot decode, so the program cannot answer it.
+    UndecodableWitness {
+        txid: Txid,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]

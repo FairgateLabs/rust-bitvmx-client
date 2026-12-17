@@ -5,6 +5,10 @@ introduce breaking changes between versions.
 
 ## Unreleased
 
+### Changed
+
+- Named queries for pending reimbursement kickoffs return `NotFound` and named dispatch returns `ApiError` until release.
+
 ### Added
 
 - `comms.public_address`: optional `IP:port` returned by `GetCommInfo` instead of the listen
@@ -12,6 +16,7 @@ introduce breaking changes between versions.
 
 ### Changed
 
+- A dispute channel whose auto-dispatched input is not set now returns `NewsNotReady` for the `START_CH` news instead of failing the reaction. The news is queued and handled again, and a program-scoped non-fatal error report tells L2 the input is missing. Reports may repeat on every retry.
 - **BREAKING**: Removed the `ProofReady` request and response, along with `BitVMXClient::proof_ready`.
   When a `GenerateZKP` job succeeds, the requester now receives `ZKPResult(uuid, proof, journal)`
   directly, so no follow-up request is needed. Use `GetZKPExecutionResult(uuid)` to query a job's
@@ -104,10 +109,13 @@ introduce breaking changes between versions.
       and the output is older than all of them. Either it was spent before the indexed window and the spender will
       never be reported, or it was spent in a block the indexer has not read yet and the spender comes later through
       `notify_news`. The subscription stays, and the protocol decides whether to keep waiting or cancel it.
-  - `Coordinator(CoordinatorNews)`: `DispatchError` or `TransactionStuckInMempool`, also sent to L2 as error reports
-    as before. `SpeedupDispatchError` and `MaxFeeRateReached` are not sent to programs, since they carry the speedup's
-    txid and the coordinator's `RBF`/`CPFP` context, not the program's. The program is notified before the error report is sent, so a failure there rolls the step back without sending the report twice.
-- `ErrorReportKind` gains `TransactionUnreachable { txid }` and `UtxoProbablyUnreachable { txid, vout }`.
+  - `Coordinator(CoordinatorNews)`: `DispatchError`, `TransactionStuckInMempool`, or `SpeedupFailed`. These also
+    generate error reports. `SpeedupFailed` carries the parent transaction's txid and context; `SpeedupDispatchError`
+    and `MaxFeeRateReached` are not sent to programs because they carry the speedup's txid and the coordinator's
+    `RBF`/`CPFP` context instead. The program is notified before the error report is sent, so a failure there rolls
+    the step back without sending the report twice.
+- `ErrorReportKind` gains `TransactionUnreachable { txid }`, `UtxoProbablyUnreachable { txid, vout }`, and
+  `SpeedupFailed { txid }`.
 
 ## 0.8.7
 

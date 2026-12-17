@@ -5,6 +5,7 @@ use bitcoin::{PublicKey, Txid};
 use key_manager::musig2::{secp::MaybeScalar, PubNonce};
 use protocol_builder::types::OutputType;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
@@ -52,6 +53,7 @@ pub const FUNDS_ADVANCE_SPV: &str = "funds_advance_spv";
 pub const UNION_SPV_NOTIFICATION: &str = "union_spv_notification";
 pub const DISPUTE_TX_NOTIFICATION: &str = "dispute_tx_notification";
 pub const FULL_PENALIZATION_DATA: &str = "full_penalization_data";
+pub const MERKLE_TREE: &str = "merkle_tree";
 
 // Transaction names
 pub const REQUEST_PEGIN_TX: &str = "REQUEST_PEGIN_TX";
@@ -64,6 +66,9 @@ pub const OPERATOR_TAKE_TX: &str = "OPERATOR_TAKE_TX";
 pub const OPERATOR_WON_TX: &str = "OPERATOR_WON_TX";
 pub const OP_INITIAL_DEPOSIT_TX: &str = "OP_INITIAL_DEPOSIT_TX";
 pub const REIMBURSEMENT_KICKOFF_TX: &str = "REIMBURSEMENT_KICKOFF_TX";
+/// Confirmed block height of the reimbursement kickoff of a slot, stored (indexed by slot) in the
+/// operator's dispute core globals so lazy disablers can be scheduled once the timelock has elapsed.
+pub const REIMBURSEMENT_KICKOFF_HEIGHT: &str = "REIMBURSEMENT_KICKOFF_HEIGHT";
 pub const TWO_DISPUTE_PENALIZATION_TX: &str = "TWO_DISPUTE_PENALIZATION_TX";
 pub const CHALLENGE_TX: &str = "CHALLENGE_TX";
 pub const REVEAL_INPUT_TX: &str = "REVEAL_INPUT_TX";
@@ -74,6 +79,7 @@ pub const OP_DISABLER_TX: &str = "OP_DISABLER_TX";
 pub const WT_DISABLER_TX: &str = "WT_DISABLER_TX";
 pub const WT_COSIGN_DISABLER_TX: &str = "WT_COSIGN_DISABLER_TX";
 pub const OP_LAZY_DISABLER_TX: &str = "OP_LAZY_DISABLER_TX";
+pub const RECOVER_DISPUTE_FUNDS_TX: &str = "RECOVER_DISPUTE_FUNDS_TX";
 pub const OP_DISABLER_DIRECTORY_TX: &str = "OP_DISABLER_DIRECTORY_TX";
 pub const WT_DISABLER_DIRECTORY_TX: &str = "WT_DISABLER_DIRECTORY_TX";
 pub const FUNDING_TX: &str = "FUNDING_TX";
@@ -89,7 +95,8 @@ pub const OP_COSIGN_TX: &str = "OP_COSIGN_TX";
 pub const OP_NO_COSIGN_TX: &str = "OP_NO_COSIGN_TX";
 pub const WT_NO_CHALLENGE_TX: &str = "WT_NO_CHALLENGE_TX";
 pub const STOP_OP_WON_TX: &str = "STOP_OP_WON_TX";
-pub const STOPPER_TX: &str = "STOPPER_TX";
+/// Indexed by watchtower, challenged operator, and packet slot.
+pub const WT_STOPPER_CONSUMER_TX: &str = "WT_STOPPER_CONSUMER_TX";
 
 // Parameters
 /// Dust value in satoshis for Union protocol outputs, taken from the protocol builder's generic dust limit.
@@ -320,13 +327,17 @@ impl AdvanceFundsRegistered {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UnionTxType {
     CancelUserTake,
     ReimbursementKickoff,
     OperatorTake,
     WtStartEnabler,
     OpInitialDeposit,
+    WtInitChallenge,
+    OpCosign,
+    WtClaimSuccess,
+    OpClaimSuccess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,6 +378,23 @@ pub struct DisputeTxNotification {
 impl DisputeTxNotification {
     pub fn name() -> String {
         DISPUTE_TX_NOTIFICATION.to_string()
+    }
+}
+
+/// Protocol membership commitment sent to L2 when FullPenalization setup completes.
+/// The root and proof siblings are 0x-prefixed, 32-byte EVM hex strings. Txid map
+/// keys use Bitcoin display hex (the normal `Txid` serialization, without 0x).
+/// Proofs contain siblings from leaf to root, with no direction bits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MerkleTree {
+    pub committee_id: Uuid,
+    pub merkle_root: String,
+    pub proofs: BTreeMap<Txid, Vec<String>>,
+}
+
+impl MerkleTree {
+    pub fn name() -> String {
+        MERKLE_TREE.to_string()
     }
 }
 
@@ -428,7 +456,15 @@ pub struct PacketSettings {
     pub op_won_timelock: u16,
     pub claim_gate_timelock: u16,
     pub input_not_revealed_timelock: u16,
+    /// Blocks after `WT_INIT_CHALLENGE_TX` before `OP_NO_COSIGN_TX` is valid. The operator
+    /// dispatches `OP_COSIGN_TX` once `WT_INIT_CHALLENGE_TX` has `pegin_confirmations`, so it has
+    /// `op_no_cosign_timelock - pegin_confirmations` blocks to confirm. The contracts require at
+    /// least 6 blocks of margin. This is a deployment setting: raise it where fee pressure is
+    /// expected. See "Timing assumptions" in `docs/union-protocols.md`.
     pub op_no_cosign_timelock: u16,
+    /// Blocks after `OP_COSIGN_TX` before `WT_NO_CHALLENGE_TX` is valid. `START_CH` has to confirm
+    /// in the remaining `wt_no_challenge_timelock - pegin_confirmations` blocks; see "Timing
+    /// assumptions" in `docs/union-protocols.md`.
     pub wt_no_challenge_timelock: u16,
     pub request_pegin_timelock: u16,
 }

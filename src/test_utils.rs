@@ -238,6 +238,27 @@ pub struct MockCancel {
     pub context: String,
 }
 
+/// State of a transaction registered on a store-backed [`BitcoinCoordinatorMock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MockTxState {
+    /// Registered and never broadcast.
+    ToDispatch,
+    /// Settled as failed. It can be registered again, and a cancel of it is refused.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MockRegistration {
+    context: String,
+    state: MockTxState,
+}
+
+fn mock_key(parts: &[&str]) -> storage_backend::key::StorageKey {
+    let mut key = vec!["mock"];
+    key.extend_from_slice(parts);
+    storage_backend::key::StorageKey::new(key).expect("valid mock storage key")
+}
+
 /// In-memory mock of the bitcoin coordinator port. Records every call so unit
 /// tests can assert on the interactions, and lets tests stage the values
 /// returned by the query methods (`is_ready`, `get_transaction`, `get_news`).
@@ -251,10 +272,20 @@ pub struct BitcoinCoordinatorMock {
     funding: RefCell<Vec<Utxo>>,
     acked: RefCell<Vec<AckNews>>,
     transactions: RefCell<HashMap<Txid, TransactionStatus>>,
+    pub block: RefCell<Option<FullBlock>>,
     news: RefCell<News>,
     next_monitor_error: RefCell<Option<BitcoinCoordinatorError>>,
     next_dispatch_error: RefCell<Option<BitcoinCoordinatorError>>,
+    dispatch_error_at: RefCell<Option<(usize, BitcoinCoordinatorError)>>,
     next_transaction_error: RefCell<Option<BitcoinCoordinatorError>>,
+    /// Set by `with_store`. Registrations, subscriptions and acks are then also written to this store,
+    /// joining the caller's global transaction like the real coordinator, so a rolled back step leaves
+    /// no trace.
+    store: RefCell<Option<Rc<Storage>>>,
+    next_ack_error: RefCell<Option<BitcoinCoordinatorError>>,
+    next_dispatch_after_monitor_error: RefCell<Option<BitcoinCoordinatorError>>,
+    next_dispatch_after_insert_error: RefCell<Option<BitcoinCoordinatorError>>,
+    next_cancel_error: RefCell<Option<BitcoinCoordinatorError>>,
 }
 
 impl BitcoinCoordinatorMock {
@@ -268,14 +299,169 @@ impl BitcoinCoordinatorMock {
             funding: RefCell::new(Vec::new()),
             acked: RefCell::new(Vec::new()),
             transactions: RefCell::new(HashMap::new()),
+            block: RefCell::new(None),
             news: RefCell::new(News {
                 monitor_news: Vec::new(),
                 coordinator_news: Vec::new(),
             }),
             next_monitor_error: RefCell::new(None),
             next_dispatch_error: RefCell::new(None),
+            dispatch_error_at: RefCell::new(None),
             next_transaction_error: RefCell::new(None),
+            store: RefCell::new(None),
+            next_ack_error: RefCell::new(None),
+            next_dispatch_after_monitor_error: RefCell::new(None),
+            next_dispatch_after_insert_error: RefCell::new(None),
+            next_cancel_error: RefCell::new(None),
         }
+    }
+
+    /// Store-backed mode. Follows the rules of the pinned coordinator: a dispatch of a transaction that
+    /// is already registered and not failed is discarded, a failed one is registered again, a cancel
+    /// removes a registration of the same context that was never broadcast (and its subscription),
+    /// refuses a failed one, and only drops the subscription of an unknown transaction. Fetched news
+    /// is only what has no ack record.
+    pub fn with_store(self, store: Rc<Storage>) -> Self {
+        self.use_store(store);
+        self
+    }
+
+    /// Switches to the store-backed mode on a mock that is already in a context.
+    pub fn use_store(&self, store: Rc<Storage>) {
+        *self.store.borrow_mut() = Some(store);
+    }
+
+    fn store(&self) -> Option<Rc<Storage>> {
+        self.store.borrow().clone()
+    }
+
+    fn registered_ids(store: &Storage) -> Vec<Txid> {
+        store
+            .get(mock_key(&["txids"]), None)
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// The context and state `txid` is registered with in the store.
+    pub fn registration(&self, txid: Txid) -> Option<(String, MockTxState)> {
+        let store = self.store()?;
+        let record: Option<MockRegistration> = store
+            .get(mock_key(&["tx", &txid.to_string()]), None)
+            .unwrap();
+        record.map(|record| (record.context, record.state))
+    }
+
+    /// Every transaction registered in the store, oldest first.
+    pub fn registered(&self) -> Vec<Txid> {
+        self.store()
+            .map(|store| Self::registered_ids(&store))
+            .unwrap_or_default()
+    }
+
+    /// Whether the monitor holds a subscription for `txid` under `context`.
+    pub fn is_subscribed(&self, txid: Txid, context: &str) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        let sub: Option<bool> = store
+            .get(mock_key(&["sub", &txid.to_string(), context]), None)
+            .unwrap();
+        sub.unwrap_or(false)
+    }
+
+    /// Registers `txid` directly, as if an earlier dispatch had left it in `state`.
+    pub fn set_registration(&self, txid: Txid, context: &str, state: MockTxState) {
+        let store = self.store().expect("store-backed mock");
+        Self::write_registration(&store, txid, context, state);
+        store
+            .set(mock_key(&["sub", &txid.to_string(), context]), true, None)
+            .unwrap();
+    }
+
+    /// Transactions whose cancel was refused, as the coordinator reports with `InvalidCancel`.
+    pub fn refused_cancels(&self) -> Vec<Txid> {
+        let Some(store) = self.store() else {
+            return Vec::new();
+        };
+        store
+            .get(mock_key(&["refused_cancels"]), None)
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    fn write_registration(store: &Storage, txid: Txid, context: &str, state: MockTxState) {
+        store
+            .set(
+                mock_key(&["tx", &txid.to_string()]),
+                MockRegistration {
+                    context: context.to_string(),
+                    state,
+                },
+                None,
+            )
+            .unwrap();
+        let mut ids = Self::registered_ids(store);
+        if !ids.contains(&txid) {
+            ids.push(txid);
+        }
+        store.set(mock_key(&["txids"]), ids, None).unwrap();
+    }
+
+    fn ack_key(news: &AckNews) -> storage_backend::key::StorageKey {
+        use bitcoin::hashes::{sha256, Hash};
+        let text = match news {
+            AckNews::Monitor(news) => format!("m{}", serde_json::to_string(news).unwrap()),
+            AckNews::Coordinator(news) => format!("c{}", serde_json::to_string(news).unwrap()),
+        };
+        let digest = sha256::Hash::hash(text.as_bytes()).to_string();
+        mock_key(&["ack", &digest])
+    }
+
+    /// Make the next `ack_news` fail.
+    pub fn fail_next_ack(&self, error: BitcoinCoordinatorError) {
+        *self.next_ack_error.borrow_mut() = Some(error);
+    }
+
+    /// Make the next store-backed dispatch fail after the subscription was written, like a partial
+    /// registration.
+    pub fn fail_next_dispatch_after_monitor(&self, error: BitcoinCoordinatorError) {
+        *self.next_dispatch_after_monitor_error.borrow_mut() = Some(error);
+    }
+
+    /// Make the next store-backed dispatch fail after the transaction was recorded.
+    pub fn fail_next_dispatch_after_insert(&self, error: BitcoinCoordinatorError) {
+        *self.next_dispatch_after_insert_error.borrow_mut() = Some(error);
+    }
+
+    /// Make the next `cancel` fail.
+    pub fn fail_next_cancel(&self, error: BitcoinCoordinatorError) {
+        *self.next_cancel_error.borrow_mut() = Some(error);
+    }
+
+    fn register_in_store(
+        &self,
+        store: &Storage,
+        tx: &Transaction,
+        context: &str,
+    ) -> Result<(), BitcoinCoordinatorError> {
+        let txid = tx.compute_txid();
+        if let Some((_, state)) = self.registration(txid) {
+            if state != MockTxState::Failed {
+                // A duplicate of a registered transaction is discarded and keeps its first registration.
+                return Ok(());
+            }
+        }
+        store
+            .set(mock_key(&["sub", &txid.to_string(), context]), true, None)
+            .unwrap();
+        if let Some(error) = self.next_dispatch_after_monitor_error.borrow_mut().take() {
+            return Err(error);
+        }
+        Self::write_registration(store, txid, context, MockTxState::ToDispatch);
+        if let Some(error) = self.next_dispatch_after_insert_error.borrow_mut().take() {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Stage the value returned by `is_ready` (defaults to `true`).
@@ -302,6 +488,25 @@ impl BitcoinCoordinatorMock {
     /// Make the next transaction dispatch fail.
     pub fn fail_next_dispatch(&self, error: BitcoinCoordinatorError) {
         *self.next_dispatch_error.borrow_mut() = Some(error);
+    }
+
+    /// Make the dispatch that comes after `dispatched` successful ones fail (once).
+    pub fn fail_dispatch_after(&self, dispatched: usize, error: BitcoinCoordinatorError) {
+        *self.dispatch_error_at.borrow_mut() = Some((dispatched, error));
+    }
+
+    fn take_dispatch_error(&self) -> Option<BitcoinCoordinatorError> {
+        if let Some(error) = self.next_dispatch_error.borrow_mut().take() {
+            return Some(error);
+        }
+        let mut staged = self.dispatch_error_at.borrow_mut();
+        match staged.take() {
+            Some((count, error)) if count == self.dispatched.borrow().len() => Some(error),
+            other => {
+                *staged = other;
+                None
+            }
+        }
     }
 
     /// Make the next transaction query fail.
@@ -352,8 +557,11 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
         confirmation_trigger: Option<u32>,
         stuck_in_mempool_blocks: Option<u32>,
     ) -> Result<(), BitcoinCoordinatorError> {
-        if let Some(error) = self.next_dispatch_error.borrow_mut().take() {
+        if let Some(error) = self.take_dispatch_error() {
             return Err(error);
+        }
+        if let Some(store) = self.store() {
+            self.register_in_store(&store, &tx, &context)?;
         }
         self.dispatched.borrow_mut().push(MockDispatch {
             tx,
@@ -374,8 +582,11 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
         target_block_height: Option<u32>,
         confirmation_trigger: Option<u32>,
     ) -> Result<(), BitcoinCoordinatorError> {
-        if let Some(error) = self.next_dispatch_error.borrow_mut().take() {
+        if let Some(error) = self.take_dispatch_error() {
             return Err(error);
+        }
+        if let Some(store) = self.store() {
+            self.register_in_store(&store, &tx, &context)?;
         }
         self.dispatched.borrow_mut().push(MockDispatch {
             tx,
@@ -423,6 +634,41 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
             targets: targets.to_vec(),
             context: context.to_string(),
         });
+        if let Some(error) = self.next_cancel_error.borrow_mut().take() {
+            return Err(error);
+        }
+        if let Some(store) = self.store() {
+            for target in targets {
+                let MonitorTarget::Transaction(txid) = target else {
+                    continue;
+                };
+                let sub_key = mock_key(&["sub", &txid.to_string(), context]);
+                match self.registration(*txid) {
+                    Some((registered_context, state)) if registered_context == context => {
+                        if state == MockTxState::Failed {
+                            let mut refused: Vec<Txid> = self.refused_cancels();
+                            refused.push(*txid);
+                            store
+                                .set(mock_key(&["refused_cancels"]), refused, None)
+                                .unwrap();
+                        } else {
+                            store
+                                .remove(mock_key(&["tx", &txid.to_string()]), None)
+                                .unwrap();
+                            let mut ids = Self::registered_ids(&store);
+                            ids.retain(|id| id != txid);
+                            store.set(mock_key(&["txids"]), ids, None).unwrap();
+                            store.remove(sub_key, None).unwrap();
+                        }
+                    }
+                    // Tracked under another context: left untouched.
+                    Some(_) => {}
+                    None => {
+                        let _ = store.remove(sub_key, None);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -448,14 +694,33 @@ impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
         _height: u32,
         _hash: &BlockHash,
     ) -> Result<Option<FullBlock>, BitcoinCoordinatorError> {
-        Ok(None)
+        Ok(self
+            .block
+            .borrow()
+            .clone()
+            .filter(|block| block.height == _height && block.hash == *_hash))
     }
 
     fn get_news(&self, _max_keys: Option<usize>) -> Result<News, BitcoinCoordinatorError> {
-        Ok(self.news.borrow().clone())
+        let mut news = self.news.borrow().clone();
+        if let Some(store) = self.store() {
+            news.monitor_news.retain(|item| {
+                let acked: Option<bool> = store
+                    .get(Self::ack_key(&AckNews::Monitor(item.clone())), None)
+                    .unwrap();
+                acked != Some(true)
+            });
+        }
+        Ok(news)
     }
 
     fn ack_news(&self, news: AckNews) -> Result<(), BitcoinCoordinatorError> {
+        if let Some(error) = self.next_ack_error.borrow_mut().take() {
+            return Err(error);
+        }
+        if let Some(store) = self.store() {
+            store.set(Self::ack_key(&news), true, None).unwrap();
+        }
         self.acked.borrow_mut().push(news);
         Ok(())
     }
@@ -527,6 +792,11 @@ pub struct TestProgramContextEnv {
 }
 
 impl TestProgramContextEnv {
+    /// The store behind the globals, witnesses and key manager state of this context.
+    pub fn storage(&self) -> Rc<Storage> {
+        self.env.storage.clone()
+    }
+
     pub fn new(prefix: &str) -> Result<Self, BitVMXError> {
         Self::new_with_peers(prefix, 0)
     }

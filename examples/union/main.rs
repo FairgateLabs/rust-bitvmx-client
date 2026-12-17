@@ -22,8 +22,9 @@ use crate::{
         master_wallet::MasterWallet,
     },
 };
-use ::bitcoin::{hashes::Hash, Network, OutPoint, PublicKey, Transaction, Txid};
+use ::bitcoin::{Network, OutPoint, PublicKey, Transaction, Txid};
 use anyhow::Result;
+use bitvmx_bitcoin_rpc::bitcoin_client::BitcoinClientApi;
 use bitvmx_client::{
     program::{
         participant::ParticipantRole,
@@ -65,9 +66,9 @@ pub const NETWORK: Network = Network::Regtest;
 pub const STREAM_DENOMINATION: u64 = 100_000;
 
 // Challenge tests settings
-const GROTH16_PROOF: &str = "391c2bcb0ce5ee75955a9f934e6fe3f8741df14c24e5aa3047967350299a331df71c0b8404abd565633d37910b29e014b624b9899fa527d085e729e283e7650475bd3e656c62d1dd87125db42326522d09f93c74600e32bb685f23f75425a2aa04eb448e3a8cca6181eebcdf6a96d1a216ea93c11b61f6424928ecf2a6992e95";
+const GROTH16_PROOF: &str = "9920feef6ebc40e90477493e5c63e85eaf2a30acedc1eab650756777e3ded5a68a2da80f87163d65282bee67a0939e16d0db68617db6534cb79849467f48470551299af71d10899067e87f282a53aad5bb04e2ef8b0dccc8bbf1d0faa4a82010b51fadf240621e2b22a276d098d07ec2f61a2b364f918bde9016aad8dd829ba2";
 const PEGOUT_ID_CHALLENGED: &str =
-    "da4ecdaa161ab0bd912d53d26f632aab38ad114d092187d12bd422ccc1504d5f";
+    "c0fa6e8e79ec89544b173f6f17f30c4c8acfa14d4abf519d41c587ae35cc995c";
 const SLOT_ID_CHALLENGED: usize = 4; // It should be set in the journal
 
 // Fixed pegout ID used for testing (equivalent to bytes32(uint256(1)) in Solidity)
@@ -346,6 +347,7 @@ pub fn cli_solidity_txs() -> Result<()> {
     let ((slot_index, stream_value, accept_pegin_tx, request_pegin_tx), pegin_accepted) =
         request_and_accept_pegin_signed(&mut committee, &mut user)?;
     let op_index = advance_funds(&mut committee, user.public_key()?, slot_index, false)?;
+    wait_for_kickoff(&committee, op_index, slot_index)?;
 
     // Committee Musig2 data for the user take, set up without dispatching it
     let user_take_tx = get_user_take_tx(
@@ -791,8 +793,7 @@ pub fn cli_input_not_revealed() -> Result<()> {
         ChallengeReason::funds_advanced(),
     )?;
 
-    let blocks_to_wait = PEGIN_CONFIRMATIONS as u32 + 4; // Wait some blocks to mine ADVANCE_FUNDS_TX and REIMBURSEMENT_KICKOFF_TX. Fine tunning may be required.
-    wait_for_blocks(&committee.bitcoin_client, blocks_to_wait)?;
+    wait_for_kickoff(&committee, op_index, slot_index)?;
 
     // Kill operator client after some blocks to simulate offline behavior
     committee.members[op_index].bitvmx.shutdown();
@@ -1171,6 +1172,50 @@ pub fn request_pegout() -> Result<()> {
     Ok(())
 }
 
+fn advance_txid(committee: &Committee, operator: usize, slot: usize) -> Result<Txid> {
+    let id = get_advance_funds_pid(committee.committee_id(), slot);
+    let response = macros::wait_for_message_blocking(
+        &committee.members[operator].bitvmx,
+        |msg| matches!(msg, OutgoingBitVMXApiMessages::Variable(pid, name, _) if *pid == id && *name == FundsAdvanced::name()),
+    )?;
+    let OutgoingBitVMXApiMessages::Variable(_, _, VariableTypes::String(json)) = response else {
+        anyhow::bail!("Expected funds advanced notification");
+    };
+    Ok(serde_json::from_str::<FundsAdvanced>(&json)?.txid)
+}
+
+fn wait_for_kickoff(committee: &Committee, operator: usize, slot: usize) -> Result<()> {
+    let member = &committee.members[operator];
+    let id = get_dispute_core_pid(
+        committee.committee_id(),
+        &member.keyring.take_pubkey.unwrap(),
+    );
+    let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, slot);
+    // Allow for advance, deposit and kickoff inclusion in the example fee profile.
+    let budget = (3 * get_blocks_to_wait()).max(PEGIN_CONFIRMATIONS as u32 + 20);
+    for _ in 0..budget {
+        committee.bitcoin_client.wait_for_blocks(1)?;
+        member.bitvmx.get_transaction_by_name(id, name.clone())?;
+        let response = macros::wait_for_message_blocking(&member.bitvmx, |msg| match msg {
+            OutgoingBitVMXApiMessages::TransactionInfo(pid, tx_name, _) => {
+                *pid == id && *tx_name == name
+            }
+            OutgoingBitVMXApiMessages::NotFound(pid, _) => *pid == id,
+            _ => false,
+        })?;
+        if let OutgoingBitVMXApiMessages::TransactionInfo(_, _, tx) = response {
+            if committee
+                .bitcoin_client
+                .get_raw_transaction_info(&tx.compute_txid())?
+                .is_some_and(|info| info.confirmations.unwrap_or(0) > 0)
+            {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("Timed out waiting for kickoff inclusion")
+}
+
 pub fn advance_funds(
     committee: &mut Committee,
     user_pubkey: PublicKey,
@@ -1193,7 +1238,7 @@ pub fn advance_funds(
     )?;
 
     // Register this information with the info in AdvanceFundsRegistered event from RSK contract.
-    let txid = Txid::all_zeros(); // Placeholder for the actual transaction ID of the advance funds transaction
+    let txid = advance_txid(committee, operator_id, slot_index)?;
     committee.advance_funds_registered(slot_index, &pegout_id, &selected_operator_pubkey, &txid)?;
 
     if should_wait {
@@ -1202,28 +1247,7 @@ pub fn advance_funds(
             get_blocks_to_wait() + committee.settings.long_timelock as u32 + 10,
         )?;
 
-        // Wait for the FundsAdvanced message
-        let (program_id, name, variable_type) = wait_until_msg!(&committee.members[operator_id].bitvmx, OutgoingBitVMXApiMessages::Variable(_program_id, _name, _type) =>(_program_id, _name, _type));
-        if name != FundsAdvanced::name() {
-            return Err(anyhow::anyhow!(
-                "Expected FundsAdvanced variable after advance funds, got {} from {}",
-                name,
-                program_id
-            ));
-        }
-
-        let data: FundsAdvanced = match variable_type {
-            VariableTypes::String(spv_json) => serde_json::from_str(&spv_json)?,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Expected String variable type after advance funds, got {:?}",
-                    variable_type
-                ))
-            }
-        };
-
-        info!("FundsAdvanced message received: {:?}", data);
-        committee.members[operator_id].wait_for_spv_proof(data.txid)?;
+        committee.members[operator_id].wait_for_spv_proof(txid)?;
     }
 
     info!("Advance funds complete.");
@@ -1310,13 +1334,20 @@ fn challenge(
         )?;
     }
 
-    // If funds_advanced is true, watchtowers wont even know about funds_advance
+    let txid = advance_txid(committee, operator_index, slot_index)?;
+    committee.members[operator_index].advance_funds_registered(
+        committee_id,
+        slot_index,
+        pegout_id.to_vec(),
+        &operator_pubkey,
+        &txid,
+    )?;
     if !chr.funds_advanced {
-        // Placeholder for the actual transaction ID of the advance funds transaction
-        let txid = Txid::all_zeros();
-
-        // Register this information with the info in AdvanceFundsRegistered event from RSK contract.
-        committee.advance_funds_registered(slot, &id, &pubkey, &txid)?;
+        for (index, member) in committee.members.iter().enumerate() {
+            if index != operator_index {
+                member.advance_funds_registered(committee_id, slot, id.clone(), &pubkey, &txid)?;
+            }
+        }
     }
 
     set_drp_input(
@@ -1405,7 +1436,7 @@ fn set_drp_input(
                     VariableTypes::WinternitzPubKey(pub_key),
                 )?;
 
-                let proof = "bb95aed6bc21f863c163de106478ccd0cfb4d5ac8867babcad8d9a1c628c2085f2e8d8e72d80f6c5af2368fd771b91de1cd7599db1f4aa86cbf7a71c3eb8a20181dfa283ea17881478abf468135bb88f234d19a93468524661a60889a3c409027e46211e6c5ec8c4e3eb3b17ccaa12db5123a116f9e1bcf1358c078141a71fad";
+                let proof = "95cfdd232b91f19d503f5fbfed38fe37f168078a48e9ddff6a9f09678d8533052dca75754e3fe355a03fe3c641ba5635af4187818743703d246f1abe597f7b19ea2c5249a6cd8e88ef4bcf3ba580f6bb6270458d2a8f8c05c77926ac7b6d04ac652b5a03ad8645dbf54900b64d1203e638c4d9fb169c03e807d25e757f9cf326";
                 let proof_input = hex::decode(proof).unwrap();
 
                 // Operator is the only one that set the proof input.
