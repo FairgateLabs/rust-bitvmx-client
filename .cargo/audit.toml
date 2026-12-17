@@ -29,4 +29,13 @@ ignore = [
     # on nightly, we build on stable, and x25519-dalek uses x-only multiplication, which the advisory says is unaffected.
     # https://rustsec.org/advisories/RUSTSEC-2026-0620
     "RUSTSEC-2026-0620",
+
+    # serde_json 1.0.154: Value parsing can overflow the stack (0650), RawValue from a Map skips validation (0649), and
+    # a bool map key can produce a non-UTF-8 error message (0659). Fixed in 1.0.157, published 2026-12-07
+    # https://rustsec.org/advisories/RUSTSEC-2026-0650
+    # https://rustsec.org/advisories/RUSTSEC-2026-0649
+    # https://rustsec.org/advisories/RUSTSEC-2026-0659
+    "RUSTSEC-2026-0650",
+    "RUSTSEC-2026-0649",
+    "RUSTSEC-2026-0659",
 ]

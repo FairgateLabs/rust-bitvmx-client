@@ -11,7 +11,7 @@ use crate::{
     errors::{BitVMXError, DispatcherResultError, ProgramError},
     program::{
         participant::{get_comms_address_by_pubkey_hash, validate_participants},
-        protocols::protocol_handler::{new_protocol_type, ProtocolHandler, ProtocolType},
+        protocols::protocol_handler::{new_protocol_type, ErrorNews, ProtocolHandler, ProtocolType},
         setup::{SetupEngine, SetupEngineState, StepState},
     },
     signature_verifier::OperatorVerificationStore,
@@ -968,11 +968,15 @@ impl Program {
         context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        let disposition =
-            self.protocol
-                .notify_news(tx_id, vout, tx_status.clone(), context, program_context)?;
+        let disposition = self.protocol.notify_news(
+            tx_id,
+            vout,
+            tx_status.clone(),
+            context,
+            program_context,
+        )?;
 
-        // Send transaction notification to L2 channel, only when the protocol kept its reaction
+        // Send transaction notification to L2 channel, only for a transaction's own news and when the protocol kept its reaction
         if disposition == ResultDisposition::Success && vout.is_none() {
             let name = self.protocol.get_transaction_name_by_id(tx_id)?;
             program_context.broker_channel.send_service(
@@ -983,6 +987,15 @@ impl Program {
         }
 
         Ok(disposition)
+    }
+
+    /// Notifies the protocol about an error on one of its transactions or outputs.
+    pub fn notify_error_news<BC: BitcoinCoordinatorApi>(
+        &self,
+        error_news: ErrorNews,
+        program_context: &ProgramContext<BC>,
+    ) -> Result<(), BitVMXError> {
+        self.protocol.notify_error_news(error_news, program_context)
     }
 }
 
@@ -1723,12 +1736,11 @@ mod tests {
             .is_err());
         assert!(env.coordinator_mock().dispatched().is_empty());
 
-        let status = TransactionStatus::NotFound;
         program
             .notify_news(
                 txid,
                 Some(0),
-                status,
+                TransactionStatus::NotFound,
                 Context::ProgramId(program_id).to_string().unwrap(),
                 &env.context,
             )
