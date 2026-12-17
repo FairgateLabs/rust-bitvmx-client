@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
-- `WT_NO_CHALLENGE_TX_<wt>_<op>` now pays a fixed fee of 4x the `estimate_fee()` estimate for its inputs and outputs (1,000 sat). It returns the rest to the watchtower's dispute key and ends with a `SPEEDUP_VALUE` output to the operator's dispute key, which is used to bump it. This replaces the zero-value `OP_RETURN` output and changes the transaction id, so dispute cores must be set up again.
+- `WT_NO_CHALLENGE_TX_<wt>_<op>` now pays a fixed fee of 4x the `estimate_fee()` estimate for its inputs and outputs (1,072 sat). It returns the rest to the watchtower's dispute key and ends with a `SPEEDUP_VALUE` output to the operator's dispute key, which is used to bump it. This replaces the zero-value `OP_RETURN` output and changes the transaction id, so dispute cores must be set up again.
 
 ### Documentation
 
@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- `estimate_fee()` now prices each output at 43 vB (P2TR) instead of 34 vB (P2WPKH). The presigned `OP_DISABLER_DIRECTORY_TX` and `WT_DISABLER_DIRECTORY_TX` are dominated by taproot outputs, so the old estimate left their fee below 1 sat/vB for larger committees and packet sizes; with 43 vB they meet it at any size. For those two directories (taproot key-path inputs, taproot and P2WPKH outputs) the estimate stays at least 66 vB above the real size; this is not a guarantee for other scripts. Every caller pays at least what it paid before: the amounts and txids of the reveal outputs, the `OP_DISABLER_DIRECTORY_TX` outputs, both disabler directories, `WT_NO_CHALLENGE_TX` (fee now 1,072 sat instead of 1,000 sat) and the `PROTOCOL_FUNDING_TX` change output change, so dispute cores must be set up again.
+- The `PROTOCOL_FUNDING_TX` speedup UTXO now points at the real speedup output. Before, it always used the second-to-last output, which is wrong when the change output is left out (change at or below dust): it then pointed at the start enabler output (watchtower) or the initial deposit output (operator). Its position now comes from the owner's role: vout 2 for an operator (start enabler, initial deposit, speedup) and vout 1 for a watchtower, which has no initial deposit output. Setup fails if the speedup output is not at that position, and dispatch fails if that output does not hold `SPEEDUP_VALUE`.
 - Lazy disablers (`OP_LAZY_DISABLER_TX`) are dispatched with the confirmed kickoff height plus
   `short_timelock` as their target height, in both event orders: when the kickoff is confirmed after
   the operator was penalized, and when the operator is penalized after the kickoff (only for kickoffs

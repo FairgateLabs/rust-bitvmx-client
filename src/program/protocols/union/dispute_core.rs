@@ -104,6 +104,24 @@ pub const WT_START_ENABLER_TX_DISABLER_LEAF: usize = 0;
 pub const PROTOCOL_FUNDING_OWNER_LEAF: usize = 0;
 const PROTOCOL_FUNDING_OWNER_INPUT: usize = 0;
 
+// PROTOCOL_FUNDING_TX output layout. Every dispute core has the WT_START_ENABLER_TX output (0);
+// an operator's core also has the OP_INITIAL_DEPOSIT_TX output (1). The speedup output follows
+// them, so a watchtower's core has it one position earlier than an operator's. The change
+// output, when added, is always the last one, so the speedup is not always the penultimate one.
+const PROTOCOL_FUNDING_WT_START_ENABLER_VOUT: usize = 0;
+const PROTOCOL_FUNDING_OP_INITIAL_DEPOSIT_VOUT: usize = 1;
+const PROTOCOL_FUNDING_WT_SPEEDUP_VOUT: usize = 1;
+const PROTOCOL_FUNDING_OP_SPEEDUP_VOUT: usize = 2;
+
+/// Index of the speedup output of PROTOCOL_FUNDING_TX for a dispute core owned by a member with
+/// this role.
+fn protocol_funding_speedup_vout(role: &ParticipantRole) -> usize {
+    match role {
+        ParticipantRole::Prover => PROTOCOL_FUNDING_OP_SPEEDUP_VOUT,
+        ParticipantRole::Verifier => PROTOCOL_FUNDING_WT_SPEEDUP_VOUT,
+    }
+}
+
 const REVEAL_INPUT_TX_REVEAL_INDEX: usize = 0;
 const REVEAL_INPUT_TX_REVEAL_LEAF: usize = 0;
 const REVEAL_INPUT_TX_COMMITTEE_LEAF: usize = 1;
@@ -560,6 +578,19 @@ impl ProtocolHandler for DisputeCoreProtocol {
             )?,
         )?;
 
+        // protocol_funding_tx relies on this position to build the speedup UTXO
+        let speedup_vout = protocol_funding_speedup_vout(&member.role);
+        let funding_outputs = protocol
+            .transaction_by_name(&PROTOCOL_FUNDING_TX)?
+            .output
+            .len();
+        if funding_outputs != speedup_vout + 1 {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "{PROTOCOL_FUNDING_TX} speedup output is at vout {}, expected {speedup_vout}",
+                funding_outputs - 1
+            )));
+        }
+
         protocol.compute_minimum_output_values()?;
         self.add_funding_change(&mut protocol, &member.dispute_key, &dispute_core_data)?;
 
@@ -906,7 +937,7 @@ impl DisputeCoreProtocol {
         protocol.add_connection(
             "self_disabler",
             &PROTOCOL_FUNDING_TX,
-            OutputSpec::Index(0),
+            OutputSpec::Index(PROTOCOL_FUNDING_WT_START_ENABLER_VOUT),
             &WT_SELF_DISABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
@@ -1443,7 +1474,7 @@ impl DisputeCoreProtocol {
         protocol.add_connection(
             "self_disabler",
             &PROTOCOL_FUNDING_TX,
-            OutputSpec::Index(1),
+            OutputSpec::Index(PROTOCOL_FUNDING_OP_INITIAL_DEPOSIT_VOUT),
             &OP_SELF_DISABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
@@ -1755,7 +1786,7 @@ impl DisputeCoreProtocol {
         // output has been added.
         if dispute_core_index == (committee.packet_size - 1) as usize {
             // Operator output for disabler directory
-            // NOTE: 1 additional outputs: speedup.
+            // NOTE: packet_size taproot outputs plus 1 P2WPKH speedup output.
             let directory_fee = estimate_fee(2, committee.packet_size as usize + 1, 1);
             let disabler_directory_amount = committee.packet_size as u64 * get_op_disabler_directory_output_value(committee.members.len()) // The other half of SPEEDUP_VALUE came from REVEAL_INPUT_TX
                     + SPEEDUP_VALUE
@@ -1856,10 +1887,28 @@ impl DisputeCoreProtocol {
 
         let tx = protocol.transaction_to_send(&tx_name, &args)?;
 
+        // The speedup output position depends on the owner's role, and the change output after
+        // it is optional.
+        let committee = self.committee(context)?;
+        let owner_index = self.dispute_core_data(context)?.member_index;
+        let owner = committee.members.get(owner_index).ok_or_else(|| {
+            BitVMXError::InvalidParameter(format!("Member {owner_index} not in the committee"))
+        })?;
+        let speedup_vout = protocol_funding_speedup_vout(&owner.role);
+
+        let speedup_value = tx
+            .output
+            .get(speedup_vout)
+            .map(|output| output.value.to_sat());
+        if speedup_value != Some(SPEEDUP_VALUE) {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "{tx_name} output {speedup_vout} is not the speedup output (value {speedup_value:?})"
+            )));
+        }
+
         let txid = tx.compute_txid();
         let speedup_key = self.my_speedup_key(context)?;
-        let speedup_vout = (tx.output.len() - 2) as u32;
-        let speedup_utxo = Utxo::new(txid, speedup_vout, SPEEDUP_VALUE, &speedup_key);
+        let speedup_utxo = Utxo::new(txid, speedup_vout as u32, SPEEDUP_VALUE, &speedup_key);
 
         Ok((tx, Some(speedup_utxo.into())))
     }
@@ -5861,7 +5910,7 @@ mod tests {
                 4 * estimate_fee(tx.input.len(), tx.output.len(), 1),
                 "{name}"
             );
-            assert_eq!(wt_no_challenge_fee(), 1000, "{name}");
+            assert_eq!(wt_no_challenge_fee(), 1072, "{name}");
             let minimum_fee =
                 protocol_builder::graph::estimate::estimate_min_relay_fee(tx, &name, &inputs, 1, 5)
                     .unwrap();
@@ -6596,6 +6645,10 @@ mod tests {
     }
 
     fn owner_spend_fixture(owner_index: usize) -> OwnerSpendFixture {
+        owner_spend_fixture_funded(owner_index, 10_000_000)
+    }
+
+    fn owner_spend_fixture_funded(owner_index: usize, funding_amount: u64) -> OwnerSpendFixture {
         let env = TestProgramContextEnv::new("dispute-owner-spend").unwrap();
         let dir = TestStorageDir::new("dispute-owner-spend-protocol");
         let storage = dir.storage();
@@ -6648,7 +6701,6 @@ mod tests {
         let id = get_dispute_core_pid(committee_id, &committee.members[owner_index].take_key);
         let protocol_name = format!("{PROGRAM_TYPE_DISPUTE_CORE}_{id}");
         let speedup_key = key();
-        let funding_amount = 10_000_000;
         let data = DisputeCoreData {
             committee_id,
             member_index: owner_index,
@@ -6992,6 +7044,57 @@ mod tests {
         .unwrap();
         while exec.exec_next().is_ok() {}
         exec.result().unwrap().success
+    }
+
+    #[test]
+    fn protocol_funding_speedup_utxo_matches_the_owner_role() {
+        // Operator-owned core (initial deposit output, speedup at 2) and watchtower-owned core
+        // (no initial deposit output, speedup at 1), with and without the change output.
+        for (owner_index, expected_vout) in [
+            (0, PROTOCOL_FUNDING_OP_SPEEDUP_VOUT),
+            (2, PROTOCOL_FUNDING_WT_SPEEDUP_VOUT),
+        ] {
+            let with_change = owner_spend_fixture(owner_index);
+            let funding = with_change
+                .protocol
+                .transaction_by_name(PROTOCOL_FUNDING_TX)
+                .unwrap();
+            assert_eq!(funding.output.len(), expected_vout + 2, "{owner_index}");
+
+            // Funding that leaves exactly dust_value() of change, so no change output is added
+            let outputs_value: u64 = funding.output[..=expected_vout]
+                .iter()
+                .map(|output| output.value.to_sat())
+                .sum();
+            let funding_amount =
+                outputs_value + estimate_fee(1, expected_vout + 2, 1) + dust_value();
+            let without_change = owner_spend_fixture_funded(owner_index, funding_amount);
+
+            for (fixture, outputs) in [
+                (&with_change, expected_vout + 2),
+                (&without_change, expected_vout + 1),
+            ] {
+                let (tx, speedup) = fixture
+                    .handler(owner_index)
+                    .get_transaction_by_name(PROTOCOL_FUNDING_TX, &fixture.env.context)
+                    .unwrap();
+                assert_eq!(tx.output.len(), outputs, "{owner_index}");
+
+                let utxo = speedup.unwrap().utxo.unwrap();
+                assert_eq!(utxo.txid, tx.compute_txid());
+                assert_eq!(utxo.vout as usize, expected_vout, "{owner_index}");
+                assert_eq!(utxo.amount, SPEEDUP_VALUE);
+                let speedup_output = &tx.output[expected_vout];
+                assert_eq!(speedup_output.value.to_sat(), SPEEDUP_VALUE);
+                assert_eq!(
+                    &speedup_output.script_pubkey,
+                    OutputType::segwit_key(SPEEDUP_VALUE, &utxo.pub_key)
+                        .unwrap()
+                        .get_script_pubkey(),
+                    "{owner_index}"
+                );
+            }
+        }
     }
 
     #[test]
