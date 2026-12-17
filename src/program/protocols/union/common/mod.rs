@@ -260,85 +260,18 @@ pub fn get_initial_deposit_output_type(
     Ok(OutputType::taproot(amount, &internal_key, script)?)
 }
 
-//Rough estimate of fee for P2WPKH outputs
+/// Size in vB used for every output in `estimate_fee`: a P2TR output (8 value + 1 length + 34
+/// script). It also covers P2WPKH (31 vB) and P2WSH (43 vB) outputs.
+const ESTIMATE_OUTPUT_VBYTES: u64 = 43;
+
+/// Rough upper-bound estimate of a fee: every output is priced as P2TR and every input at 68 vB.
+///
+/// For the two disabler directories (`OP_DISABLER_DIRECTORY_TX`, `WT_DISABLER_DIRECTORY_TX`: two
+/// taproot key-path inputs, taproot outputs and one P2WPKH speedup output) it stays at least
+/// 66 vB above the real size at any output count. This is not a guarantee for arbitrary scripts or
+/// witnesses.
 pub fn estimate_fee(input_quantity: usize, output_quantity: usize, fee_rate: u64) -> u64 {
-    (46 + input_quantity as u64 * 68 + output_quantity as u64 * 34) * fee_rate // rough estimate
-}
-
-/// Fee rate (sat/vB) used to fund the presigned disabler directory transactions.
-pub const DIRECTORY_FEE_RATE: u64 = 1;
-
-const fn compact_size_len(n: usize) -> u64 {
-    if n < 0xfd {
-        1
-    } else if n <= 0xffff {
-        3
-    } else if n <= 0xffff_ffff {
-        5
-    } else {
-        9
-    }
-}
-
-/// Upper-bound vsize (vB) of a transaction whose inputs are all taproot key-path spends (one
-/// 65-byte Schnorr signature with an explicit sighash byte) and whose outputs are taproot (P2TR,
-/// 43 vB) and P2WPKH (31 vB). Unlike `estimate_fee`, it does not price every output as P2WPKH.
-pub fn estimate_taproot_keypath_vsize(
-    inputs: usize,
-    taproot_outputs: usize,
-    p2wpkh_outputs: usize,
-) -> u64 {
-    let outputs = taproot_outputs + p2wpkh_outputs;
-    // version + locktime + counts + inputs (outpoint 36 + empty scriptSig len 1 + sequence 4)
-    // + outputs (value 8 + script len 1 + script 34 or 22)
-    let non_witness = 4
-        + 4
-        + compact_size_len(inputs)
-        + compact_size_len(outputs)
-        + 41 * inputs as u64
-        + 43 * taproot_outputs as u64
-        + 31 * p2wpkh_outputs as u64;
-    // marker + flag, then per input: item count 1 + length 1 + 65-byte signature
-    let witness = if inputs > 0 {
-        2 + 67 * inputs as u64
-    } else {
-        0
-    };
-    (4 * non_witness + witness).div_ceil(4)
-}
-
-/// Fee for a transaction described by `estimate_taproot_keypath_vsize` at `fee_rate` sat/vB.
-pub fn estimate_taproot_keypath_fee(
-    inputs: usize,
-    taproot_outputs: usize,
-    p2wpkh_outputs: usize,
-    fee_rate: u64,
-) -> u64 {
-    estimate_taproot_keypath_vsize(inputs, taproot_outputs, p2wpkh_outputs) * fee_rate
-}
-
-/// Fee funding `OP_DISABLER_DIRECTORY_TX`: 2 key-path inputs, `packet_size` taproot outputs and
-/// 1 P2WPKH speedup output.
-pub fn op_disabler_directory_fee(packet_size: usize) -> u64 {
-    estimate_taproot_keypath_fee(2, packet_size, 1, DIRECTORY_FEE_RATE)
-}
-
-/// Fee funding `WT_DISABLER_DIRECTORY_TX`: 2 key-path inputs, 2 taproot outputs per prover (an
-/// upper bound when the watchtower is itself a prover) and 1 P2WPKH speedup output.
-pub fn wt_disabler_directory_fee(prover_count: usize) -> u64 {
-    estimate_taproot_keypath_fee(2, 2 * prover_count, 1, DIRECTORY_FEE_RATE)
-}
-
-/// Amount of the output of `WT_START_ENABLER_TX` that funds `WT_DISABLER_DIRECTORY_TX`.
-pub fn wt_disabler_directory_funding(prover_count: usize) -> u64 {
-    SPEEDUP_VALUE * prover_count as u64 * 2 + wt_disabler_directory_fee(prover_count)
-}
-
-/// Amount of the output of `OP_INITIAL_DEPOSIT_TX` that funds `OP_DISABLER_DIRECTORY_TX`.
-pub fn op_disabler_directory_funding(packet_size: usize, members_count: usize) -> u64 {
-    packet_size as u64 * get_op_disabler_directory_output_value(members_count)
-        + SPEEDUP_VALUE
-        + op_disabler_directory_fee(packet_size)
+    (46 + input_quantity as u64 * 68 + output_quantity as u64 * ESTIMATE_OUTPUT_VBYTES) * fee_rate
 }
 
 pub fn get_dispatch_action(block_height: Option<u32>) -> String {
@@ -701,7 +634,7 @@ pub fn get_op_disabler_directory_output_value(members_count: usize) -> u64 {
 }
 
 #[cfg(test)]
-mod directory_fee_tests {
+mod estimate_fee_tests {
     use super::*;
     use crate::program::protocols::union::types::dust_value;
     use bitcoin::{
@@ -709,21 +642,16 @@ mod directory_fee_tests {
         TxOut, Witness,
     };
 
-    fn p2tr_script() -> ScriptBuf {
-        let mut b = vec![0x51, 0x20];
-        b.extend([0u8; 32]);
-        ScriptBuf::from_bytes(b)
+    fn script(prefix: [u8; 2], len: usize) -> ScriptBuf {
+        let mut bytes = prefix.to_vec();
+        bytes.extend(vec![0u8; len]);
+        ScriptBuf::from_bytes(bytes)
     }
 
-    fn p2wpkh_script() -> ScriptBuf {
-        let mut b = vec![0x00, 0x14];
-        b.extend([0u8; 20]);
-        ScriptBuf::from_bytes(b)
-    }
-
-    /// Transaction with real shapes: key-path inputs (65-byte signature) and P2TR/P2WPKH outputs.
-    fn shaped_tx(inputs: usize, taproot: &[u64], p2wpkh: &[u64]) -> Transaction {
-        let input = (0..inputs)
+    /// Directory-shaped transaction: 2 taproot key-path inputs (one 65-byte signature each),
+    /// `taproot` P2TR outputs and one P2WPKH speedup output.
+    fn directory_tx(taproot: usize) -> Transaction {
+        let input = (0..2)
             .map(|_| TxIn {
                 previous_output: OutPoint::null(),
                 script_sig: ScriptBuf::new(),
@@ -731,17 +659,16 @@ mod directory_fee_tests {
                 witness: Witness::from_slice(&[vec![0u8; 65]]),
             })
             .collect();
-        let mut output: Vec<TxOut> = taproot
-            .iter()
-            .map(|v| TxOut {
-                value: Amount::from_sat(*v),
-                script_pubkey: p2tr_script(),
+        let mut output: Vec<TxOut> = (0..taproot)
+            .map(|_| TxOut {
+                value: Amount::from_sat(dust_value()),
+                script_pubkey: script([0x51, 0x20], 32),
             })
             .collect();
-        output.extend(p2wpkh.iter().map(|v| TxOut {
-            value: Amount::from_sat(*v),
-            script_pubkey: p2wpkh_script(),
-        }));
+        output.push(TxOut {
+            value: Amount::from_sat(SPEEDUP_VALUE),
+            script_pubkey: script([0x00, 0x14], 20),
+        });
         Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
@@ -750,65 +677,64 @@ mod directory_fee_tests {
         }
     }
 
+    /// Estimate of the pre-fix formula (34 vB per output).
+    fn old_estimate(inputs: u64, outputs: u64) -> u64 {
+        46 + inputs * 68 + outputs * 34
+    }
+
     #[test]
-    fn taproot_keypath_vsize_upper_bounds_real_tx() {
-        for taproot in [0usize, 1, 10, 100, 252, 253, 300] {
-            let tx = shaped_tx(2, &vec![540; taproot], &[540]);
-            let vsize = tx.vsize() as u64;
-            let estimate = estimate_taproot_keypath_vsize(2, taproot, 1);
+    fn estimate_fee_covers_directory_shaped_transactions_tightly() {
+        for t in [0usize, 1, 2, 10, 66, 67, 100, 251, 252, 253, 300] {
+            let vsize = directory_tx(t).vsize() as u64;
+            let estimate = estimate_fee(2, t + 1, 1);
             assert!(
-                vsize <= estimate && estimate <= vsize + 1,
-                "taproot outputs {taproot}: vsize {vsize}, estimate {estimate}"
+                estimate >= vsize,
+                "T={t}: estimate {estimate} < vsize {vsize}"
+            );
+            assert!(
+                estimate - vsize <= 69,
+                "T={t}: estimate {estimate}, vsize {vsize}"
             );
         }
     }
 
     #[test]
-    fn op_disabler_directory_fee_meets_1_sat_per_vb() {
+    fn old_estimate_fell_below_the_directory_size() {
+        // WT directory of 5 provers: 2 outputs per prover plus the speedup output
+        let vsize = directory_tx(10).vsize() as u64;
+        assert!(old_estimate(2, 11) < vsize);
+        assert!(estimate_fee(2, 11, 1) >= vsize);
+    }
+
+    #[test]
+    fn wt_directory_fee_meets_1_sat_per_vb() {
+        // Funding formula of WT_START_ENABLER_TX's directory output (dispute_core.rs): the fee is
+        // the funds output minus the outputs it pays; the SUCCESS input pays the speedup output.
+        for p in [1usize, 2, 4, 5, 34, 100] {
+            for c in [p, p - 1] {
+                let funds = SPEEDUP_VALUE * p as u64 * 2 + estimate_fee(2, p * 2 + 1, 1);
+                let inputs = funds + dust_value();
+                let outputs = 2 * c as u64 * dust_value() + SPEEDUP_VALUE;
+                let vsize = directory_tx(2 * c).vsize() as u64;
+                assert!(inputs - outputs >= vsize, "P={p} C={c}");
+            }
+        }
+    }
+
+    #[test]
+    fn op_directory_fee_meets_1_sat_per_vb() {
+        // Funding formula of OP_INITIAL_DEPOSIT_TX's directory output (dispute_core.rs)
         let members = 4;
         let v = get_op_disabler_directory_output_value(members);
         for s in [1usize, 2, 10, 67, 100, 253] {
-            let tx = shaped_tx(2, &vec![v; s], &[SPEEDUP_VALUE]);
-            let inputs = op_disabler_directory_funding(s, members) + dust_value();
+            let funds = s as u64 * v + SPEEDUP_VALUE + estimate_fee(2, s + 1, 1);
+            let inputs = funds + dust_value();
             let outputs = s as u64 * v + SPEEDUP_VALUE;
-            let fee = inputs - outputs;
-            assert!(
-                fee >= tx.vsize() as u64,
-                "S={s}: fee {fee} < vsize {}",
-                tx.vsize()
-            );
-            // The fee term alone must already cover the size.
-            assert!(op_disabler_directory_fee(s) >= tx.vsize() as u64);
+            let vsize = directory_tx(s).vsize() as u64;
+            assert!(inputs - outputs >= vsize, "S={s}");
         }
-        // Pre-fix model left the S=100 directory below 1 sat/vB.
-        let tx = shaped_tx(2, &vec![v; 100], &[SPEEDUP_VALUE]);
-        assert!(estimate_fee(2, 101, 1) + dust_value() < tx.vsize() as u64);
-    }
-
-    #[test]
-    fn wt_disabler_directory_fee_meets_1_sat_per_vb() {
-        for (p, c) in [
-            (1usize, 1usize),
-            (2, 2),
-            (5, 5),
-            (34, 34),
-            (100, 100),
-            (5, 4),
-        ] {
-            let tx = shaped_tx(2, &vec![dust_value(); 2 * c], &[SPEEDUP_VALUE]);
-            let inputs = wt_disabler_directory_funding(p) + dust_value();
-            let outputs = 2 * c as u64 * dust_value() + SPEEDUP_VALUE;
-            let fee = inputs - outputs;
-            assert!(
-                fee >= tx.vsize() as u64,
-                "P={p} C={c}: fee {fee} < vsize {}",
-                tx.vsize()
-            );
-        }
-        // Pre-fix model left the P=5 directory below 1 sat/vB.
-        let tx = shaped_tx(2, &vec![dust_value(); 10], &[SPEEDUP_VALUE]);
-        let old_fee = SPEEDUP_VALUE * 10 + estimate_fee(2, 11, 1) + dust_value()
-            - (10 * dust_value() + SPEEDUP_VALUE);
-        assert!(old_fee < tx.vsize() as u64);
+        // The pre-fix formula left the S=100 directory below 1 sat/vB
+        let old_fee = old_estimate(2, 101) + dust_value();
+        assert!(old_fee < directory_tx(100).vsize() as u64);
     }
 }

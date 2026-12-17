@@ -17,10 +17,10 @@ use crate::{
                     extract_index_from_claim_gate, get_accept_pegin_pid, get_dispatch_action,
                     get_dispute_channel_pid, get_dispute_core_pid, get_dispute_pair_key_name,
                     get_full_penalization_pid, get_initial_deposit_output_type, get_my_idx,
-                    get_reveal_output_value, indexed_name, lazy_disabler_height,
-                    load_penalized_member, op_disabler_directory_funding, save_kickoff_height,
+                    get_op_disabler_directory_output_value, get_reveal_output_value, indexed_name,
+                    lazy_disabler_height, load_penalized_member, save_kickoff_height,
                     send_dispute_tx_notification, set_my_idx, triple_indexed_name,
-                    wt_disabler_directory_funding, InputSigningInfo, WinternitzData,
+                    InputSigningInfo, WinternitzData,
                 },
                 dispute_core_claim_gate::{
                     ClaimGateAction, CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
@@ -1191,8 +1191,10 @@ impl DisputeCoreProtocol {
             .filter(|m| m.role == ParticipantRole::Prover)
             .count() as u64;
 
+        let wt_disabler_directory_fee = estimate_fee(2, op_count as usize * 2 + 1, 1);
+
         let disabler_directory_funds_output = OutputType::taproot(
-            wt_disabler_directory_funding(op_count as usize),
+            SPEEDUP_VALUE * op_count * 2 as u64 + wt_disabler_directory_fee,
             &committee.dispute_aggregated_key,
             &[],
         )?;
@@ -1753,13 +1755,11 @@ impl DisputeCoreProtocol {
         // output has been added.
         if dispute_core_index == (committee.packet_size - 1) as usize {
             // Operator output for disabler directory
-            // NOTE: the directory spends 2 taproot key-path inputs and pays `packet_size` taproot
-            // outputs plus 1 P2WPKH speedup output; the fee is sized for that shape.
-            // The other half of SPEEDUP_VALUE came from REVEAL_INPUT_TX.
-            let disabler_directory_amount = op_disabler_directory_funding(
-                committee.packet_size as usize,
-                committee.members.len(),
-            );
+            // NOTE: packet_size taproot outputs plus 1 P2WPKH speedup output.
+            let directory_fee = estimate_fee(2, committee.packet_size as usize + 1, 1);
+            let disabler_directory_amount = committee.packet_size as u64 * get_op_disabler_directory_output_value(committee.members.len()) // The other half of SPEEDUP_VALUE came from REVEAL_INPUT_TX
+                    + SPEEDUP_VALUE
+                    + directory_fee;
             protocol.add_transaction_output(
                 &OP_INITIAL_DEPOSIT_TX,
                 &OutputType::taproot(
@@ -5861,7 +5861,7 @@ mod tests {
                 4 * estimate_fee(tx.input.len(), tx.output.len(), 1),
                 "{name}"
             );
-            assert_eq!(wt_no_challenge_fee(), 1000, "{name}");
+            assert_eq!(wt_no_challenge_fee(), 1072, "{name}");
             let minimum_fee =
                 protocol_builder::graph::estimate::estimate_min_relay_fee(tx, &name, &inputs, 1, 5)
                     .unwrap();

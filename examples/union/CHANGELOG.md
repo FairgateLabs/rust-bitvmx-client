@@ -14,7 +14,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed 
 
-- Committee funding for the disabler directories uses the protocol's taproot-aware fee helpers (`op_disabler_directory_fee`, `wt_disabler_directory_fee`).
 - Register the actual advance txid and wait for kickoff inclusion in the export and shutdown examples.
 - Example committee timelocks: `long_timelock` 14, `claim_gate_timelock` 12 and `request_pegin_timelock` 14, so the example meets the contract timelock checks. `PacketSettings::default()` is unchanged.
 - Renamed `watchtower_disabler` example to `wt_disabler`.
