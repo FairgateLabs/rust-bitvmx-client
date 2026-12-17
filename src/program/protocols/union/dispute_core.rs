@@ -868,15 +868,29 @@ fn validate_input_not_revealed_timelock(timelock: u16) -> Result<(), BitVMXError
     Ok(())
 }
 
-/// Output index in CHALLENGE_TX of a watchtower's speedup output. The operator has no such
-/// output, so members after it shift down by one; asking for the operator's is an error.
-fn challenge_speedup_vout(my_idx: usize, operator_index: usize) -> Result<u32, BitVMXError> {
-    if my_idx == operator_index {
-        return Err(BitVMXError::InvalidParameter(
-            "The operator has no CHALLENGE_TX speedup output".to_string(),
-        ));
-    }
-    Ok(1 + my_idx as u32 - (my_idx > operator_index) as u32)
+/// Speedup UTXO of `my_speedup_key` in a CHALLENGE_TX, found by its script and amount.
+///
+/// Graphs built before the operator's output was dropped keep it, so the layout of a stored
+/// transaction is not fixed: members after the operator sit one output lower in new graphs. The
+/// output is selected by what it pays, never by position, so an existing graph keeps its valid
+/// speedup and no other member's output is ever chosen. `None` when there is no such output (the
+/// operator in a new graph). Output 0 is the reveal output and is never a candidate.
+fn challenge_speedup(
+    tx: &Transaction,
+    my_speedup_key: &PublicKey,
+) -> Result<Option<Utxo>, BitVMXError> {
+    let expected =
+        ScriptBuf::new_p2wpkh(&my_speedup_key.wpubkey_hash().map_err(|_| {
+            BitVMXError::InvalidParameter("Speedup key is not compressed".to_string())
+        })?);
+    let vout = tx
+        .output
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, o)| o.script_pubkey == expected && o.value.to_sat() == SPEEDUP_VALUE)
+        .map(|(vout, _)| vout as u32);
+    Ok(vout.map(|vout| Utxo::new(tx.compute_txid(), vout, SPEEDUP_VALUE, my_speedup_key)))
 }
 
 impl DisputeCoreProtocol {
@@ -1965,21 +1979,10 @@ impl DisputeCoreProtocol {
         let tx = protocol.transaction_to_send(&name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {} tx", name);
 
-        // Speedup data. The operator has no CHALLENGE speedup output, so it dispatches without it.
-        let operator_index = self.dispute_core_data(context)?.member_index;
-        let speedup_data: Option<SpeedupData> = if self.ctx.my_idx == operator_index {
-            None
-        } else {
-            Some(
-                Utxo::new(
-                    tx.compute_txid(),
-                    challenge_speedup_vout(self.ctx.my_idx, operator_index)?,
-                    SPEEDUP_VALUE,
-                    &self.my_speedup_key(context)?,
-                )
-                .into(),
-            )
-        };
+        // Speedup data, selected from the stored transaction (its layout depends on when the graph
+        // was built). The operator has no output in a new graph and dispatches without it.
+        let speedup_data: Option<SpeedupData> =
+            challenge_speedup(&tx, &self.my_speedup_key(context)?)?.map(Into::into);
 
         Ok((tx, speedup_data))
     }
@@ -7457,8 +7460,7 @@ mod tests {
         let committee = &fixture.committee;
         let operator_index = 0;
         let p2wpkh = |key: &PublicKey| ScriptBuf::new_p2wpkh(&key.wpubkey_hash().unwrap());
-        let speedup_script =
-            |member: usize| p2wpkh(fixture.keys[member].get_public(SPEEDUP_KEY).unwrap());
+        let speedup_key = |member: usize| *fixture.keys[member].get_public(SPEEDUP_KEY).unwrap();
 
         for slot in 0..DEPOSIT_SLOTS {
             let challenge = fixture
@@ -7470,27 +7472,93 @@ mod tests {
             assert!(challenge
                 .output
                 .iter()
-                .all(|o| o.script_pubkey != speedup_script(operator_index)));
+                .all(|o| o.script_pubkey != p2wpkh(&speedup_key(operator_index))));
+            // The operator has nothing to dispatch with
+            assert!(challenge_speedup(challenge, &speedup_key(operator_index))
+                .unwrap()
+                .is_none());
 
-            // Each watchtower's getter vout points at its own key
+            // Each watchtower gets its own output
             for member in (0..committee.members.len()).filter(|m| *m != operator_index) {
-                let vout = challenge_speedup_vout(member, operator_index).unwrap() as usize;
-                assert_eq!(challenge.output[vout].script_pubkey, speedup_script(member));
-                assert_eq!(challenge.output[vout].value.to_sat(), SPEEDUP_VALUE);
+                let utxo = challenge_speedup(challenge, &speedup_key(member))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(utxo.txid, challenge.compute_txid());
+                assert_eq!(utxo.amount, SPEEDUP_VALUE);
+                assert_eq!(utxo.pub_key, speedup_key(member));
+                assert_eq!(
+                    challenge.output[utxo.vout as usize].script_pubkey,
+                    p2wpkh(&speedup_key(member))
+                );
+            }
+        }
+    }
+
+    /// CHALLENGE_TX with output 0 and one speedup output per entry of `members`, in order.
+    fn challenge_with_outputs(members: &[Option<PublicKey>]) -> Transaction {
+        let mut output = vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::new(),
+        }];
+        output.extend(members.iter().flatten().map(|key| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(SPEEDUP_VALUE),
+            script_pubkey: ScriptBuf::new_p2wpkh(&key.wpubkey_hash().unwrap()),
+        }));
+        Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output,
+        }
+    }
+
+    #[test]
+    fn challenge_speedup_is_selected_by_script_in_legacy_and_new_layouts() {
+        let keys: Vec<PublicKey> = (1..=4).map(test_key).collect();
+        for operator_index in 0..keys.len() {
+            // Legacy graph: every member, the operator included, has an output at 1 + index.
+            let legacy = challenge_with_outputs(&keys.iter().map(|k| Some(*k)).collect::<Vec<_>>());
+            // New graph: the operator's output is dropped.
+            let new = challenge_with_outputs(
+                &keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (i != operator_index).then_some(*k))
+                    .collect::<Vec<_>>(),
+            );
+
+            for (member, key) in keys.iter().enumerate() {
+                // Legacy: the fixed 1 + index position, whoever the operator is
+                let utxo = challenge_speedup(&legacy, key).unwrap().unwrap();
+                assert_eq!(utxo.vout as usize, 1 + member);
+                assert_eq!(utxo.pub_key, *key);
+
+                // New: members after the operator shift down by one; the operator has none
+                let utxo = challenge_speedup(&new, key).unwrap();
+                if member == operator_index {
+                    assert!(utxo.is_none());
+                } else {
+                    let utxo = utxo.unwrap();
+                    let shift = (member > operator_index) as usize;
+                    assert_eq!(utxo.vout as usize, 1 + member - shift);
+                    assert_eq!(utxo.pub_key, *key);
+                    assert_eq!(
+                        new.output[utxo.vout as usize].script_pubkey,
+                        ScriptBuf::new_p2wpkh(&key.wpubkey_hash().unwrap())
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn challenge_speedup_vout_skips_the_operator() {
-        // Operator in the middle: members before it keep their vout, members after shift down
-        assert_eq!(challenge_speedup_vout(0, 2).unwrap(), 1);
-        assert_eq!(challenge_speedup_vout(1, 2).unwrap(), 2);
-        assert_eq!(challenge_speedup_vout(3, 2).unwrap(), 3);
-        assert_eq!(challenge_speedup_vout(1, 0).unwrap(), 1);
-        assert_eq!(challenge_speedup_vout(2, 0).unwrap(), 2);
-        // The operator has no such output and is never mapped to another member's
-        assert!(challenge_speedup_vout(2, 2).is_err());
+    fn challenge_speedup_ignores_the_reveal_output_and_wrong_amounts() {
+        let key = test_key(1);
+        let mut tx = challenge_with_outputs(&[Some(key)]);
+        // Output 0 paying the key is not a speedup output
+        tx.output[0].script_pubkey = ScriptBuf::new_p2wpkh(&key.wpubkey_hash().unwrap());
+        tx.output[1].value = bitcoin::Amount::from_sat(SPEEDUP_VALUE + 1);
+        assert!(challenge_speedup(&tx, &key).unwrap().is_none());
     }
 
     #[test]
