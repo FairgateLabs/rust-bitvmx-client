@@ -877,6 +877,15 @@ fn last_output_speedup(tx: &Transaction, op_dispute_key: &PublicKey) -> Utxo {
     )
 }
 
+/// Whether the member dispatching a WT claim gate STOP can bump it.
+///
+/// The WT gate's only stopper key is the operator's speedup key, and the STOP transaction's last
+/// output pays that key, so only the operator owns an output to spend in a CPFP. Every other
+/// non-owner dispatches the STOP without speedup data.
+fn wt_claim_gate_stop_has_speedup(my_idx: usize, op_index: usize) -> bool {
+    my_idx == op_index
+}
+
 impl DisputeCoreProtocol {
     pub fn new(ctx: ProtocolContext) -> Self {
         Self { ctx }
@@ -2348,7 +2357,7 @@ impl DisputeCoreProtocol {
                 self.dispatch_claim_gate(
                     context,
                     ClaimGateAction::Stop {
-                        with_speedup: self.ctx.my_idx == wt_index,
+                        with_speedup: wt_claim_gate_stop_has_speedup(self.ctx.my_idx, op_index),
                     },
                     WT_CLAIM_GATE,
                     op_index,
@@ -6246,6 +6255,57 @@ mod tests {
                 ScriptBuf::new_p2wpkh(&speedup.pub_key.wpubkey_hash().unwrap())
             );
         }
+    }
+
+    #[test]
+    fn wt_claim_gate_stop_speedup_belongs_to_the_operator() {
+        let op_index = 2;
+        assert!(wt_claim_gate_stop_has_speedup(op_index, op_index));
+        for member in (0..5).filter(|m| *m != op_index) {
+            assert!(!wt_claim_gate_stop_has_speedup(member, op_index));
+        }
+    }
+
+    /// The WT claim gate STOP pays its speedup output to the operator's speedup key, which is the
+    /// only member the dispatch flag allows to use it.
+    #[test]
+    fn wt_claim_gate_stop_last_output_pays_the_operator_speedup_key() {
+        let claim_init = "CLAIM_INIT";
+        let mut protocol = Protocol::new("wt_gate_stop_output");
+        protocol.add_transaction(claim_init).unwrap();
+
+        let wt_speedup = test_key(1);
+        let op_speedup = test_key(2);
+        let aggregated = test_key(3);
+        let key_pair = test_key(4);
+
+        ClaimGate::new(
+            &mut protocol,
+            claim_init,
+            "WT_CLAIM",
+            (&wt_speedup, SignMode::Single),
+            &aggregated,
+            CLAIM_GATE_FEE,
+            dust_value(),
+            vec![&op_speedup],
+            Some(vec![&key_pair]),
+            10,
+            1,
+            vec![],
+            true,
+            None,
+        )
+        .unwrap();
+
+        let stop = protocol
+            .transaction_by_name(&ClaimGate::tx_stop("WT_CLAIM", 0))
+            .unwrap();
+        let last = stop.output.last().unwrap();
+        assert_eq!(
+            last.script_pubkey,
+            ScriptBuf::new_p2wpkh(&op_speedup.wpubkey_hash().unwrap())
+        );
+        assert_eq!(last.value.to_sat(), SPEEDUP_VALUE);
     }
 
     /// Guards the hard coded CLAIM_INIT_TX output layout against the order in which
