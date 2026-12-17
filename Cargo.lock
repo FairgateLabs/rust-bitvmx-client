@@ -518,21 +518,17 @@ dependencies = [
 
 [[package]]
 name = "bitcoin-coordinator"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-bitcoin?tag=v0.8.11#ee67e044e11590674fbb325b95d7de7825bf3a38"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-bitcoin?tag=v0.8.12#92b94d17db1eca1f97a133b78e5b4ba54ef9e1c1"
 dependencies = [
  "anyhow",
  "bitcoin 0.32.102",
- "bitcoincore-rpc",
  "bitvmx-bitcoin-rpc",
  "bitvmx-key-manager",
  "bitvmx-protocol-builder",
  "bitvmx-settings",
  "bitvmx-transaction-monitor",
- "chrono",
  "config",
- "console",
- "ctrlc",
  "hex",
  "rand 0.10.3",
  "rust-bitvmx-storage-backend",
@@ -545,8 +541,8 @@ dependencies = [
 
 [[package]]
 name = "bitcoin-indexer"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitcoin-indexer.git?tag=v0.8.11#be52ced11da7028ed52ee6332aa1d48b949a5f3c"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitcoin-indexer.git?tag=v0.8.12#2b75d165b9d9ac35a6d9234333d79aea6b2a5acf"
 dependencies = [
  "bitcoin 0.32.102",
  "bitvmx-bitcoin-rpc",
@@ -608,8 +604,8 @@ dependencies = [
 
 [[package]]
 name = "bitcoin-script-riscv"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/BitVMX-CPU?tag=v0.8.11#7d2183fb1b36a582a6d4b0f98308cd5c2f50e6eb"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/BitVMX-CPU?tag=v0.8.12#bb5b7bceebb862e124d12e00927f2b286cfae59d"
 dependencies = [
  "bitcoin 0.32.102",
  "bitcoin-script",
@@ -618,8 +614,6 @@ dependencies = [
  "bitvmx-cpu-definitions",
  "blake3",
  "hex",
- "rand 0.10.3",
- "rand_pcg",
  "riscv-decode",
  "serde",
  "thiserror 2.0.21",
@@ -691,7 +685,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aedd23ae0fd321affb4bbbc36126c6f49a32818dc6b979395d24da8c9d4e80ee"
 dependencies = [
  "bitcoincore-rpc-json",
- "jsonrpc",
+ "jsonrpc 0.18.0",
  "log",
  "serde",
  "serde_json",
@@ -710,8 +704,8 @@ dependencies = [
 
 [[package]]
 name = "bitcoind"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitcoind.git?tag=v0.8.11#6b807c97263aff6c23e7bb95bab8e05b25667342"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitcoind.git?tag=v0.8.12#c8f16f846b89ddf43809f037e1bd7c359263f24f"
 dependencies = [
  "bitvmx-bitcoin-rpc",
  "bollard",
@@ -733,11 +727,13 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-bitcoin-rpc"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-bitcoin-rpc.git?tag=v0.8.11#a518e848e9011fd9d414f9dfeddf374462c743dd"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-bitcoin-rpc.git?tag=v0.8.12#0d892117250228f34f87161eb9f3f8b724db2dce"
 dependencies = [
  "bitcoin 0.32.102",
- "bitcoincore-rpc",
+ "corepc-types",
+ "jsonrpc 0.18.0",
+ "jsonrpc 0.21.1",
  "mockall",
  "redact",
  "reqwest",
@@ -749,8 +745,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-broker"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-broker.git?tag=v0.8.11#76f261dcdcc50ca41f09993159c5dc4c327dd7c8"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-broker.git?tag=v0.8.12#5a9f4e78e630d9fc17494bee942c56ddcdafa86d"
 dependencies = [
  "anyhow",
  "bitvmx-settings",
@@ -781,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-client"
-version = "0.8.11"
+version = "0.8.12"
 dependencies = [
  "anyhow",
  "bitcoin 0.32.102",
@@ -833,11 +829,10 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-cpu-definitions"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/BitVMX-CPU?tag=v0.8.11#7d2183fb1b36a582a6d4b0f98308cd5c2f50e6eb"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/BitVMX-CPU?tag=v0.8.12#bb5b7bceebb862e124d12e00927f2b286cfae59d"
 dependencies = [
  "blake3",
- "config",
  "hex",
  "serde",
  "serde_json",
@@ -848,8 +843,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-dispatcher-utils"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-job-dispatcher?tag=v0.8.11#3eb95cfaba6b1efc1ea16cc6ff90daaf47de141a"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-job-dispatcher?tag=v0.8.12#489e0ab47ee3c68f34bbc9db0ed51137bfc3554c"
 dependencies = [
  "bitvmx-broker",
  "serde",
@@ -859,8 +854,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-job-dispatcher"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-job-dispatcher?tag=v0.8.11#3eb95cfaba6b1efc1ea16cc6ff90daaf47de141a"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-job-dispatcher?tag=v0.8.12#489e0ab47ee3c68f34bbc9db0ed51137bfc3554c"
 dependencies = [
  "anyhow",
  "bitvmx-broker",
@@ -879,8 +874,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-job-dispatcher-types"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-job-dispatcher?tag=v0.8.11#3eb95cfaba6b1efc1ea16cc6ff90daaf47de141a"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-job-dispatcher?tag=v0.8.12#489e0ab47ee3c68f34bbc9db0ed51137bfc3554c"
 dependencies = [
  "bitvmx-cpu-definitions",
  "bitvmx-job-dispatcher",
@@ -894,8 +889,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-key-manager"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-key-manager.git?tag=v0.8.11#c5c085b3031f18b0fa0add75afd1d7de0a5a7d22"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-key-manager.git?tag=v0.8.12#93ad8ab8041af0b7c4af69478eaa907e348681ec"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -926,8 +921,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-protocol-builder"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-protocol-builder.git?tag=v0.8.11#96df5b70bb80aab2435dc8bbaa0989d03b028705"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-protocol-builder.git?tag=v0.8.12#9e58b2e8f687c23cbf7a57ced04ae1eff61b50fb"
 dependencies = [
  "anyhow",
  "bitcoin 0.32.102",
@@ -955,8 +950,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-settings"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-settings.git?tag=v0.8.11#b17ee1c706817bb442493ddf79e72a827ee8aa7b"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-settings.git?tag=v0.8.12#d6581a4ded41223ac4cf88f175855635cea5d3b1"
 dependencies = [
  "age",
  "clap",
@@ -971,8 +966,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-transaction-monitor"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-transaction-monitor.git?tag=v0.8.11#d1dd8a84b9fdc074e18a15ee8d8dedcbb9825975"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-transaction-monitor.git?tag=v0.8.12#fb4ebbfdf652db8cbd212fcd6eb7a03d641edf16"
 dependencies = [
  "bitcoin 0.32.102",
  "bitcoin-indexer",
@@ -987,8 +982,8 @@ dependencies = [
 
 [[package]]
 name = "bitvmx-wallet"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-wallet.git?tag=v0.8.11#738a4cd27f7765229719c4f4de65a626a5ccdd9b"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-wallet.git?tag=v0.8.12#8aa2c4f8f1220271f0aa4fe69629a9ce7efec416"
 dependencies = [
  "anyhow",
  "bdk_bitcoind_rpc",
@@ -1207,7 +1202,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -1476,6 +1470,17 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "corepc-types"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fa32f494e25aa816dc5adfed14374676765deb0914b8fe8dfb63058866cce86"
+dependencies = [
+ "bitcoin 0.32.102",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -1842,8 +1847,8 @@ dependencies = [
 
 [[package]]
 name = "emulator"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/BitVMX-CPU?tag=v0.8.11#7d2183fb1b36a582a6d4b0f98308cd5c2f50e6eb"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/BitVMX-CPU?tag=v0.8.12#bb5b7bceebb862e124d12e00927f2b286cfae59d"
 dependencies = [
  "bitcoin-script-riscv",
  "bitvmx-cpu-definitions",
@@ -2960,6 +2965,16 @@ checksum = "3662a38d341d77efecb73caf01420cfa5aa63c0253fd7bc05289ef9f6616e1bf"
 dependencies = [
  "base64 0.13.1",
  "minreq",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jsonrpc"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6188ee56fd18b84bc34c1e9c03f87ff8167d0e708cd22ab8e6e323cc2148c9a6"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -4116,8 +4131,8 @@ dependencies = [
 
 [[package]]
 name = "rust-bitvmx-storage-backend"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-storage-backend.git?tag=v0.8.11#5c52f1572b75007da71f0479850f03e38d68ab5e"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-storage-backend.git?tag=v0.8.12#6761b823b75cb2809159129103812998cb8ff99e"
 dependencies = [
  "age",
  "clap",
@@ -6048,8 +6063,8 @@ dependencies = [
 
 [[package]]
 name = "zk-result"
-version = "0.8.11"
-source = "git+https://github.com/FairgateLabs/rust-bitvmx-zk-proof.git?tag=v0.8.11#13c724669e9c37d48a140f0f7ae33e4a845435f5"
+version = "0.8.12"
+source = "git+https://github.com/FairgateLabs/rust-bitvmx-zk-proof.git?tag=v0.8.12#8af402b45de4dd4be2337eb2d45f6a3eba082132"
 dependencies = [
  "serde",
  "serde_json",
