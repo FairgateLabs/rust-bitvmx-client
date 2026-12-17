@@ -3,7 +3,7 @@ use crate::types::ResultDisposition;
 use core::convert::Into;
 use std::{collections::HashMap, vec};
 
-use bitcoin::{PublicKey, Transaction, Txid};
+use bitcoin::{PublicKey, ScriptBuf, Transaction, Txid};
 use bitcoin_coordinator::TransactionStatus;
 use key_manager::winternitz::WinternitzType;
 use protocol_builder::{
@@ -17,7 +17,7 @@ use protocol_builder::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -1061,20 +1061,23 @@ impl FullPenalizationProtocol {
         let tx = protocol.transaction_to_send(&name, &args)?;
         let txid = tx.compute_txid();
 
+        let (_wt_index, op_index, _member_index) = extract_triple_index(name)?;
         let committee =
             self.committee(context, self.full_penalization_data(context)?.committee_id)?;
 
-        // Speedup data
-        let speedup_utxo = Utxo::new(
-            txid,
-            0,
-            SPEEDUP_VALUE,
-            &committee.members[self.ctx.my_idx].dispute_key,
-        );
+        // Only the challenged operator owns the speedup output.
+        let operator_key = committee
+            .members
+            .get(op_index)
+            .ok_or_else(|| {
+                BitVMXError::InvalidParameter(format!("Operator index {op_index} out of range"))
+            })?
+            .dispute_key;
+        let speedup_utxo = wt_disabler_speedup(&tx, self.ctx.my_idx, op_index, &operator_key)?;
 
         debug!(id = self.ctx.my_idx, "Signed {}, txid: {}.", name, txid);
 
-        Ok((tx, Some(speedup_utxo.into())))
+        Ok((tx, speedup_utxo.map(Into::into)))
     }
 
     fn wt_cosign_disabler_tx<BC: BitcoinCoordinatorApi>(
@@ -1762,6 +1765,46 @@ impl FullPenalizationProtocol {
     }
 }
 
+/// Speedup data for `WT_DISABLER_TX`.
+///
+/// The transaction's only output pays the challenged operator's dispute key, so only the operator
+/// can spend it in a CPFP. Every other dispatcher gets `None` (the transaction is still
+/// dispatched), and so does the operator if the output does not have the expected shape.
+fn wt_disabler_speedup(
+    tx: &Transaction,
+    my_idx: usize,
+    op_index: usize,
+    op_dispute_key: &PublicKey,
+) -> Result<Option<Utxo>, BitVMXError> {
+    if my_idx != op_index {
+        return Ok(None);
+    }
+    let Some(vout) = tx.output.len().checked_sub(1) else {
+        warn!(
+            "WT disabler {} has no outputs; no speedup",
+            tx.compute_txid()
+        );
+        return Ok(None);
+    };
+    let output = &tx.output[vout];
+    let expected = ScriptBuf::new_p2wpkh(&op_dispute_key.wpubkey_hash().map_err(|_| {
+        BitVMXError::InvalidParameter("Operator dispute key is not compressed".to_string())
+    })?);
+    if output.script_pubkey != expected || output.value.to_sat() != SPEEDUP_VALUE {
+        warn!(
+            "WT disabler {} speedup output does not match the operator key; no speedup",
+            tx.compute_txid()
+        );
+        return Ok(None);
+    }
+    Ok(Some(Utxo::new(
+        tx.compute_txid(),
+        vout as u32,
+        SPEEDUP_VALUE,
+        op_dispute_key,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1785,6 +1828,64 @@ mod tests {
                 .unwrap()
                 .public_key(&Secp256k1::new()),
         )
+    }
+
+    fn disabler_tx(outputs: Vec<(u64, ScriptBuf)>) -> Transaction {
+        Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: outputs
+                .into_iter()
+                .map(|(value, script_pubkey)| bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(value),
+                    script_pubkey,
+                })
+                .collect(),
+        }
+    }
+
+    fn p2wpkh(key: &PublicKey) -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&key.wpubkey_hash().unwrap())
+    }
+
+    #[test]
+    fn wt_disabler_speedup_is_only_for_the_operator() {
+        let op_key = test_key(7);
+        let tx = disabler_tx(vec![(SPEEDUP_VALUE, p2wpkh(&op_key))]);
+
+        let utxo = wt_disabler_speedup(&tx, 2, 2, &op_key).unwrap().unwrap();
+        assert_eq!(utxo.txid, tx.compute_txid());
+        assert_eq!(utxo.vout, 0);
+        assert_eq!(utxo.amount, SPEEDUP_VALUE);
+        assert_eq!(utxo.pub_key, op_key);
+
+        for member in [0usize, 1, 3, 4] {
+            assert!(wt_disabler_speedup(&tx, member, 2, &op_key)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn wt_disabler_speedup_is_none_for_an_unexpected_output() {
+        let op_key = test_key(7);
+        let other = test_key(8);
+
+        let wrong_script = disabler_tx(vec![(SPEEDUP_VALUE, p2wpkh(&other))]);
+        assert!(wt_disabler_speedup(&wrong_script, 2, 2, &op_key)
+            .unwrap()
+            .is_none());
+
+        let wrong_value = disabler_tx(vec![(SPEEDUP_VALUE + 1, p2wpkh(&op_key))]);
+        assert!(wt_disabler_speedup(&wrong_value, 2, 2, &op_key)
+            .unwrap()
+            .is_none());
+
+        let no_outputs = disabler_tx(vec![]);
+        assert!(wt_disabler_speedup(&no_outputs, 2, 2, &op_key)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
