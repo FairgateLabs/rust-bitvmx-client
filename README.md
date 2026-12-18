@@ -239,9 +239,10 @@ A `Request`-scoped report is delivered to whoever issued that request, not to L2
 | `UtxoProbablyUnreachable { txid, vout }` | A watched output is spent, but its spender is in no block the indexer holds: it was spent before the indexed window, or in a block not read yet, and then the spender is still reported. The subscription stays. |
 | `FeeRateTooHigh { estimated, max }` | The estimated fee rate exceeded the configured cap; nothing was dispatched. |
 | `MaxFeeRateReached { txid, effective_fee_rate }` | A speedup hit the fee cap. No further boosts will be applied. |
-| `InsufficientFunds { available, required }` | A funding UTXO could not cover a speedup fee. |
-| `FundingNotAvailable` | No funding UTXO is available at all. |
+| `InsufficientFunds { channel, available, required }` | A funding UTXO of the coordinator's funding channel `channel` could not cover a speedup fee. |
+| `FundingNotAvailable { channel }` | No funding UTXO is available in the coordinator's funding channel `channel`. |
 | `InvalidFundingUtxo { amount, min_required }` | A funding UTXO was provided but is unusable. |
+| `DuplicateFundingUtxo { txid, vout, channel }` | A funding UTXO was provided that is already registered, so it was ignored. |
 | `UndecodableWitness { txid }` | A confirmed transaction that the program has to answer carries a witness the client cannot decode, so the program cannot answer it. Program-scoped. |
 
 `detail` is optional free text for logs and operators; never match on it.

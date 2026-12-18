@@ -116,6 +116,10 @@ introduce breaking changes between versions.
     the step back without sending the report twice.
 - `ErrorReportKind` gains `TransactionUnreachable { txid }`, `UtxoProbablyUnreachable { txid, vout }`, and
   `SpeedupFailed { txid }`.
+- Following the rust-bitvmx-bitcoin funding channels:
+  - `ErrorReportKind::InsufficientFunds` gains a `channel` field, and
+    `FundingNotAvailable` becomes `FundingNotAvailable { channel }`. `channel` is the coordinator funding channel.
+  - `ErrorReportKind` gains `DuplicateFundingUtxo { txid, vout, channel }`, a node-scoped report sent when a funding UTXO is already registered (in funding channel `channel`) and was ignored.
 
 ## 0.8.7
 

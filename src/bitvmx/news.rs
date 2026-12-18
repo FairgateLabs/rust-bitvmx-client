@@ -474,17 +474,19 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
         let broker_channel = &self.program_context.broker_channel;
         match coordinator_news {
             CoordinatorNews::InsufficientFunds {
+                channel,
                 available,
                 required,
             } => {
                 info!(
-                    "Insufficient funds for transaction. Available: {}, Required: {}",
-                    available, required
+                    "Insufficient funds for transaction in funding channel {}. Available: {}, Required: {}",
+                    channel, available, required
                 );
                 // No txid or context, so the program cannot be identified.
                 self.reporter.coordinator_news(
                     None,
                     ErrorReportKind::InsufficientFunds {
+                        channel: channel.clone(),
                         available: *available,
                         required: *required,
                     },
@@ -587,11 +589,13 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                     broker_channel,
                 )?;
             }
-            CoordinatorNews::FundingNotAvailable => {
-                error!("No funding UTXO is available");
+            CoordinatorNews::FundingNotAvailable { channel } => {
+                error!("No funding UTXO is available in funding channel {}", channel);
                 self.reporter.coordinator_news(
                     None,
-                    ErrorReportKind::FundingNotAvailable,
+                    ErrorReportKind::FundingNotAvailable {
+                        channel: channel.clone(),
+                    },
                     broker_channel,
                 )?;
             }
@@ -608,6 +612,25 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                     ErrorReportKind::InvalidFundingUtxo {
                         amount: *amount,
                         min_required: *min_required,
+                    },
+                    broker_channel,
+                )?;
+            }
+            CoordinatorNews::DuplicateFundingUtxo {
+                txid,
+                vout,
+                channel,
+            } => {
+                error!(
+                    "Funding UTXO {}:{} is already registered in funding channel {}; ignored",
+                    txid, vout, channel
+                );
+                self.reporter.coordinator_news(
+                    None,
+                    ErrorReportKind::DuplicateFundingUtxo {
+                        txid: *txid,
+                        vout: *vout,
+                        channel: channel.clone(),
                     },
                     broker_channel,
                 )?;
