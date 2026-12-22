@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::rc::Rc;
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -647,7 +644,7 @@ mod tests {
         let mut participants = vec![env.self_address().unwrap()];
         participants.extend(additional_participants);
         let store = env.context.leader_broadcast_helper.store.clone();
-        Program::new(
+        Program::setup(
             program_id,
             PROGRAM_TYPE_AGGREGATED_KEY,
             participants,

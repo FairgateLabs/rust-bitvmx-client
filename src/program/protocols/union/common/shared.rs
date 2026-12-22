@@ -15,18 +15,18 @@ pub fn get_dispute_core_pid(committee_id: Uuid, pubkey: &PublicKey) -> Uuid {
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn get_accept_pegin_pid(committee_id: Uuid, slot_index: usize) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(committee_id.as_bytes());
-    hasher.update(&slot_index.to_be_bytes());
+    hasher.update(slot_index.to_be_bytes());
     hasher.update("accept_pegin");
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn get_advance_funds_pid(committee_id: Uuid, slot_index: usize) -> Uuid {
@@ -34,23 +34,23 @@ pub fn get_advance_funds_pid(committee_id: Uuid, slot_index: usize) -> Uuid {
     // never triggered twice for the same operator and slot.
     let mut hasher = Sha256::new();
     hasher.update(committee_id.as_bytes());
-    hasher.update(&slot_index.to_be_bytes());
+    hasher.update(slot_index.to_be_bytes());
     hasher.update("advance_funds");
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn get_user_take_pid(committee_id: Uuid, slot_index: usize) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(committee_id.as_bytes());
-    hasher.update(&slot_index.to_be_bytes());
+    hasher.update(slot_index.to_be_bytes());
     hasher.update("user_take");
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn get_take_aggreated_key_pid(committee_id: Uuid) -> Uuid {
@@ -60,7 +60,7 @@ pub fn get_take_aggreated_key_pid(committee_id: Uuid) -> Uuid {
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn get_dispute_aggregated_key_pid(committee_id: Uuid) -> Uuid {
@@ -70,7 +70,7 @@ pub fn get_dispute_aggregated_key_pid(committee_id: Uuid) -> Uuid {
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn get_dispute_pair_aggregated_key_pid(committee_id: Uuid, idx_a: usize, idx_b: usize) -> Uuid {
@@ -83,8 +83,8 @@ pub fn get_dispute_pair_aggregated_key_pid(committee_id: Uuid, idx_a: usize, idx
     };
 
     hasher.update(committee_id.as_bytes());
-    hasher.update(&min_i.to_be_bytes());
-    hasher.update(&max_i.to_be_bytes());
+    hasher.update(min_i.to_be_bytes());
+    hasher.update(max_i.to_be_bytes());
     hasher.update("pairwise_aggregated_key");
 
     let hash = hasher.finalize();
@@ -107,8 +107,8 @@ pub fn get_dispute_channel_pid(committee_id: Uuid, op_index: usize, wt_index: us
     let mut hasher = Sha256::new();
 
     hasher.update(committee_id.as_bytes());
-    hasher.update(&op_index.to_be_bytes());
-    hasher.update(&wt_index.to_be_bytes());
+    hasher.update(op_index.to_be_bytes());
+    hasher.update(wt_index.to_be_bytes());
     hasher.update("dispute_channel");
 
     let hash = hasher.finalize();
@@ -122,7 +122,7 @@ pub fn get_full_penalization_pid(committee_id: Uuid) -> Uuid {
 
     // Get the result as a byte array
     let hash = hasher.finalize();
-    return Uuid::from_bytes(hash[0..16].try_into().unwrap());
+    Uuid::from_bytes(hash[0..16].try_into().unwrap())
 }
 
 pub fn indexed_name(prefix: &str, index: usize) -> String {

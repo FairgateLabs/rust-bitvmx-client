@@ -35,7 +35,7 @@ pub(super) fn create_program(
     participants: Vec<CommsAddress>,
 ) -> Rc<Storage> {
     let store = env.bitvmx.get_store();
-    Program::new(
+    Program::setup(
         program_id,
         PROGRAM_TYPE_AGGREGATED_KEY,
         participants,

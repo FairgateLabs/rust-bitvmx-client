@@ -21,9 +21,10 @@ introduce breaking changes between versions.
   When a `GenerateZKP` job succeeds, the requester now receives `ZKPResult(uuid, proof, journal)`
   directly, so no follow-up request is needed. Use `GetZKPExecutionResult(uuid)` to query a job's
   status or result, which answers `ZKPResult`, `ProofNotReady`, `ProofGenerationError`, or `ApiError`.
+- **BREAKING**: Renamed `Program::new` to `Program::setup`, since it persists a program rather than returning one.
 - **BREAKING**: Added operation-specific timeout arguments. `Setup` and `SetupKey` now accept an optional overall
   setup timeout in seconds, `GenerateZKP` accepts an optional prover execution timeout in seconds,
-  `Program::new` accepts an optional setup `Duration`, and protocol `execute_job` accepts an optional
+  `Program::setup` accepts an optional setup `Duration`, and protocol `execute_job` accepts an optional
   per-attempt job `Duration`. `None` currently falls back to one hour for setup and 900 seconds for dispatcher jobs. Protocol implementations are required to
   select explicit, operation-appropriate timeouts for production use rather than relying on these
   compatibility defaults.

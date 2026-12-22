@@ -118,6 +118,9 @@ pub enum ErrorNews {
     Coordinator(CoordinatorNews),
 }
 
+/// Transaction ids and transaction outputs (`(txid, vout)`) to monitor.
+pub type TransactionsToMonitor = (Vec<Txid>, Vec<(Txid, u32)>);
+
 #[enum_dispatch]
 pub trait ProtocolHandler {
     fn context(&self) -> &ProtocolContext;
@@ -155,7 +158,7 @@ pub trait ProtocolHandler {
                 .unwrap_or(None)
                 .unwrap_or(VariableTypes::Number(finality))
                 .number()
-                .unwrap_or(finality) as u32,
+                .unwrap_or(finality),
         )
     }
 
@@ -264,7 +267,7 @@ pub trait ProtocolHandler {
     fn get_transactions_to_monitor<BC: BitcoinCoordinatorApi>(
         &self,
         program_context: &ProgramContext<BC>,
-    ) -> Result<(Vec<Txid>, Vec<(Txid, u32)>), BitVMXError> {
+    ) -> Result<TransactionsToMonitor, BitVMXError> {
         // Try to load protocol, but if it doesn't exist (e.g., protocols without transactions),
         // return empty vectors
         let protocol = match self.load_protocol() {
@@ -539,14 +542,10 @@ pub trait ProtocolHandler {
             }
 
             let signature = protocol
-                .input_taproot_script_spend_signature(
-                    name,
-                    input_index as usize,
-                    input.leaf_index as usize,
-                )?
+                .input_taproot_script_spend_signature(name, input_index, input.leaf_index as usize)?
                 .ok_or_else(|| BitVMXError::MissingInputSignature {
                     tx_name: name.to_string(),
-                    input_index: input_index as usize,
+                    input_index,
                     script_index: Some(input.leaf_index as usize),
                 })?;
             spending_args.push_taproot_signature(signature)?;
@@ -567,7 +566,7 @@ pub trait ProtocolHandler {
                     .input_taproot_script_spend_signature(name, input_index, 0)?
                     .ok_or_else(|| BitVMXError::MissingInputSignature {
                         tx_name: name.to_string(),
-                        input_index: input_index,
+                        input_index,
                         script_index: None,
                     })?;
                 let mut spending_args = InputArgs::new_taproot_script_args(0);
@@ -576,9 +575,10 @@ pub trait ProtocolHandler {
             }
         }
 
-        Ok(protocol.transaction_to_send(name, &all_input_args.as_slice())?)
+        Ok(protocol.transaction_to_send(name, all_input_args.as_slice())?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_witness_for_tx<BC: BitcoinCoordinatorApi>(
         &self,
         name: &str,
@@ -623,7 +623,7 @@ pub trait ProtocolHandler {
         let script = if let Some(scripts) = scripts {
             scripts[leaf as usize].clone()
         } else {
-            protocol.get_script_to_spend(&name, input_index, leaf)?
+            protocol.get_script_to_spend(name, input_index, leaf)?
         };
 
         let mut names = vec![];
@@ -649,7 +649,7 @@ pub trait ProtocolHandler {
                 "Program {}:{} Witness data decoded: {}",
                 self.context().id,
                 names[i],
-                hex::encode(&data[i].message_bytes())
+                hex::encode(data[i].message_bytes())
             );
             program_context.witness.set_witness(
                 &self.context().id,
@@ -729,9 +729,9 @@ pub trait ProtocolHandler {
                 return Ok(i as u32);
             }
         }
-        return Err(BitVMXError::InvalidTransactionName(
+        Err(BitVMXError::InvalidTransactionName(
             "The tx did not consume the expected output".to_string(),
-        ));
+        ))
     }
 
     fn checked_sub(&self, amount: u64, value_to_subtract: u64) -> Result<u64, BitVMXError> {
@@ -822,6 +822,7 @@ pub trait ProtocolHandler {
         ]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_connection_with_scripts<
         V: Into<AmountType> + std::fmt::Debug + std::clone::Clone,
         BC: BitcoinCoordinatorApi,
@@ -855,7 +856,7 @@ pub trait ProtocolHandler {
         let (_mine_speedup, other_speedup) = speedup_keys;
 
         //add a tiemouet leaf to the possible leaves
-        let timeout_input = scripts::timelock(timelock_blocks, &aggregated, SignMode::Aggregate);
+        let timeout_input = scripts::timelock(timelock_blocks, aggregated, SignMode::Aggregate);
         leaves.push(timeout_input);
         for (pos, leave) in leaves.iter_mut().enumerate() {
             leave.set_assert_leaf_id(pos as u32);
@@ -866,7 +867,7 @@ pub trait ProtocolHandler {
         let mut connection_leaf = scripts::check_signature(aggregated, SignMode::Aggregate);
         connection_leaf.set_assert_leaf_id(0);
         let mut timeout_leaf =
-            scripts::timelock(2 * timelock_blocks, &aggregated, SignMode::Aggregate);
+            scripts::timelock(2 * timelock_blocks, aggregated, SignMode::Aggregate);
         timeout_leaf.set_assert_leaf_id(1);
         let connector_leaves = vec![connection_leaf, timeout_leaf];
 
@@ -884,7 +885,7 @@ pub trait ProtocolHandler {
         )?;
 
         // creates the speedup output where the input will be commited
-        let output_type = OutputType::taproot(amount_speedup, &aggregated, &leaves)?;
+        let output_type = OutputType::taproot(amount_speedup, aggregated, &leaves)?;
         protocol.add_transaction_output(to, &output_type)?;
         let last = protocol.get_output_count(to)? - 1;
         self.add_vout_to_monitor(context, to, last)?;
@@ -978,11 +979,12 @@ pub trait ProtocolHandler {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_action(
         &self,
         protocol: &mut Protocol,
         utxo_action: &PartialUtxo,
-        leaves: &Vec<usize>,
+        leaves: &[usize],
         speedup_pub: &PublicKey,
         role: &ParticipantRole,
         claim: &str,
@@ -1010,7 +1012,7 @@ pub trait ProtocolHandler {
         })?;
         protocol.add_external_transaction(&external_action(role, action_number))?;
         protocol.add_unknown_outputs(&external_action(role, action_number), utxo_action.1)?;
-        protocol.add_transaction_output(&external_action(role, action_number), &output_type)?;
+        protocol.add_transaction_output(&external_action(role, action_number), output_type)?;
         protocol.add_connection(
             &format!("EXTERNAL_ACTION__{:?}_WINS", role),
             &external_action(role, action_number),
@@ -1019,7 +1021,7 @@ pub trait ProtocolHandler {
             InputSpec::Auto(
                 SighashType::taproot_all(),
                 SpendMode::Scripts {
-                    leaves: leaves.clone(),
+                    leaves: leaves.to_owned(),
                 },
             ),
             None,
@@ -1031,7 +1033,7 @@ pub trait ProtocolHandler {
             protocol,
             &action_wins(role, action_number),
             speedup_dust,
-            &speedup_pub,
+            speedup_pub,
         )?;
 
         Ok(())

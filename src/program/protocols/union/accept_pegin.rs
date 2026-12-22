@@ -87,12 +87,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         let speedup_key = program_context
             .key_manager
             .next_keypair(BitcoinKeyType::P2tr)?;
-        let mut keys = vec![];
-
-        keys.push((
-            SPEEDUP_KEY.to_string(),
-            PublicKeyType::Public(speedup_key.clone()),
-        ));
+        let keys = vec![(SPEEDUP_KEY.to_string(), PublicKeyType::Public(speedup_key))];
 
         program_context.globals.set_var(
             &self.ctx.id,
@@ -141,7 +136,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         protocol.add_connection(
             "pegin_funds_conn",
             REQUEST_PEGIN_TX,
-            OutputType::taproot(pegin_request.amount, &take_aggregated_key, &leaves)?.into(),
+            OutputType::taproot(pegin_request.amount, take_aggregated_key, &leaves)?.into(),
             ACCEPT_PEGIN_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
@@ -160,7 +155,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         protocol.add_connection(
             "accept_enabler_conn",
             REQUEST_PEGIN_TX,
-            OutputType::taproot(enabler_value(), &take_aggregated_key, &enabler_scripts)?.into(),
+            OutputType::taproot(enabler_value(), take_aggregated_key, &enabler_scripts)?.into(),
             ACCEPT_PEGIN_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
@@ -173,7 +168,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         )?;
 
         let accept_pegin_output =
-            OutputType::taproot(user_output_amount, &take_aggregated_key, &[])?;
+            OutputType::taproot(user_output_amount, take_aggregated_key, &[])?;
         protocol.add_transaction_output(ACCEPT_PEGIN_TX, &accept_pegin_output)?;
 
         let mut take0_scripts = vec![];
@@ -195,7 +190,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         // Etake0
         // TODO: Optimize output value calculation. It should pay CANCEL_TAKE0_TX fee + SPEEDUP_VALUE
         let etake_output =
-            OutputType::taproot(2 * SPEEDUP_VALUE, &take_aggregated_key, &take0_scripts)?;
+            OutputType::taproot(2 * SPEEDUP_VALUE, take_aggregated_key, &take0_scripts)?;
         protocol.add_transaction_output(ACCEPT_PEGIN_TX, &etake_output)?;
 
         let committee = self.committee(context, pegin_request.committee_id)?;
@@ -258,7 +253,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
             create_transaction_reference(
                 &mut protocol,
                 kickoff_tx_name,
-                &mut vec![operator_take_enabler.clone()],
+                &mut [operator_take_enabler.clone()],
             )?;
 
             self.create_operator_take_transaction(
@@ -282,7 +277,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
             create_transaction_reference(
                 &mut protocol,
                 reveal_tx_name,
-                &mut vec![operator_won_enabler.clone()],
+                &mut [operator_won_enabler.clone()],
             )?;
 
             self.create_operator_won_transaction(
@@ -433,7 +428,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         let pegin_request: PegInRequest = self.pegin_request(program_context)?;
         let take_aggregated_key = pegin_request.take_aggregated_key;
 
-        self.send_pegin_accepted(&program_context, &take_aggregated_key)?;
+        self.send_pegin_accepted(program_context, &take_aggregated_key)?;
 
         info!(
             id = self.ctx.my_idx,
@@ -468,14 +463,14 @@ impl AcceptPegInProtocol {
         dispute_protocol_id: Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_protocol_id,
                 &indexed_name(OPERATOR_TAKE_ENABLER, slot_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn operator_won_enabler<BC: BitcoinCoordinatorApi>(
@@ -484,14 +479,14 @@ impl AcceptPegInProtocol {
         dispute_protocol_id: Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_protocol_id,
                 &indexed_name(OPERATOR_WON_ENABLER, slot_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn send_pegin_accepted<BC: BitcoinCoordinatorApi>(
@@ -503,13 +498,13 @@ impl AcceptPegInProtocol {
 
         let message_id = MessageId::new_string_id(ACCEPT_PEGIN_TX, 0, 2); // 2 corresponds to key spend (it's equal to scripts_len())
         let nonce = context.key_manager.get_my_pub_nonce(
-            &take_aggregated_key,
+            take_aggregated_key,
             &self.ctx.protocol_name,
             &message_id,
         )?;
 
         let signature = context.key_manager.get_my_partial_signature(
-            &take_aggregated_key,
+            take_aggregated_key,
             &self.ctx.protocol_name,
             &message_id,
         )?;
@@ -581,6 +576,7 @@ impl AcceptPegInProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_operator_take_transaction(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
@@ -627,11 +623,12 @@ impl AcceptPegInProtocol {
 
         // Speed up transaction (Operator pay for it)
         let pb = ProtocolBuilder {};
-        pb.add_speedup_output(protocol, operator_take_tx_name, SPEEDUP_VALUE, &speedup_key)?;
+        pb.add_speedup_output(protocol, operator_take_tx_name, SPEEDUP_VALUE, speedup_key)?;
 
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_operator_won_transaction(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
@@ -680,7 +677,7 @@ impl AcceptPegInProtocol {
 
         // Speed up transaction (Operator pay for it)
         let pb = ProtocolBuilder {};
-        pb.add_speedup_output(protocol, operator_won_tx_name, SPEEDUP_VALUE, &speedup_key)?;
+        pb.add_speedup_output(protocol, operator_won_tx_name, SPEEDUP_VALUE, speedup_key)?;
 
         Ok(())
     }
@@ -922,11 +919,11 @@ impl AcceptPegInProtocol {
         &self,
         context: &ProgramContext<BC>,
     ) -> Result<PublicKey, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(&self.ctx.id, SPEEDUP_KEY)?
             .unwrap()
-            .pubkey()?)
+            .pubkey()
     }
 
     fn update_operator_take_utxo<BC: BitcoinCoordinatorApi>(
@@ -940,7 +937,7 @@ impl AcceptPegInProtocol {
         );
         context.globals.set_var(
             &self.pegin_request(context)?.committee_id,
-            &LAST_OPERATOR_TAKE_UTXO,
+            LAST_OPERATOR_TAKE_UTXO,
             VariableTypes::Utxo(utxo),
         )?;
         Ok(())
@@ -951,7 +948,7 @@ impl AcceptPegInProtocol {
         context: &ProgramContext<BC>,
     ) -> Result<PublicKey, BitVMXError> {
         let committee = self.committee(context, self.pegin_request(context)?.committee_id)?;
-        Ok(committee.members[self.ctx.my_idx].dispute_key.clone())
+        Ok(committee.members[self.ctx.my_idx].dispute_key)
     }
 
     fn clean_reveal_in_progress<BC: BitcoinCoordinatorApi>(

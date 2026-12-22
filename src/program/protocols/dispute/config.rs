@@ -35,6 +35,7 @@ pub struct DisputeConfiguration {
 impl DisputeConfiguration {
     pub const NAME: &'static str = "dispute_configuration";
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: Uuid,
         operators_aggregated_pub: PublicKey,
@@ -116,7 +117,7 @@ pub struct ConfigResult {
     pub force_condition: ForceCondition,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct ForceFailConfiguration {
     pub prover_force_second_nary: bool,
     pub fail_input_tx: Option<String>,
@@ -131,17 +132,6 @@ impl Default for ConfigResult {
             fail_config_verifier: None,
             force_challenge: ForceChallenge::No,
             force_condition: ForceCondition::No,
-        }
-    }
-}
-
-impl Default for ForceFailConfiguration {
-    fn default() -> Self {
-        Self {
-            prover_force_second_nary: false,
-            fail_input_tx: None,
-            main: ConfigResult::default(),
-            read: ConfigResult::default(),
         }
     }
 }

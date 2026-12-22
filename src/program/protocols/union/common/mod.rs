@@ -103,7 +103,7 @@ pub fn send_dispute_tx_notification<BC: BitcoinCoordinatorApi>(
 pub fn create_transaction_reference(
     protocol: &mut protocol_builder::builder::Protocol,
     tx_name: &str,
-    utxos: &mut Vec<PartialUtxo>,
+    utxos: &mut [PartialUtxo],
 ) -> Result<(), BitVMXError> {
     if utxos.is_empty() {
         return Err(BitVMXError::InvalidParameter("UTXOs list is empty".into()));
@@ -257,7 +257,7 @@ pub fn get_initial_deposit_output_type(
     internal_key: &PublicKey,
     script: &[ProtocolScript],
 ) -> Result<OutputType, BitVMXError> {
-    Ok(OutputType::taproot(amount, &internal_key, script)?)
+    Ok(OutputType::taproot(amount, internal_key, script)?)
 }
 
 /// Size in vB used for every output in `estimate_fee`: a P2TR output (8 value + 1 length + 34
@@ -442,10 +442,8 @@ impl<'a> InputSigningInfo<'a> {
         id: &str,
         protocol: &mut Protocol,
     ) -> Result<InputArgs, BitVMXError> {
-        let spend_mode = if script_index.is_some() {
-            SpendMode::Script {
-                leaf: script_index.unwrap(),
-            }
+        let spend_mode = if let Some(leaf) = script_index {
+            SpendMode::Script { leaf }
         } else {
             SpendMode::KeyOnly {
                 key_path_sign: SignMode::Single,
@@ -453,12 +451,12 @@ impl<'a> InputSigningInfo<'a> {
         };
 
         let signatures = protocol
-            .sign_taproot_input(name, input_index, &spend_mode, key_manager, &id)
+            .sign_taproot_input(name, input_index, &spend_mode, key_manager, id)
             .map_err(|e| BitVMXError::ErrorSigningInput {
                 tx_name: name.to_string(),
                 input_index,
                 script_index: None,
-                source: e,
+                source: Box::new(e),
             })?;
 
         let (sig_index, mut args) = if let Some(script_idx) = script_index {
@@ -470,7 +468,7 @@ impl<'a> InputSigningInfo<'a> {
             tx_name: name.to_string(),
             input_index,
             script_index,
-            source: ProtocolBuilderError::MissingSignature,
+            source: Box::new(ProtocolBuilderError::MissingSignature),
         })?;
 
         args.push_taproot_signature(signature)?;
@@ -490,7 +488,7 @@ impl<'a> InputSigningInfo<'a> {
                 tx_name: name.to_string(),
                 input_index,
                 script_index: None,
-                source: e,
+                source: Box::new(e),
             })?;
         let mut args = InputArgs::new_segwit_args();
         args.push_ecdsa_signature(signature)?;

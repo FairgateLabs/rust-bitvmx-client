@@ -92,7 +92,7 @@ fn next_power_of_two(n: usize) -> usize {
 
     // Calculate next power of two using log2 and bit shifting
     let exponent = (usize::BITS - n.leading_zeros()) as usize;
-    return 1 << exponent; // 2^exponent
+    1 << exponent // 2^exponent
 }
 
 fn hash_merkle_branches(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
@@ -146,8 +146,7 @@ fn build_merkle_tree_store(txs: &[Transaction], witness: bool) -> Vec<Option<[u8
     }
 
     // Start the array offset after the last transaction and adjusted to the next power of two
-    let mut offset = next_pot;
-    for i in (0..array_size - 1).step_by(2) {
+    for (offset, i) in (next_pot..).zip((0..array_size - 1).step_by(2)) {
         merkles[offset] = match (merkles[i], merkles[i + 1]) {
             // When there is no left child node, the parent is None too
             (None, _) => None,
@@ -160,14 +159,13 @@ fn build_merkle_tree_store(txs: &[Transaction], witness: bool) -> Vec<Option<[u8
             // of the concatenation of the left and right children
             (Some(left), Some(right)) => Some(hash_merkle_branches(&left, &right)),
         };
-        offset += 1;
     }
 
     merkles
 }
 
 fn build_merkle_branch(
-    merkle_tree: &Vec<Option<[u8; 32]>>,
+    merkle_tree: &[Option<[u8; 32]>],
     tx_count: u32,
     tx_index: u32,
 ) -> Result<MerkleBranch, SPVError> {
@@ -183,7 +181,7 @@ fn build_merkle_branch(
     let mut level_size = tx_count;
     while level_size > 1 {
         let target_offset;
-        if current_node_offset % 2 == 0 {
+        if current_node_offset.is_multiple_of(2) {
             // Target is left hand side, use right hand side
             target_offset = std::cmp::min(current_node_offset + 1, level_size - 1)
         } else {
@@ -200,13 +198,13 @@ fn build_merkle_branch(
         level_offset += level_size;
         current_node_offset /= 2;
         path_index += 1;
-        level_size = (level_size + 1) / 2;
+        level_size = level_size.div_ceil(2);
     }
 
     Ok(MerkleBranch { hashes, path })
 }
 
-fn get_merkle_tree_root_hex(merkle_tree: &Vec<Option<[u8; 32]>>) -> Result<String, SPVError> {
+fn get_merkle_tree_root_hex(merkle_tree: &[Option<[u8; 32]>]) -> Result<String, SPVError> {
     let last = merkle_tree.last().ok_or(SPVError::InvalidMerkleTree)?;
     Ok(
         to_swapped_bytes32(last.as_ref().ok_or(SPVError::InvalidMerkleTree)?)

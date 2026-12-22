@@ -11,7 +11,9 @@ use crate::{
     errors::{BitVMXError, DispatcherResultError, ProgramError},
     program::{
         participant::{get_comms_address_by_pubkey_hash, validate_participants},
-        protocols::protocol_handler::{new_protocol_type, ErrorNews, ProtocolHandler, ProtocolType},
+        protocols::protocol_handler::{
+            new_protocol_type, ErrorNews, ProtocolHandler, ProtocolType,
+        },
         setup::{SetupEngine, SetupEngineState, StepState},
     },
     signature_verifier::OperatorVerificationStore,
@@ -29,20 +31,17 @@ use serde::{
 };
 use serde_json::Value;
 use std::{rc::Rc, time::Duration};
-use storage_backend::{
-    error::StorageError,
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{error::StorageError, key::StorageKey, storage::Storage};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::participant::CommsAddress;
 
-#[derive(PartialEq, Clone, Serialize, Deserialize, Debug)]
+#[derive(PartialEq, Clone, Serialize, Deserialize, Debug, Default)]
 pub enum ProgramState {
     /// Program is in setup phase using SetupEngine.
     /// The actual setup flow is managed by SetupEngine.
+    #[default]
     SettingUp,
 
     /// Waiting data
@@ -53,12 +52,6 @@ pub enum ProgramState {
 
     /// Setup failed unrecoverably. Terminal: L2 has been told and the program is no longer driven.
     Failed,
-}
-
-impl Default for ProgramState {
-    fn default() -> Self {
-        ProgramState::SettingUp
-    }
 }
 
 impl ProgramState {
@@ -277,8 +270,8 @@ impl Program {
         SetupEngine::new(step_names, total_participants)
     }
 
-    /// Creates and initializes a new Program instance
-    pub fn new<BC: BitcoinCoordinatorApi>(
+    /// Validates the participants, then creates and persists a new program in the setting-up state.
+    pub fn setup<BC: BitcoinCoordinatorApi>(
         program_id: Uuid,
         program_type: &str,
         peers: Vec<CommsAddress>,
@@ -444,7 +437,7 @@ impl Program {
                 // After all setup steps complete, sign and finalize
                 if is_complete {
                     self.protocol.sign(&program_context.key_manager)?;
-                    self.protocol.setup_complete(&program_context)?;
+                    self.protocol.setup_complete(program_context)?;
                     self.start_monitoring(program_context)?;
                     self.state = ProgramState::Ready;
                     program_context
@@ -901,12 +894,7 @@ impl Program {
                     "Program::process_comms_message() - Routing {:?} to receive_setup_data()",
                     msg_type
                 );
-                return self.receive_setup_data(
-                    data,
-                    msg_type.clone(),
-                    comms_address,
-                    program_context,
-                );
+                return self.receive_setup_data(data, *msg_type, comms_address, program_context);
             }
         }
 
@@ -968,13 +956,9 @@ impl Program {
         context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        let disposition = self.protocol.notify_news(
-            tx_id,
-            vout,
-            tx_status.clone(),
-            context,
-            program_context,
-        )?;
+        let disposition =
+            self.protocol
+                .notify_news(tx_id, vout, tx_status.clone(), context, program_context)?;
 
         // Send transaction notification to L2 channel, only for a transaction's own news and when the protocol kept its reaction
         if disposition == ResultDisposition::Success && vout.is_none() {
@@ -1168,7 +1152,7 @@ mod tests {
         let dir = TestStorageDir::new("program-new-validation-storage");
         let self_address = env.self_address().unwrap();
 
-        let empty_result = Program::new(
+        let empty_result = Program::setup(
             Uuid::new_v4(),
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![],
@@ -1179,7 +1163,7 @@ mod tests {
         );
         assert!(matches!(empty_result, Err(BitVMXError::InvalidMessage(_))));
 
-        let bad_leader_result = Program::new(
+        let bad_leader_result = Program::setup(
             Uuid::new_v4(),
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![self_address.clone()],
@@ -1198,7 +1182,7 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         )
         .unwrap();
-        let missing_local_result = Program::new(
+        let missing_local_result = Program::setup(
             Uuid::new_v4(),
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![stranger],
@@ -1221,7 +1205,7 @@ mod tests {
         let program_id = Uuid::new_v4();
         let self_address = env.self_address().unwrap();
 
-        Program::new(
+        Program::setup(
             program_id,
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![self_address.clone()],

@@ -140,6 +140,12 @@ impl TxOwnershipTable {
     }
 }
 
+impl Default for TxOwnershipTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn auto_dispatch_timeout<
     T: ProtocolHandler + WithClaimGateConfig,
     BC: BitcoinCoordinatorApi,
@@ -196,7 +202,7 @@ pub fn cancel_timeout<T: ProtocolHandler + WithClaimGateConfig, BC: BitcoinCoord
             &timeout_input_tx(name)
         };
         info!("Cancel timeout tx: {}", tx_to_cancel);
-        let tx_id = protocol_handler.get_transaction_id_by_name(&tx_to_cancel)?;
+        let tx_id = protocol_handler.get_transaction_id_by_name(tx_to_cancel)?;
         program_context
             .bitcoin_coordinator
             .cancel(&[MonitorTarget::Transaction(tx_id)], &dispatch_context)?;
@@ -206,7 +212,7 @@ pub fn cancel_timeout<T: ProtocolHandler + WithClaimGateConfig, BC: BitcoinCoord
         return Ok(());
     };
 
-    let Some((_, Some(next))) = ownership_table.get_tx_and_next(&orig_tx) else {
+    let Some((_, Some(next))) = ownership_table.get_tx_and_next(orig_tx) else {
         return Ok(());
     };
 

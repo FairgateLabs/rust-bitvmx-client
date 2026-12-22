@@ -9,10 +9,7 @@ use bitvmx_job_dispatcher::{dispatcher_job::DispatcherJob, dispatcher_message::D
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{rc::Rc, time::Duration};
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 use tracing::{error, warn};
 use uuid::Uuid;
 

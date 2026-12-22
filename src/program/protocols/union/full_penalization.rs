@@ -428,7 +428,7 @@ impl FullPenalizationProtocol {
     ) -> Result<Vec<Option<PartialUtxo>>, BitVMXError> {
         let data = context
             .globals
-            .get_var(&dispute_core_pid, &WT_INIT_CHALLENGE_UTXOS)?
+            .get_var(&dispute_core_pid, WT_INIT_CHALLENGE_UTXOS)?
             .unwrap()
             .string()?;
 
@@ -443,7 +443,7 @@ impl FullPenalizationProtocol {
     ) -> Result<Vec<Option<ClaimInitUtxos>>, BitVMXError> {
         let data = context
             .globals
-            .get_var(&dispute_core_pid, &CLAIM_INIT_UTXOS)?
+            .get_var(&dispute_core_pid, CLAIM_INIT_UTXOS)?
             .unwrap()
             .string()?;
 
@@ -476,14 +476,14 @@ impl FullPenalizationProtocol {
         slot_index: usize,
         wt_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_core_pid,
                 &double_indexed_name(INPUT_NOT_REVEALED_ENABLER, slot_index, wt_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn create_claim_init_references(
@@ -492,6 +492,8 @@ impl FullPenalizationProtocol {
         committee: &Committee,
         claim_init_utxos: &ClaimInitUtxosByWatchtower,
     ) -> Result<(), BitVMXError> {
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for wt_index in 0..committee.members.len() {
             for op_index in 0..committee.members.len() {
                 if wt_index == op_index
@@ -504,7 +506,7 @@ impl FullPenalizationProtocol {
                 create_transaction_reference(
                     protocol,
                     &double_indexed_name(CLAIM_INIT_TX, wt_index, op_index),
-                    &mut vec![stoppers.wt_stopper, stoppers.op_stopper],
+                    &mut [stoppers.wt_stopper, stoppers.op_stopper],
                 )?;
             }
         }
@@ -520,6 +522,8 @@ impl FullPenalizationProtocol {
         context: &ProgramContext<BC>,
         claim_init_utxos: &ClaimInitUtxosByWatchtower,
     ) -> Result<(), BitVMXError> {
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for op_index in 0..committee.members.len() {
             if committee.members[op_index].role != ParticipantRole::Prover {
                 continue;
@@ -679,6 +683,7 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_operator_disabler<BC: BitcoinCoordinatorApi>(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
@@ -689,9 +694,9 @@ impl FullPenalizationProtocol {
         wt_index: usize,
         initial_deposit_name: &str,
         disabler_directory_utxo: &PartialUtxo,
-        take_enablers: &Vec<PartialUtxo>,
-        initial_deposit_utxos: &Vec<PartialUtxo>,
-        operator_won_enablers: &Vec<PartialUtxo>,
+        take_enablers: &[PartialUtxo],
+        initial_deposit_utxos: &[PartialUtxo],
+        operator_won_enablers: &[PartialUtxo],
         settings: &PacketSettings,
     ) -> Result<(), BitVMXError> {
         let packet_size = committee.packet_size;
@@ -705,13 +710,13 @@ impl FullPenalizationProtocol {
         create_transaction_reference(
             protocol,
             &wt_claim_success_name,
-            &mut vec![wt_claim_success_utxo.clone()],
+            &mut [wt_claim_success_utxo.clone()],
         )?;
 
         // Input to disabler directory from initial deposit UTXO
         protocol.add_connection(
             "funds",
-            &initial_deposit_name,
+            initial_deposit_name,
             (disabler_directory_utxo.1 as usize).into(),
             &op_disabler_directory_name,
             InputSpec::Auto(
@@ -750,7 +755,7 @@ impl FullPenalizationProtocol {
             debug!("{} to {}", initial_deposit_name, op_disabler_name);
             protocol.add_connection(
                 "from_initial_deposit",
-                &initial_deposit_name,
+                initial_deposit_name,
                 (initial_deposit_utxo.1 as usize).into(),
                 &op_disabler_name,
                 InputSpec::Auto(
@@ -859,7 +864,7 @@ impl FullPenalizationProtocol {
             // Connect REVEAL INPUT TX to STOP_OP_WON_TX
             protocol.add_connection(
                 "from_reveal_input",
-                &reveal_name,
+                reveal_name,
                 (operator_won_enablers[slot_index].1 as usize).into(),
                 &stop_op_won_name,
                 InputSpec::Auto(
@@ -890,14 +895,14 @@ impl FullPenalizationProtocol {
         dispute_core_pid: Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_core_pid,
                 &indexed_name(OPERATOR_TAKE_ENABLER, slot_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn operator_won_enabler<BC: BitcoinCoordinatorApi>(
@@ -906,14 +911,14 @@ impl FullPenalizationProtocol {
         dispute_core_pid: Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_core_pid,
                 &indexed_name(OPERATOR_WON_ENABLER, slot_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn op_disabler_directory_utxo<BC: BitcoinCoordinatorApi>(
@@ -921,11 +926,11 @@ impl FullPenalizationProtocol {
         context: &ProgramContext<BC>,
         dispute_core_pid: Uuid,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
-            .get_var(&dispute_core_pid, &OP_DISABLER_DIRECTORY_UTXO)?
+            .get_var(&dispute_core_pid, OP_DISABLER_DIRECTORY_UTXO)?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn wt_disabler_directory_utxo<BC: BitcoinCoordinatorApi>(
@@ -933,11 +938,11 @@ impl FullPenalizationProtocol {
         context: &ProgramContext<BC>,
         dispute_core_pid: Uuid,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
-            .get_var(&dispute_core_pid, &WT_DISABLER_DIRECTORY_UTXO)?
+            .get_var(&dispute_core_pid, WT_DISABLER_DIRECTORY_UTXO)?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     pub(super) fn stop_operator_won_tx(
@@ -957,7 +962,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}", name, txid);
@@ -998,7 +1003,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}", name, txid);
@@ -1028,7 +1033,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}.", name, txid);
@@ -1058,7 +1063,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         let (_wt_index, op_index, _member_index) = extract_triple_index(name)?;
@@ -1102,7 +1107,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         let committee =
@@ -1148,7 +1153,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         let committee =
@@ -1216,7 +1221,7 @@ impl FullPenalizationProtocol {
                 create_transaction_reference(
                     protocol,
                     reveal_name,
-                    &mut vec![operator_won_enabler.clone()],
+                    &mut [operator_won_enabler.clone()],
                 )?;
             }
 
@@ -1234,7 +1239,7 @@ impl FullPenalizationProtocol {
                     protocol,
                     context,
                     data.committee_id,
-                    &committee,
+                    committee,
                     operator_index,
                     watchtower_index,
                     &initial_deposit_name,
@@ -1276,7 +1281,7 @@ impl FullPenalizationProtocol {
             create_transaction_reference(
                 protocol,
                 &double_indexed_name(REIMBURSEMENT_KICKOFF_TX, operator_index, slot_index),
-                &mut vec![take_enabler],
+                &mut [take_enabler],
             )?;
 
             let scripts =
@@ -1320,6 +1325,8 @@ impl FullPenalizationProtocol {
     ) -> Result<(), BitVMXError> {
         let member_count = committee.members.len();
 
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for wt_index in 0..member_count {
             let dispute_core_pid =
                 get_dispute_core_pid(data.committee_id, &committee.members[wt_index].take_key);
@@ -1331,11 +1338,13 @@ impl FullPenalizationProtocol {
             create_transaction_reference(
                 protocol,
                 &indexed_name(WT_START_ENABLER_TX, wt_index),
-                &mut vec![disabler_directory_utxo.clone()],
+                &mut [disabler_directory_utxo.clone()],
             )?;
 
             // Create the WT INIT CHALLENGE references just once. CLAIM_INIT references are
             // created centrally because they are shared with WT_STOPPER_CONSUMER_TX.
+            // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+            #[allow(clippy::needless_range_loop)]
             for op_index in 0..member_count {
                 if wt_index == op_index
                     || committee.members[op_index].role != ParticipantRole::Prover
@@ -1351,7 +1360,7 @@ impl FullPenalizationProtocol {
                 create_transaction_reference(
                     protocol,
                     &double_indexed_name(WT_INIT_CHALLENGE_TX, wt_index, op_index),
-                    &mut vec![cosign_utxo],
+                    &mut [cosign_utxo],
                 )?;
             }
 
@@ -1370,7 +1379,7 @@ impl FullPenalizationProtocol {
                     protocol,
                     context,
                     data.committee_id,
-                    &committee,
+                    committee,
                     wt_index,
                     op_index,
                     &init_challenge_utxos,
@@ -1383,6 +1392,7 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_watchtower_disabler<BC: BitcoinCoordinatorApi>(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
@@ -1391,8 +1401,8 @@ impl FullPenalizationProtocol {
         committee: &Committee,
         wt_index: usize, // WT who is going to be disabled
         op_index: usize, // OP who won the challenge and caused the WT to be disabled
-        init_challenge_utxos: &Vec<Option<PartialUtxo>>,
-        claim_init_utxos: &Vec<Option<ClaimInitUtxos>>,
+        init_challenge_utxos: &[Option<PartialUtxo>],
+        claim_init_utxos: &[Option<ClaimInitUtxos>],
         disabler_directory_utxo: &PartialUtxo,
     ) -> Result<(), BitVMXError> {
         let wt_disabler_directory_name =
@@ -1405,7 +1415,7 @@ impl FullPenalizationProtocol {
         create_transaction_reference(
             protocol,
             &op_claim_success_name,
-            &mut vec![op_claim_success_utxo.clone()],
+            &mut [op_claim_success_utxo.clone()],
         )?;
 
         // Funds input to disabler directory from start enabler UTXO

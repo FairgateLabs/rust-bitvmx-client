@@ -601,7 +601,9 @@ fn challenge_read_last_step_zero_prover() -> Result<()> {
 
     test_all_aux(
         Mode::Regtest,
-        Some("../BitVMX-CPU/docker-riscv32/riscv32/build/hello-world-uninitialized.yaml".to_string()),
+        Some(
+            "../BitVMX-CPU/docker-riscv32/riscv32/build/hello-world-uninitialized.yaml".to_string(),
+        ),
         vec![InputType::hello_world()],
         Some(ForcedChallenges::Personalized(fail_config)),
         Some(Verifier),

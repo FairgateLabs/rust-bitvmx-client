@@ -52,7 +52,7 @@ impl VariableTypes {
     }
     pub fn pubkey(&self) -> Result<PublicKey, BitVMXError> {
         match self {
-            VariableTypes::PubKey(key) => Ok(key.clone()),
+            VariableTypes::PubKey(key) => Ok(*key),
             _ => Err(BitVMXError::InvalidVariableType(self.err())),
         }
     }
@@ -118,14 +118,14 @@ impl VariableTypes {
     }
     pub fn uuid(&self) -> Result<Uuid, BitVMXError> {
         match self {
-            VariableTypes::Uuid(id) => Ok(id.clone()),
+            VariableTypes::Uuid(id) => Ok(*id),
             _ => Err(BitVMXError::InvalidVariableType(self.err())),
         }
     }
 
     pub fn bool(&self) -> Result<bool, BitVMXError> {
         match self {
-            VariableTypes::Bool(flag) => Ok(flag.clone()),
+            VariableTypes::Bool(flag) => Ok(*flag),
             _ => Err(BitVMXError::InvalidVariableType(self.err())),
         }
     }

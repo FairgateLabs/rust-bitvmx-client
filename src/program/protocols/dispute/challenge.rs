@@ -172,7 +172,7 @@ pub const EQUIVOCATION_RESIGN_CHALLENGE2: [(&str, usize); 3] = [
 
 // There is no "rom" challenge: read-only data (e.g. `.rodata`) is covered by the "initialized"
 // chunk leaves (EMU-014).
-pub const CHALLENGES: [(&str, &'static [(&str, usize)]); 13] = [
+pub const CHALLENGES: [(&str, &[(&str, usize)]); 13] = [
     ("entry_point", &ENTRY_POINT_CHALLENGE),
     ("program_counter", &PROGRAM_COUNTER_CHALLENGE),
     ("halt", &HALT_CHALLENGE),
@@ -188,7 +188,7 @@ pub const CHALLENGES: [(&str, &'static [(&str, usize)]); 13] = [
     ("equivocation_resign", &EQUIVOCATION_RESIGN_CHALLENGE),
 ];
 
-pub const READ_CHALLENGES: [(&str, &'static [(&str, usize)]); 4] = [
+pub const READ_CHALLENGES: [(&str, &[(&str, usize)]); 4] = [
     ("read_value", &READ_VALUE_CHALLENGE),
     ("correct_hash", &CORRECT_HASH_CHALLENGE),
     ("equivocation_hash", &EQUIVOCATION_HASH_CHALLENGE),
@@ -218,6 +218,7 @@ pub fn get_verifier_keys() -> Result<Vec<(String, usize)>, BitVMXError> {
     Ok(keys)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
     id: &Uuid,
     role: ParticipantRole,
@@ -225,7 +226,7 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
     context: &ProgramContext<BC>,
     aggregated: &PublicKey,
     sign_mode: SignMode,
-    keys: &Vec<ParticipantKeys>,
+    keys: &[ParticipantKeys],
     nary_search_type: NArySearchType,
 ) -> Result<Vec<ProtocolScript>, BitVMXError> {
     let program = program_definitions.load_program()?;
@@ -305,7 +306,7 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
                             })?
                             .start;
 
-                        let (inputs, _) = generate_input_owner_list(&program_definitions)?;
+                        let (inputs, _) = generate_input_owner_list(program_definitions)?;
                         let const_names_and_keys = subnames
                             .iter()
                             .skip(1)

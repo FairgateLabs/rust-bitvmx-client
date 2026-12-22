@@ -69,10 +69,10 @@ impl ProtocolHandler for AggregatedKeyProtocol {
             })?
         } else {
             // Generate a single key for aggregation
-            let key = program_context
+
+            program_context
                 .key_manager
-                .next_keypair(key_manager::key_type::BitcoinKeyType::P2tr)?;
-            key
+                .next_keypair(key_manager::key_type::BitcoinKeyType::P2tr)?
         };
 
         // Return participant keys with a single aggregated key named after the protocol ID

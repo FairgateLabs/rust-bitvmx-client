@@ -70,6 +70,12 @@ impl SetupEngineState {
     }
 }
 
+impl Default for SetupEngineState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Engine that orchestrates the setup process using SetupSteps.
 ///
 /// The SetupEngine manages the lifecycle of protocol setup by:
@@ -118,10 +124,7 @@ impl SetupEngine {
             ));
         }
 
-        let steps: Vec<SetupStepEnum> = step_names
-            .iter()
-            .map(|name| create_setup_step(name))
-            .collect();
+        let steps: Vec<SetupStepEnum> = step_names.iter().map(create_setup_step).collect();
 
         Ok(Self {
             steps,
@@ -273,6 +276,7 @@ impl SetupEngine {
         Ok(data_and_type)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn receive_dispatcher_result<BC: BitcoinCoordinatorApi>(
         &mut self,
         result: Value,
@@ -341,7 +345,7 @@ impl SetupEngine {
 
         let data = step.receive_dispatcher_result(
             result,
-            msg_type.clone(),
+            *msg_type,
             sub_step,
             program_context,
             program_id,
@@ -349,7 +353,7 @@ impl SetupEngine {
 
         self.process_produced_data(
             data,
-            msg_type.clone(),
+            *msg_type,
             my_idx,
             leader,
             participants,
@@ -394,6 +398,7 @@ impl SetupEngine {
     /// Receives and verifies data from a participant for the current step.
     ///
     /// This marks the participant as completed for this step.
+    #[allow(clippy::too_many_arguments)]
     fn receive_current_step_data<BC: BitcoinCoordinatorApi>(
         &mut self,
         data: Value,
@@ -557,6 +562,7 @@ impl SetupEngine {
     /// - Non-leaders send their data only to the leader
     /// - Leader stores its own data + collects data from non-leaders
     /// - When all data is received, leader broadcasts to all non-leaders
+    #[allow(clippy::too_many_arguments)]
     fn broadcast_setup_data<BC: BitcoinCoordinatorApi>(
         &self,
         data: serde_json::Value,
@@ -629,6 +635,7 @@ impl SetupEngine {
     /// 3. Tries to advance the current step
     ///
     /// Returns whether the message was processed or should be retried later.
+    #[allow(clippy::too_many_arguments)]
     pub fn receive_setup_data<BC: BitcoinCoordinatorApi>(
         &mut self,
         data: Value,
@@ -877,6 +884,7 @@ impl SetupEngine {
         Ok(state_changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_produced_data<BC: BitcoinCoordinatorApi>(
         &mut self,
         data: Value,

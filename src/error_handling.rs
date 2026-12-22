@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn wallet_storage_failure_is_fatal() {
-        let error = BitVMXError::WalletError(WalletError::StoreError(StorageError::ReadError(
+        let error = BitVMXError::from(WalletError::StoreError(StorageError::ReadError(
             "Corruption: block checksum mismatch".to_string(),
         )));
         assert_eq!(classify(&error), Severity::Fatal);
@@ -380,15 +380,14 @@ mod tests {
 
     #[test]
     fn rpc_rejection_is_not_an_outage() {
-        let error = BitVMXError::BitcoinCoordinatorError(
-            BitcoinCoordinatorError::BitcoinClientError(BitcoinClientError::RpcError(
-                jsonrpc::Error::Rpc(jsonrpc::error::RpcError {
+        let error =
+            BitVMXError::BitcoinCoordinatorError(BitcoinCoordinatorError::BitcoinClientError(
+                BitcoinClientError::RpcError(jsonrpc::Error::Rpc(jsonrpc::error::RpcError {
                     code: -8,
                     message: "rejected".to_string(),
                     data: None,
-                }),
-            )),
-        );
+                })),
+            ));
         assert_eq!(classify(&error), Severity::Other);
     }
 

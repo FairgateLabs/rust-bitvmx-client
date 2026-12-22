@@ -146,6 +146,7 @@ pub fn request<T: Serialize>(
 ///   stored messages would be orphaned under the old name
 /// - KIND_MAP below: the 2-byte header representation (order-independent,
 ///   but a removed variant frees its byte pair for accidental reuse)
+///
 /// Adding new variants at the end is safe.
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
 pub enum CommsMessageType {
@@ -196,10 +197,10 @@ impl CommsMessageType {
     }
 
     // Convert message type to 2-byte representation
-    fn to_bytes(&self) -> Result<[u8; 2], BitVMXError> {
+    fn to_bytes(self) -> Result<[u8; 2], BitVMXError> {
         Self::KIND_MAP
             .iter()
-            .find(|(kind, _)| kind == &self)
+            .find(|(kind, _)| **kind == self)
             .map(|(_, bytes)| *bytes)
             .ok_or_else(|| BitVMXError::InvalidMessageType)
     }

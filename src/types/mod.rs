@@ -155,6 +155,7 @@ pub struct ProgramContext<BC: BitcoinCoordinatorApi = BitcoinCoordinator> {
 }
 
 impl<BC: BitcoinCoordinatorApi> ProgramContext<BC> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         comms: BrokerNode,
         key_manager: Rc<KeyManager>,

@@ -132,6 +132,7 @@ impl SignatureVerifier {
     /// `VerificationKey` announcement is authenticated by binding the announced
     /// key's fingerprint to the broker's TLS-authenticated sender in
     /// `handle_verification_key_announcement`. Callers route both before this.
+    #[allow(clippy::too_many_arguments)]
     pub fn authenticate_message<BC: BitcoinCoordinatorApi>(
         program_context: &ProgramContext<BC>,
         program_id: &Uuid,

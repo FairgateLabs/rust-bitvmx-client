@@ -113,6 +113,7 @@ pub trait SetupStep {
     ///   to the step that consumes it.
     ///
     /// Steps implement `verify_received_impl` and must not repeat these checks.
+    #[allow(clippy::too_many_arguments)]
     fn verify_received<BC: BitcoinCoordinatorApi>(
         &self,
         data: Value,

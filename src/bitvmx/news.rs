@@ -590,7 +590,10 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
                 )?;
             }
             CoordinatorNews::FundingNotAvailable { channel } => {
-                error!("No funding UTXO is available in funding channel {}", channel);
+                error!(
+                    "No funding UTXO is available in funding channel {}",
+                    channel
+                );
                 self.reporter.coordinator_news(
                     None,
                     ErrorReportKind::FundingNotAvailable {

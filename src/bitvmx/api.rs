@@ -64,7 +64,7 @@ impl<BC: BitcoinCoordinatorApi> BitVMX<BC> {
 
         info!("Setting up program: {:?} type {}", id, program_type);
 
-        if let Err(error) = Program::new(
+        if let Err(error) = Program::setup(
             id,
             &program_type,
             peer_address,
@@ -1223,7 +1223,7 @@ mod tests {
         let mut hold = fixture();
         let id = hold.slot().0;
         let store = env.bitvmx.get_store();
-        Program::new(
+        Program::setup(
             id,
             crate::types::PROGRAM_TYPE_DISPUTE_CORE,
             vec![crate::bitvmx::test_support::self_address(&env)],

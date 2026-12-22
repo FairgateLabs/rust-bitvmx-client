@@ -539,6 +539,12 @@ impl BitcoinCoordinatorMock {
     }
 }
 
+impl Default for BitcoinCoordinatorMock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BitcoinCoordinatorApi for BitcoinCoordinatorMock {
     fn is_ready(&self) -> Result<bool, BitcoinCoordinatorError> {
         Ok(self.ready.get())

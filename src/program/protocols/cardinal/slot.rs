@@ -60,13 +60,13 @@ pub fn amount_for_operator(operators: u8) -> u64 {
     let dust = OutputType::generic_dust_limit(None).to_sat();
 
     let protocol_cost = dispute::DEFAULT_PROTOCOL_COST;
-    let claim_gate_cost = ClaimGate::cost(dust, dust, operators as u8 - 1, 1, false);
-    let amount_for_operator = dust
+    let claim_gate_cost = ClaimGate::cost(dust, dust, operators - 1, 1, false);
+
+    dust
         + dust
         + (dust * 8) // sending the cert hash tx
         + claim_gate_cost
-        + (operators -1) as u64 * protocol_cost;
-    amount_for_operator
+        + (operators -1) as u64 * protocol_cost
 }
 
 pub fn dust_claim_stop() -> u64 {
@@ -148,11 +148,9 @@ impl ProtocolHandler for SlotProtocol {
             .key_manager
             .next_keypair(BitcoinKeyType::P2tr)?;
 
-        program_context.globals.set_var(
-            &self.ctx.id,
-            "speedup",
-            VariableTypes::PubKey(speedup.clone()),
-        )?;
+        program_context
+            .globals
+            .set_var(&self.ctx.id, "speedup", VariableTypes::PubKey(speedup))?;
 
         let mut keys = vec![("speedup".to_string(), speedup.into())];
 
@@ -206,7 +204,7 @@ impl ProtocolHandler for SlotProtocol {
             let tx = self.get_signed(program_context, name, vec![0.into()])?;
             let speedup_utxo = self.get_speedup_data_from_tx(&tx, program_context, None)?;
 
-            return Ok((tx, Some(speedup_utxo.into())));
+            return Ok((tx, Some(speedup_utxo)));
         }
 
         match name {
@@ -271,7 +269,7 @@ impl ProtocolHandler for SlotProtocol {
                 let gid_selection_tx = self.get_signed(
                     program_context,
                     &group_id_tx(operator as usize, gid as u8),
-                    vec![(gid as u32).into()],
+                    vec![gid.into()],
                 )?;
                 info!(
                     "Operator {} is going to send the group id {}. Txid: {}",
@@ -341,7 +339,7 @@ impl ProtocolHandler for SlotProtocol {
             }
         }
 
-        if name.starts_with(CERT_HASH_TX) && vout.is_some() {
+        if let Some(vout) = vout.filter(|_| name.starts_with(CERT_HASH_TX)) {
             let operator = name
                 .strip_prefix(CERT_HASH_TX)
                 .unwrap_or("")
@@ -371,7 +369,7 @@ impl ProtocolHandler for SlotProtocol {
                 )?;
 
                 for i in 0..total_operators - 1 {
-                    if i != vout.unwrap() - 2 {
+                    if i != vout - 2 {
                         info!("Sending tx to consume the stop for {}", i);
 
                         let tx = self.get_signed(
@@ -789,6 +787,7 @@ impl SlotProtocol {
         Ok((tx, Some(speedup_utxo.into())))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_cert_hash_tx(
         &self,
         i: usize,
@@ -808,15 +807,15 @@ impl SlotProtocol {
             names_and_keys.push((key_name.clone(), key.get_winternitz(&key_name)?));
         }
         let winternitz_check = scripts::verify_winternitz_signatures(
-            &operators_aggregated_pub,
+            operators_aggregated_pub,
             &names_and_keys,
             SignMode::Aggregate,
         )?;
 
         let output_type = OutputType::taproot(
             amount_for_sequence,
-            &operators_aggregated_pub,
-            &[winternitz_check.clone()],
+            operators_aggregated_pub,
+            std::slice::from_ref(&winternitz_check),
         )?;
 
         let certhashtx = cert_hash_tx_op(i as u32);
@@ -841,11 +840,11 @@ impl SlotProtocol {
         //create the group id output
         let key_name = group_id(i);
         let mut leaves: Vec<ProtocolScript> = (1..=gid_max)
-            .map(|gid| winternitz_equality(key, &operators_aggregated_pub, &key_name, gid).unwrap())
+            .map(|gid| winternitz_equality(key, operators_aggregated_pub, &key_name, gid).unwrap())
             .collect();
         let timelock_script = timelock(
             timelock_blocks,
-            &operators_aggregated_pub,
+            operators_aggregated_pub,
             SignMode::Aggregate,
         );
         leaves.insert(0, timelock_script);
@@ -853,7 +852,7 @@ impl SlotProtocol {
 
         //3 dust, one for the tx, one for the connection output and one for the speedup output
         let dust = OutputType::generic_dust_limit(None).to_sat();
-        let output_type = OutputType::taproot(3 * dust, &operators_aggregated_pub, &leaves)?;
+        let output_type = OutputType::taproot(3 * dust, operators_aggregated_pub, &leaves)?;
 
         protocol.add_transaction_output(&certhashtx, &output_type)?;
 
@@ -888,16 +887,16 @@ impl SlotProtocol {
             )?;
 
             let gid_spend =
-                scripts::check_aggregated_signature(&operators_aggregated_pub, SignMode::Aggregate);
+                scripts::check_aggregated_signature(operators_aggregated_pub, SignMode::Aggregate);
 
             protocol.add_transaction_output(
                 &gidtx,
-                &OutputType::taproot(dust, &operators_aggregated_pub, &[gid_spend])?,
+                &OutputType::taproot(dust, operators_aggregated_pub, &[gid_spend])?,
             )?;
 
             protocol.add_connection(
                 &format!("{}__{}", certhashtx, gidtx),
-                &certhashtx,
+                certhashtx,
                 0.into(),
                 &gidtx,
                 0.into(),
@@ -907,9 +906,7 @@ impl SlotProtocol {
 
             // Add one extra non-spendable output to each challenge response transaction to ensure different txids
             // this output is zero value
-            let differenciator = scripts::op_return_script(vec![gid as u8])?
-                .get_script()
-                .clone();
+            let differenciator = scripts::op_return_script(vec![gid])?.get_script().clone();
             protocol
                 .add_transaction_output(&gidtx, &OutputType::segwit_unspendable(differenciator)?)?;
 
@@ -929,13 +926,13 @@ pub fn winternitz_equality(
 ) -> Result<ProtocolScript, BitVMXError> {
     let mut stack = StackTracker::new();
     let provided = stack.define(8, "provided_gid");
-    let real = stack.number_u32(u32::from_be_bytes((equal as u32).to_le_bytes()) as u32);
+    let real = stack.number_u32(u32::from_be_bytes((equal as u32).to_le_bytes()));
     stack.reverse_u32(real);
     stack.equals(provided, true, real, true);
 
     Ok(scripts::verify_winternitz_signatures_aux(
-        &aggregated,
-        &vec![(&key_name, keys.get_winternitz(&key_name)?)],
+        aggregated,
+        &vec![(&key_name, keys.get_winternitz(key_name)?)],
         SignMode::Aggregate,
         true,
         Some(vec![stack.get_script()]),

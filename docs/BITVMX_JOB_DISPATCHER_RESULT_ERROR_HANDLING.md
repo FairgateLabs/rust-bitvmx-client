@@ -381,7 +381,7 @@ ordinary peer messages and setup-step advancement do not grant a fresh full setu
 A runtime job retry registers its next attempt deadline. The main loop processes a bounded number
 of expired deadlines, each in its own transaction, so one failure cannot block other timeouts.
 Absolute persisted deadlines ensure restart does not reset elapsed budgets. Durations are selected
-per operation: setup APIs and `Program::new` accept an optional overall setup timeout, while
+per operation: setup APIs and `Program::setup` accept an optional overall setup timeout, while
 `execute_job` accepts an optional per-attempt job timeout. `None` currently defaults to one hour
 for setup and 900 seconds for jobs. Every production protocol must choose timeouts appropriate to
 its operation rather than depending on those compatibility defaults.

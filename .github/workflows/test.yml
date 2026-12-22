@@ -34,5 +34,6 @@ jobs:
       cargo_lock_path: 'rust-bitvmx-client/Cargo.lock'
       target_path: 'rust-bitvmx-client/target'
       cargo_features: 'testpanic'
+      clippy: true
       coverage_exclude: 'tests/,examples/,build.rs,src/main.rs'
     secrets: inherit

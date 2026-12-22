@@ -101,7 +101,7 @@ impl SetupStep for NoncesStep {
 
             debug!("NoncesStep: Got nonces for aggregated key: {}", aggregated);
 
-            public_nonce_msg.push((aggregated.clone(), my_pub, nonces));
+            public_nonce_msg.push((*aggregated, my_pub, nonces));
         }
 
         if public_nonce_msg.is_empty() {

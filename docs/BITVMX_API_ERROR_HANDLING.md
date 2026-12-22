@@ -117,7 +117,7 @@ Expected request-level failures should already have been converted into outgoing
 
 Localized checks remain appropriate when an operation intentionally distinguishes business errors from rollback-worthy errors. Current examples are:
 
-- `setup` and `setup_key`, which use `is_fatal` for errors from `Program::new`;
+- `setup` and `setup_key`, which use `is_fatal` for errors from `Program::setup`;
 - key-manager operations, which use `KeyManagerError::is_storage_error` so storage failures propagate while ordinary key-manager failures become `ApiError`.
 
 These checks should not become a second general-purpose reporting layer.
@@ -179,9 +179,9 @@ Persistent key-store corruption has the same retry risk. `KeyManagerError::ReadE
 
 `DispatchTransactionName` leaves a missing protocol or a transaction that has not yet been constructed as a propagated error because the state may be temporary while setup progresses. If the program can never reach the requested state, however, the request can still retry indefinitely. Protocol readiness should be exposed explicitly or governed by a bounded retry policy.
 
-`setup` and `setup_key` also need more precise classification. Every `Severity::Other` error from `Program::new` becomes a terminal `ApiError`, including any infrastructure condition not recognized as fatal. A setup-specific classifier should explicitly enumerate terminal validation errors and propagate retryable infrastructure failures.
+`setup` and `setup_key` also need more precise classification. Every `Severity::Other` error from `Program::setup` becomes a terminal `ApiError`, including any infrastructure condition not recognized as fatal. A setup-specific classifier should explicitly enumerate terminal validation errors and propagate retryable infrastructure failures.
 
-Setup ordering also needs review. `Program::new` may stage verification-key requests before a later construction failure, and `setup_key` stores `optional_keys` before calling `Program::new`. Converting that later failure into `ApiError` commits the staged changes with the response.
+Setup ordering also needs review. `Program::setup` may stage verification-key requests before a later construction failure, and `setup_key` stores `optional_keys` before calling `Program::setup`. Converting that later failure into `ApiError` commits the staged changes with the response.
 
 #### Persistent environment and configuration failures
 

@@ -93,14 +93,14 @@ impl ProtocolHandler for AdvanceFundsProtocol {
         let operator_input_tx_name = "ADVANCE_FUNDS_INPUT_TX";
         create_transaction_reference(
             &mut protocol,
-            &operator_input_tx_name,
+            operator_input_tx_name,
             &mut [input_utxo.clone()].to_vec(),
         )?;
 
         // Connect the operator input tx with the advance funds tx
         protocol.add_connection(
             "input",
-            &operator_input_tx_name,
+            operator_input_tx_name,
             (input_utxo.1 as usize).into(),
             ADVANCE_FUNDS_TX,
             InputSpec::Auto(SighashType::ecdsa_all(), SpendMode::Segwit),
@@ -116,14 +116,14 @@ impl ProtocolHandler for AdvanceFundsProtocol {
 
             create_transaction_reference(
                 &mut protocol,
-                &operator_take_tx_name,
+                operator_take_tx_name,
                 &mut [op_take_utxo.clone()].to_vec(),
             )?;
 
             // Connect the operator take utxo with the advance funds tx
             protocol.add_connection(
                 "input",
-                &operator_take_tx_name,
+                operator_take_tx_name,
                 OutputSpec::Index(op_take_utxo.1 as usize),
                 ADVANCE_FUNDS_TX,
                 InputSpec::Auto(SighashType::ecdsa_all(), SpendMode::Segwit),
@@ -159,8 +159,8 @@ impl ProtocolHandler for AdvanceFundsProtocol {
         // Add the operator change output if needed
         let mut input_amount = input_utxo.2.unwrap();
 
-        if op_take_utxo.is_some() {
-            input_amount += op_take_utxo.unwrap().2.unwrap();
+        if let Some(op_take_utxo) = op_take_utxo {
+            input_amount += op_take_utxo.2.unwrap();
         }
 
         let op_change = self.checked_sub(
@@ -247,7 +247,7 @@ impl ProtocolHandler for AdvanceFundsProtocol {
         );
 
         let txid = self.dispatch_advance_funds_tx(context)?;
-        self.send_funds_advanced(&context, txid)?;
+        self.send_funds_advanced(context, txid)?;
 
         Ok(())
     }
@@ -369,11 +369,11 @@ impl AdvanceFundsProtocol {
         &self,
         context: &ProgramContext<BC>,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
-            .get_var(&self.committee_id(context)?, &ADVANCE_FUNDS_INPUT)?
+            .get_var(&self.committee_id(context)?, ADVANCE_FUNDS_INPUT)?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn operator_take_utxo<BC: BitcoinCoordinatorApi>(
@@ -382,7 +382,7 @@ impl AdvanceFundsProtocol {
     ) -> Result<Option<PartialUtxo>, BitVMXError> {
         let var = context
             .globals
-            .get_var(&self.committee_id(context)?, &LAST_OPERATOR_TAKE_UTXO)?;
+            .get_var(&self.committee_id(context)?, LAST_OPERATOR_TAKE_UTXO)?;
 
         match var {
             Some(value) => Ok(Some(value.utxo()?)),
@@ -396,11 +396,11 @@ impl AdvanceFundsProtocol {
         committee_id: &Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(committee_id, &indexed_name(ACCEPT_PEGIN_TX, slot_index))?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn is_initial_deposit_tx_dispatched<BC: BitcoinCoordinatorApi>(
@@ -411,7 +411,7 @@ impl AdvanceFundsProtocol {
         let dispatched = context
             .globals
             .get_var(committee_id, OP_INITIAL_DEPOSIT_FLAG)?
-            .unwrap_or_else(|| VariableTypes::Bool(false))
+            .unwrap_or(VariableTypes::Bool(false))
             .bool()?;
 
         Ok(dispatched)
@@ -474,7 +474,7 @@ impl AdvanceFundsProtocol {
         let my_index = self.find_my_index(context)?;
 
         let committee = self.committee(context)?;
-        Ok(committee.members[my_index].dispute_key.clone())
+        Ok(committee.members[my_index].dispute_key)
     }
 
     fn committee<BC: BitcoinCoordinatorApi>(
@@ -546,7 +546,7 @@ impl AdvanceFundsProtocol {
 
         context.globals.set_var(
             &self.committee_id(context)?,
-            &ADVANCE_FUNDS_INPUT,
+            ADVANCE_FUNDS_INPUT,
             VariableTypes::Utxo(utxo),
         )?;
         Ok(())
@@ -604,7 +604,7 @@ impl AdvanceFundsProtocol {
         let request: AdvanceFundsRequest = self.advance_funds_request(context)?;
 
         let funds_advanced = FundsAdvanced {
-            txid: txid,
+            txid,
             committee_id: request.committee_id,
             slot_index: request.slot_index,
             pegout_id: request.pegout_id,
