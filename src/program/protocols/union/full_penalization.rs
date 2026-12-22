@@ -522,6 +522,8 @@ impl FullPenalizationProtocol {
         context: &ProgramContext<BC>,
         claim_init_utxos: &ClaimInitUtxosByWatchtower,
     ) -> Result<(), BitVMXError> {
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for op_index in 0..committee.members.len() {
             if committee.members[op_index].role != ParticipantRole::Prover {
                 continue;
@@ -1323,6 +1325,8 @@ impl FullPenalizationProtocol {
     ) -> Result<(), BitVMXError> {
         let member_count = committee.members.len();
 
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for wt_index in 0..member_count {
             let dispute_core_pid =
                 get_dispute_core_pid(data.committee_id, &committee.members[wt_index].take_key);
@@ -1339,6 +1343,8 @@ impl FullPenalizationProtocol {
 
             // Create the WT INIT CHALLENGE references just once. CLAIM_INIT references are
             // created centrally because they are shared with WT_STOPPER_CONSUMER_TX.
+            // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+            #[allow(clippy::needless_range_loop)]
             for op_index in 0..member_count {
                 if wt_index == op_index
                     || committee.members[op_index].role != ParticipantRole::Prover

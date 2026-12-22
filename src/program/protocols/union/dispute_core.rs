@@ -1520,6 +1520,8 @@ impl DisputeCoreProtocol {
             let mut scripts = vec![];
             let key_name = indexed_name(CHALLENGE_KEY, slot_index as usize);
 
+            // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+            #[allow(clippy::needless_range_loop)]
             for member_index in 0..member_count {
                 // If this is the operator owning the dispute core, we use a long timelock for the operator take transaction,
                 // otherwise a short one for the challenge transaction.
@@ -1818,10 +1820,10 @@ impl DisputeCoreProtocol {
             &OutputType::segwit_key(AmountType::Auto, operator_speedup_key)?,
         )?;
 
-        for i in 0..keys.len() {
+        for (i, member_keys) in keys.iter().enumerate() {
             // Challenge outputs are CPFP speedups.
             let speedup_output =
-                OutputType::segwit_key(AmountType::Auto, keys[i].get_public(SPEEDUP_KEY)?)?;
+                OutputType::segwit_key(AmountType::Auto, member_keys.get_public(SPEEDUP_KEY)?)?;
             protocol.add_transaction_output(&challenge, &speedup_output)?;
 
             // These outputs enable each member's WT_STOPPER_CONSUMER_TX, so lock them
@@ -4676,6 +4678,8 @@ impl DisputeCoreProtocol {
 
         // If no keys are saved yet, save the current ones
         if saved_keys.is_empty() {
+            // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+            #[allow(clippy::needless_range_loop)]
             for member_index in 0..committee.members.len() {
                 let mut member_keys: Vec<WinternitzPublicKey> = vec![];
                 if committee.members[member_index].role == ParticipantRole::Prover {
