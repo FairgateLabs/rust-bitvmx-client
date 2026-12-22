@@ -47,10 +47,13 @@ pub fn save(store: &Rc<Storage>, allow_list: &AllowList) -> Result<(), BitVMXErr
     Ok(())
 }
 
+/// Allowed peers, each optionally restricted to an IP address.
+pub type AllowListEntries = Vec<(PubkHash, Option<IpAddr>)>;
+
 /// The entries and blanket flag, for a list request.
 pub fn snapshot(
     allow_list: &Arc<Mutex<AllowList>>,
-) -> Result<(Vec<(PubkHash, Option<IpAddr>)>, bool), BitVMXError> {
+) -> Result<(AllowListEntries, bool), BitVMXError> {
     let guard = allow_list
         .lock()
         .map_err(|e| BitVMXError::PoisonedLockError(e.to_string()))?;

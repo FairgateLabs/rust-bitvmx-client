@@ -103,7 +103,7 @@ pub fn send_dispute_tx_notification<BC: BitcoinCoordinatorApi>(
 pub fn create_transaction_reference(
     protocol: &mut protocol_builder::builder::Protocol,
     tx_name: &str,
-    utxos: &mut Vec<PartialUtxo>,
+    utxos: &mut [PartialUtxo],
 ) -> Result<(), BitVMXError> {
     if utxos.is_empty() {
         return Err(BitVMXError::InvalidParameter("UTXOs list is empty".into()));

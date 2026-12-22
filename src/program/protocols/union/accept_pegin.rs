@@ -87,9 +87,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
         let speedup_key = program_context
             .key_manager
             .next_keypair(BitcoinKeyType::P2tr)?;
-        let mut keys = vec![];
-
-        keys.push((SPEEDUP_KEY.to_string(), PublicKeyType::Public(speedup_key)));
+        let keys = vec![(SPEEDUP_KEY.to_string(), PublicKeyType::Public(speedup_key))];
 
         program_context.globals.set_var(
             &self.ctx.id,
@@ -255,7 +253,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
             create_transaction_reference(
                 &mut protocol,
                 kickoff_tx_name,
-                &mut vec![operator_take_enabler.clone()],
+                &mut [operator_take_enabler.clone()],
             )?;
 
             self.create_operator_take_transaction(
@@ -279,7 +277,7 @@ impl ProtocolHandler for AcceptPegInProtocol {
             create_transaction_reference(
                 &mut protocol,
                 reveal_tx_name,
-                &mut vec![operator_won_enabler.clone()],
+                &mut [operator_won_enabler.clone()],
             )?;
 
             self.create_operator_won_transaction(

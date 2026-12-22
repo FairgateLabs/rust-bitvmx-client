@@ -226,7 +226,7 @@ pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
     context: &ProgramContext<BC>,
     aggregated: &PublicKey,
     sign_mode: SignMode,
-    keys: &Vec<ParticipantKeys>,
+    keys: &[ParticipantKeys],
     nary_search_type: NArySearchType,
 ) -> Result<Vec<ProtocolScript>, BitVMXError> {
     let program = program_definitions.load_program()?;

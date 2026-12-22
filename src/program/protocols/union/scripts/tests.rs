@@ -228,8 +228,8 @@ fn op_cosign_requires_the_same_pegout_as_the_watchtower() {
         0,
         &keys.op_cosign_slot,
         &keys.wt_slot,
-        &keys.op_cosign_pegout.iter().collect(),
-        &keys.wt_pegout.iter().collect(),
+        &keys.op_cosign_pegout.iter().collect::<Vec<_>>(),
+        &keys.wt_pegout.iter().collect::<Vec<_>>(),
     )
     .unwrap();
     let slot = 0x1234u32.to_be_bytes();
@@ -296,8 +296,8 @@ fn op_cosign_requires_the_committee_and_the_operator() {
         0,
         &keys.op_cosign_slot,
         &keys.wt_slot,
-        &keys.op_cosign_pegout.iter().collect(),
-        &keys.wt_pegout.iter().collect(),
+        &keys.op_cosign_pegout.iter().collect::<Vec<_>>(),
+        &keys.wt_pegout.iter().collect::<Vec<_>>(),
     )
     .unwrap();
 

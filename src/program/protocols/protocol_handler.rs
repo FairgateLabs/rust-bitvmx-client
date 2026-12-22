@@ -118,6 +118,9 @@ pub enum ErrorNews {
     Coordinator(CoordinatorNews),
 }
 
+/// Transaction ids and transaction outputs (`(txid, vout)`) to monitor.
+pub type TransactionsToMonitor = (Vec<Txid>, Vec<(Txid, u32)>);
+
 #[enum_dispatch]
 pub trait ProtocolHandler {
     fn context(&self) -> &ProtocolContext;
@@ -264,7 +267,7 @@ pub trait ProtocolHandler {
     fn get_transactions_to_monitor<BC: BitcoinCoordinatorApi>(
         &self,
         program_context: &ProgramContext<BC>,
-    ) -> Result<(Vec<Txid>, Vec<(Txid, u32)>), BitVMXError> {
+    ) -> Result<TransactionsToMonitor, BitVMXError> {
         // Try to load protocol, but if it doesn't exist (e.g., protocols without transactions),
         // return empty vectors
         let protocol = match self.load_protocol() {
@@ -981,7 +984,7 @@ pub trait ProtocolHandler {
         &self,
         protocol: &mut Protocol,
         utxo_action: &PartialUtxo,
-        leaves: &Vec<usize>,
+        leaves: &[usize],
         speedup_pub: &PublicKey,
         role: &ParticipantRole,
         claim: &str,
@@ -1018,7 +1021,7 @@ pub trait ProtocolHandler {
             InputSpec::Auto(
                 SighashType::taproot_all(),
                 SpendMode::Scripts {
-                    leaves: leaves.clone(),
+                    leaves: leaves.to_owned(),
                 },
             ),
             None,

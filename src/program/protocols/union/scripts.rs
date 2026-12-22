@@ -109,8 +109,8 @@ pub fn cosign_script(
     op_index: usize,
     op_cosign_slot_id_pubkey: &WinternitzPublicKey,
     wt_cosign_slot_id_pubkey: &WinternitzPublicKey,
-    op_cosign_pegout_id_keys: &Vec<&WinternitzPublicKey>,
-    wt_cosign_pegout_id_keys: &Vec<&WinternitzPublicKey>,
+    op_cosign_pegout_id_keys: &[&WinternitzPublicKey],
+    wt_cosign_pegout_id_keys: &[&WinternitzPublicKey],
 ) -> Result<ProtocolScript, ScriptError> {
     let mut validate_cosign = vec![get_stack_equality_script(1)]; // Validate slot id
 

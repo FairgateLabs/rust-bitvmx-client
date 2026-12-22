@@ -504,7 +504,7 @@ impl FullPenalizationProtocol {
                 create_transaction_reference(
                     protocol,
                     &double_indexed_name(CLAIM_INIT_TX, wt_index, op_index),
-                    &mut vec![stoppers.wt_stopper, stoppers.op_stopper],
+                    &mut [stoppers.wt_stopper, stoppers.op_stopper],
                 )?;
             }
         }
@@ -690,9 +690,9 @@ impl FullPenalizationProtocol {
         wt_index: usize,
         initial_deposit_name: &str,
         disabler_directory_utxo: &PartialUtxo,
-        take_enablers: &Vec<PartialUtxo>,
-        initial_deposit_utxos: &Vec<PartialUtxo>,
-        operator_won_enablers: &Vec<PartialUtxo>,
+        take_enablers: &[PartialUtxo],
+        initial_deposit_utxos: &[PartialUtxo],
+        operator_won_enablers: &[PartialUtxo],
         settings: &PacketSettings,
     ) -> Result<(), BitVMXError> {
         let packet_size = committee.packet_size;
@@ -706,7 +706,7 @@ impl FullPenalizationProtocol {
         create_transaction_reference(
             protocol,
             &wt_claim_success_name,
-            &mut vec![wt_claim_success_utxo.clone()],
+            &mut [wt_claim_success_utxo.clone()],
         )?;
 
         // Input to disabler directory from initial deposit UTXO
@@ -1217,7 +1217,7 @@ impl FullPenalizationProtocol {
                 create_transaction_reference(
                     protocol,
                     reveal_name,
-                    &mut vec![operator_won_enabler.clone()],
+                    &mut [operator_won_enabler.clone()],
                 )?;
             }
 
@@ -1277,7 +1277,7 @@ impl FullPenalizationProtocol {
             create_transaction_reference(
                 protocol,
                 &double_indexed_name(REIMBURSEMENT_KICKOFF_TX, operator_index, slot_index),
-                &mut vec![take_enabler],
+                &mut [take_enabler],
             )?;
 
             let scripts =
@@ -1332,7 +1332,7 @@ impl FullPenalizationProtocol {
             create_transaction_reference(
                 protocol,
                 &indexed_name(WT_START_ENABLER_TX, wt_index),
-                &mut vec![disabler_directory_utxo.clone()],
+                &mut [disabler_directory_utxo.clone()],
             )?;
 
             // Create the WT INIT CHALLENGE references just once. CLAIM_INIT references are
@@ -1352,7 +1352,7 @@ impl FullPenalizationProtocol {
                 create_transaction_reference(
                     protocol,
                     &double_indexed_name(WT_INIT_CHALLENGE_TX, wt_index, op_index),
-                    &mut vec![cosign_utxo],
+                    &mut [cosign_utxo],
                 )?;
             }
 
@@ -1393,8 +1393,8 @@ impl FullPenalizationProtocol {
         committee: &Committee,
         wt_index: usize, // WT who is going to be disabled
         op_index: usize, // OP who won the challenge and caused the WT to be disabled
-        init_challenge_utxos: &Vec<Option<PartialUtxo>>,
-        claim_init_utxos: &Vec<Option<ClaimInitUtxos>>,
+        init_challenge_utxos: &[Option<PartialUtxo>],
+        claim_init_utxos: &[Option<ClaimInitUtxos>],
         disabler_directory_utxo: &PartialUtxo,
     ) -> Result<(), BitVMXError> {
         let wt_disabler_directory_name =
@@ -1407,7 +1407,7 @@ impl FullPenalizationProtocol {
         create_transaction_reference(
             protocol,
             &op_claim_success_name,
-            &mut vec![op_claim_success_utxo.clone()],
+            &mut [op_claim_success_utxo.clone()],
         )?;
 
         // Funds input to disabler directory from start enabler UTXO

@@ -167,7 +167,7 @@ fn build_merkle_tree_store(txs: &[Transaction], witness: bool) -> Vec<Option<[u8
 }
 
 fn build_merkle_branch(
-    merkle_tree: &Vec<Option<[u8; 32]>>,
+    merkle_tree: &[Option<[u8; 32]>],
     tx_count: u32,
     tx_index: u32,
 ) -> Result<MerkleBranch, SPVError> {
@@ -206,7 +206,7 @@ fn build_merkle_branch(
     Ok(MerkleBranch { hashes, path })
 }
 
-fn get_merkle_tree_root_hex(merkle_tree: &Vec<Option<[u8; 32]>>) -> Result<String, SPVError> {
+fn get_merkle_tree_root_hex(merkle_tree: &[Option<[u8; 32]>]) -> Result<String, SPVError> {
     let last = merkle_tree.last().ok_or(SPVError::InvalidMerkleTree)?;
     Ok(
         to_swapped_bytes32(last.as_ref().ok_or(SPVError::InvalidMerkleTree)?)

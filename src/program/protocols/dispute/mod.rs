@@ -1062,7 +1062,7 @@ impl DisputeResolutionProtocol {
     fn winternitz_check_cosigned_input_script<T: AsRef<str> + std::fmt::Debug>(
         aggregated: &PublicKey,
         sign_mode: SignMode,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         var_names: &Vec<&Vec<T>>,
         extra_check_scripts: Option<Vec<ScriptBuf>>,
     ) -> Result<Vec<ProtocolScript>, BitVMXError> {
@@ -1111,7 +1111,7 @@ impl DisputeResolutionProtocol {
     }
 
     pub fn get_reverse_and_strip_scripts(
-        vars: &Vec<(String, usize)>,
+        vars: &[(String, usize)],
         program_definitions: &ProgramDefinition,
         nary_search_type: NArySearchType,
     ) -> (ScriptBuf, ScriptBuf) {
@@ -1205,7 +1205,7 @@ impl DisputeResolutionProtocol {
         context: &ProgramContext<BC>,
         aggregated: &PublicKey,
         sign_mode: SignMode,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         nary_search_type: NArySearchType,
     ) -> Result<ProtocolScript, BitVMXError> {
         let prover_keys = &keys[0];
@@ -1318,7 +1318,7 @@ impl DisputeResolutionProtocol {
         context: &ProgramContext<BC>,
         aggregated: &PublicKey,
         sign_mode: SignMode,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         nary_search_type: NArySearchType,
     ) -> Result<Vec<ProtocolScript>, BitVMXError> {
         let prover_keys = &keys[0];
@@ -1357,7 +1357,7 @@ impl DisputeResolutionProtocol {
             .iter()
             .filter(|(var, _)| var != "prover_witness")
             .cloned()
-            .collect();
+            .collect::<Vec<_>>();
 
         let (reverse_script, strip_script) =
             Self::get_reverse_and_strip_scripts(&vars, &program_def, nary_search_type);

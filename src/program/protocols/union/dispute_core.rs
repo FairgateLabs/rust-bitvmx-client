@@ -358,6 +358,15 @@ pub struct DisputeCoreProtocol {
     ctx: ProtocolContext,
 }
 
+/// Outputs of WT_START_ENABLER_TX: init challenge cosign outputs, claim init outputs,
+/// WT_START_ENABLER output and operator cosign outputs.
+type WtStartEnablerOutputs = (
+    Vec<Option<OutputType>>,
+    Vec<Option<ClaimInitOutputs>>,
+    OutputType,
+    Vec<Option<OutputType>>,
+);
+
 impl ProtocolHandler for DisputeCoreProtocol {
     fn context(&self) -> &ProtocolContext {
         &self.ctx
@@ -977,17 +986,9 @@ impl DisputeCoreProtocol {
         protocol: &mut Protocol,
         data: &DisputeCoreData,
         committee: &Committee,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         settings: &PacketSettings,
-    ) -> Result<
-        (
-            Vec<Option<OutputType>>,
-            Vec<Option<ClaimInitOutputs>>,
-            OutputType,
-            Vec<Option<OutputType>>,
-        ),
-        BitVMXError,
-    > {
+    ) -> Result<WtStartEnablerOutputs, BitVMXError> {
         let wt_speedup_key = keys[data.member_index].get_public(SPEEDUP_KEY)?;
         let wt_dispute_key = &committee.members[data.member_index].dispute_key;
         let mut init_challenge_cosign_outputs: Vec<Option<OutputType>> = vec![];
@@ -1280,7 +1281,7 @@ impl DisputeCoreProtocol {
         protocol: &mut Protocol,
         data: &DisputeCoreData,
         committee: &Committee,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         settings: &PacketSettings,
         op_index: usize,
         challenge_cost: u64,
@@ -1499,7 +1500,7 @@ impl DisputeCoreProtocol {
     fn create_reimbursement_output(
         &self,
         dispute_core_data: &DisputeCoreData,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         committee: &Committee,
         settings: &PacketSettings,
     ) -> Result<Vec<OutputType>, BitVMXError> {
@@ -1555,7 +1556,7 @@ impl DisputeCoreProtocol {
         committee: &Committee,
         dispute_core_data: &DisputeCoreData,
         dispute_core_index: usize,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         reimbursement_output: OutputType,
         context: &ProgramContext<BC>,
         reveal_output: &OutputType,
@@ -1774,7 +1775,7 @@ impl DisputeCoreProtocol {
     fn add_dispute_core_speedup_outputs(
         &self,
         protocol: &mut Protocol,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         dispute_core_index: usize,
         operator_index: usize,
         committee: &Committee,
@@ -2150,7 +2151,7 @@ impl DisputeCoreProtocol {
         script: &ProtocolScript,
         key_prefix: &str,
         op_index: usize,
-        pegout_id_words: &Vec<u32>,
+        pegout_id_words: &[u32],
     ) -> Result<Vec<WinternitzSignature>, BitVMXError> {
         let mut signatures = vec![];
 
@@ -2175,7 +2176,7 @@ impl DisputeCoreProtocol {
         Ok(signatures)
     }
 
-    fn vec_to_words(&self, data: &Vec<u8>) -> Vec<u32> {
+    fn vec_to_words(&self, data: &[u8]) -> Vec<u32> {
         data.chunks(4)
             .map(|chunk| {
                 let mut word = [0u8; 4];
@@ -4107,7 +4108,7 @@ impl DisputeCoreProtocol {
         &self,
         context: &ProgramContext<BC>,
         committee: &Committee,
-        reimbursement_outputs: &mut Vec<OutputType>,
+        reimbursement_outputs: &mut [OutputType],
         reveal_output: &mut OutputType,
     ) -> Result<(), BitVMXError> {
         let protocol = self.load_or_create_protocol();
@@ -4236,10 +4237,10 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
         committee: &Committee,
         data: &DisputeCoreData,
-        init_challenge_cosign_outputs: &mut Vec<Option<OutputType>>,
-        claim_init_outputs: &mut Vec<Option<ClaimInitOutputs>>,
+        init_challenge_cosign_outputs: &mut [Option<OutputType>],
+        claim_init_outputs: &mut [Option<ClaimInitOutputs>],
         disabler_directory_output: &mut OutputType,
-        op_cosign_outputs: &mut Vec<Option<OutputType>>,
+        op_cosign_outputs: &mut [Option<OutputType>],
     ) -> Result<(), BitVMXError> {
         let protocol = self.load_or_create_protocol();
 
@@ -4510,7 +4511,7 @@ impl DisputeCoreProtocol {
         &self,
         context: &ProgramContext<BC>,
         committee_id: Uuid,
-        members: &Vec<MemberData>,
+        members: &[MemberData],
     ) -> Result<Vec<(String, PublicKeyType)>, BitVMXError> {
         let mut keys = Vec::new();
         let prover = members[self.ctx.my_idx].role == ParticipantRole::Prover;
@@ -4605,7 +4606,7 @@ impl DisputeCoreProtocol {
 
     fn validate_keys<BC: BitcoinCoordinatorApi>(
         &self,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
         context: &ProgramContext<BC>,
         committee_id: Uuid,
     ) -> Result<(), BitVMXError> {
@@ -4863,7 +4864,7 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
         committee_id: Uuid,
         committee: &Committee,
-        keys: &Vec<ParticipantKeys>,
+        keys: &[ParticipantKeys],
     ) -> Result<(), BitVMXError> {
         // Per input should set:
         // - Prev protocol

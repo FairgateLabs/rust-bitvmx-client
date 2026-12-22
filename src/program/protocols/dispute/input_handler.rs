@@ -208,10 +208,13 @@ pub fn split_input<BC: BitcoinCoordinatorApi>(
     Ok(())
 }
 
+/// Input transaction names, sizes, offsets, and the last transaction id.
+pub type TxsConfiguration = (Vec<String>, Vec<u32>, Vec<u32>, u32);
+
 pub fn get_txs_configuration<BC: BitcoinCoordinatorApi>(
     id: &Uuid,
     program_context: &ProgramContext<BC>,
-) -> Result<(Vec<String>, Vec<u32>, Vec<u32>, u32), BitVMXError> {
+) -> Result<TxsConfiguration, BitVMXError> {
     let get = |key: &str| program_context.globals.get_var_or_err(id, key);
 
     let input_txs = get("input_txs")?.vec_string()?;

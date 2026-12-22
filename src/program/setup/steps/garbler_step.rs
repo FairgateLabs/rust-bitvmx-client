@@ -391,7 +391,7 @@ impl SetupStep for GarblerStep {
 }
 
 fn import_public_input_signature<BC: BitcoinCoordinatorApi>(
-    public_input_signature: &Vec<u8>,
+    public_input_signature: &[u8],
     config: &GCConfiguration,
     public_input_pk: LamportPublicKey,
     from_participant: &CommsAddress,
@@ -446,7 +446,7 @@ fn import_public_input_signature<BC: BitcoinCoordinatorApi>(
     context.globals.set_var(
         protocol_id,
         GC_PUBLIC_INPUT_SIGNATURE,
-        VariableTypes::Input(public_input_signature.clone()),
+        VariableTypes::Input(public_input_signature.to_owned()),
     )?;
 
     Ok(ResultDisposition::Success)
