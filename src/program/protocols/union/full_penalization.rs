@@ -492,6 +492,8 @@ impl FullPenalizationProtocol {
         committee: &Committee,
         claim_init_utxos: &ClaimInitUtxosByWatchtower,
     ) -> Result<(), BitVMXError> {
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for wt_index in 0..committee.members.len() {
             for op_index in 0..committee.members.len() {
                 if wt_index == op_index

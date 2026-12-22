@@ -442,10 +442,8 @@ impl<'a> InputSigningInfo<'a> {
         id: &str,
         protocol: &mut Protocol,
     ) -> Result<InputArgs, BitVMXError> {
-        let spend_mode = if script_index.is_some() {
-            SpendMode::Script {
-                leaf: script_index.unwrap(),
-            }
+        let spend_mode = if let Some(leaf) = script_index {
+            SpendMode::Script { leaf }
         } else {
             SpendMode::KeyOnly {
                 key_path_sign: SignMode::Single,

@@ -87,8 +87,8 @@ impl TransferConfig {
 
         let op_won = globals.get_var(&id, "op_won")?;
         let op_gid = globals.get_var(&id, "op_gid")?;
-        let sample_utxos = if op_won.is_some() && op_gid.is_some() {
-            Some((op_won.unwrap().utxo()?, op_gid.unwrap().utxo()?))
+        let sample_utxos = if let (Some(op_won), Some(op_gid)) = (op_won, op_gid) {
+            Some((op_won.utxo()?, op_gid.utxo()?))
         } else {
             None
         };

@@ -159,8 +159,8 @@ impl ProtocolHandler for AdvanceFundsProtocol {
         // Add the operator change output if needed
         let mut input_amount = input_utxo.2.unwrap();
 
-        if op_take_utxo.is_some() {
-            input_amount += op_take_utxo.unwrap().2.unwrap();
+        if let Some(op_take_utxo) = op_take_utxo {
+            input_amount += op_take_utxo.2.unwrap();
         }
 
         let op_change = self.checked_sub(

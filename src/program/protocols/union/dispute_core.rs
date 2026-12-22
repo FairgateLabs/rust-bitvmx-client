@@ -558,6 +558,8 @@ impl ProtocolHandler for DisputeCoreProtocol {
             reimbursement_outputs =
                 self.create_reimbursement_output(&dispute_core_data, &keys, &committee, settings)?;
 
+            // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..committee.packet_size as usize {
                 self.create_dispute_core(
                     &mut protocol,
@@ -1851,8 +1853,8 @@ impl DisputeCoreProtocol {
         let fees = estimate_fee(1, tx.output.len() + 1, 1);
         let mut total_cost = 0;
 
-        for i in 0..tx.output.len() {
-            total_cost += tx.output[i].value.to_sat();
+        for output in &tx.output {
+            total_cost += output.value.to_sat();
         }
 
         let change = self.checked_sub(funding_amount, total_cost + fees)?;
@@ -3644,27 +3646,19 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
         slot_index: usize,
     ) -> Result<bool, BitVMXError> {
-        let reveal_in_progress = self.get_reveal_in_progress(context)?;
-        if reveal_in_progress.is_none() {
-            info!(
-                id = self.ctx.my_idx,
-                "No reveal in progress, setting slot index: {} as in progress", slot_index
-            );
-            self.set_reveal_in_progress(context, slot_index)?;
-            Ok(false)
-        } else {
+        if let Some(slot_index_prev) = self.get_reveal_in_progress(context)? {
             info!(
                 id = self.ctx.my_idx,
                 "Reveal already in progress for slot index: {}, dispatching double reveal penalization for slots {} and {}",
-                reveal_in_progress.unwrap(),
-                reveal_in_progress.unwrap(),
+                slot_index_prev,
+                slot_index_prev,
                 slot_index
             );
 
             self.dispatch(
                 context,
                 DisputeCoreTxType::TwoDisputePenalization {
-                    slot_index_prev: reveal_in_progress.unwrap() as usize,
+                    slot_index_prev: slot_index_prev as usize,
                     slot_index_curr: slot_index,
                 },
             )?;
@@ -3676,6 +3670,13 @@ impl DisputeCoreProtocol {
                 .unset_var(&self.ctx.id, REVEAL_IN_PROGRESS)?;
 
             Ok(true)
+        } else {
+            info!(
+                id = self.ctx.my_idx,
+                "No reveal in progress, setting slot index: {} as in progress", slot_index
+            );
+            self.set_reveal_in_progress(context, slot_index)?;
+            Ok(false)
         }
     }
 
@@ -4114,6 +4115,8 @@ impl DisputeCoreProtocol {
         let protocol = self.load_or_create_protocol();
         let dispute_aggregated_key = &committee.dispute_aggregated_key;
 
+        // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..committee.packet_size as usize {
             let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, i);
             let reimbursement_kickoff_tx: &Transaction = protocol.transaction_by_name(&name)?;
@@ -4516,12 +4519,12 @@ impl DisputeCoreProtocol {
         let mut keys = Vec::new();
         let prover = members[self.ctx.my_idx].role == ParticipantRole::Prover;
 
-        for member_index in 0..members.len() {
+        for (member_index, member) in members.iter().enumerate() {
             if self.ctx.my_idx == member_index {
                 continue;
             }
 
-            if prover || members[member_index].role == ParticipantRole::Prover {
+            if prover || member.role == ParticipantRole::Prover {
                 let name = get_dispute_pair_key_name(self.ctx.my_idx, member_index);
                 let key = context
                     .globals
@@ -4721,6 +4724,8 @@ impl DisputeCoreProtocol {
                     )));
                 }
 
+                // Index on purpose: a list shorter than expected must panic, not be silently skipped.
+                #[allow(clippy::needless_range_loop)]
                 for slot_index in 0..committee.packet_size as usize {
                     info!(
                         "Comparing {} for member {} slot {}",

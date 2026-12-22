@@ -339,7 +339,7 @@ impl ProtocolHandler for SlotProtocol {
             }
         }
 
-        if name.starts_with(CERT_HASH_TX) && vout.is_some() {
+        if let Some(vout) = vout.filter(|_| name.starts_with(CERT_HASH_TX)) {
             let operator = name
                 .strip_prefix(CERT_HASH_TX)
                 .unwrap_or("")
@@ -369,7 +369,7 @@ impl ProtocolHandler for SlotProtocol {
                 )?;
 
                 for i in 0..total_operators - 1 {
-                    if i != vout.unwrap() - 2 {
+                    if i != vout - 2 {
                         info!("Sending tx to consume the stop for {}", i);
 
                         let tx = self.get_signed(

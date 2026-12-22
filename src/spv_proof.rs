@@ -146,8 +146,7 @@ fn build_merkle_tree_store(txs: &[Transaction], witness: bool) -> Vec<Option<[u8
     }
 
     // Start the array offset after the last transaction and adjusted to the next power of two
-    let mut offset = next_pot;
-    for i in (0..array_size - 1).step_by(2) {
+    for (offset, i) in (next_pot..).zip((0..array_size - 1).step_by(2)) {
         merkles[offset] = match (merkles[i], merkles[i + 1]) {
             // When there is no left child node, the parent is None too
             (None, _) => None,
@@ -160,7 +159,6 @@ fn build_merkle_tree_store(txs: &[Transaction], witness: bool) -> Vec<Option<[u8
             // of the concatenation of the left and right children
             (Some(left), Some(right)) => Some(hash_merkle_branches(&left, &right)),
         };
-        offset += 1;
     }
 
     merkles
