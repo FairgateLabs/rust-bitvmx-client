@@ -93,6 +93,7 @@ pub struct GCDisputeConfiguration {
 impl GCDisputeConfiguration {
     pub const NAME: &'static str = "gc_dispute_configuration";
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         program_id: Uuid,
         funding_utxo: PartialUtxo,

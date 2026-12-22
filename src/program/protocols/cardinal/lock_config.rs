@@ -25,6 +25,7 @@ pub struct LockProtocolConfiguration {
 }
 
 impl LockProtocolConfiguration {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         program_id: Uuid,
         operators_aggregated_pub: PublicKey,

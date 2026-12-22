@@ -789,6 +789,7 @@ impl SlotProtocol {
         Ok((tx, Some(speedup_utxo.into())))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_cert_hash_tx(
         &self,
         i: usize,

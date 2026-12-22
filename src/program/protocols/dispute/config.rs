@@ -35,6 +35,7 @@ pub struct DisputeConfiguration {
 impl DisputeConfiguration {
     pub const NAME: &'static str = "dispute_configuration";
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: Uuid,
         operators_aggregated_pub: PublicKey,

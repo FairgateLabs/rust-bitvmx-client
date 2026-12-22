@@ -749,6 +749,7 @@ fn handle_nary_common<BC: BitcoinCoordinatorApi>(
     Ok(fail_config)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_nary_verifier<BC: BitcoinCoordinatorApi>(
     name: &str,
     drp: &DisputeResolutionProtocol,
@@ -844,6 +845,7 @@ fn handle_nary_verifier<BC: BitcoinCoordinatorApi>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_nary_prover<BC: BitcoinCoordinatorApi>(
     name: &str,
     drp: &DisputeResolutionProtocol,

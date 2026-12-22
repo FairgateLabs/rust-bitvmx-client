@@ -80,6 +80,7 @@ impl ClaimGate {
         Ok(output_action)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         protocol: &mut Protocol,
         from: &str,
@@ -374,6 +375,7 @@ pub fn auto_claim_start<T: ProtocolHandler + WithClaimGateConfig, BC: BitcoinCoo
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn claim_state_handle<T: ProtocolHandler + WithClaimGateConfig, BC: BitcoinCoordinatorApi>(
     protocol_handler: &T,
     tx_id: Txid,

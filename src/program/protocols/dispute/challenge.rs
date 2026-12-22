@@ -218,6 +218,7 @@ pub fn get_verifier_keys() -> Result<Vec<(String, usize)>, BitVMXError> {
     Ok(keys)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn challenge_scripts<BC: BitcoinCoordinatorApi>(
     id: &Uuid,
     role: ParticipantRole,

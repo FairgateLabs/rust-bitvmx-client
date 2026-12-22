@@ -581,6 +581,7 @@ impl AcceptPegInProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_operator_take_transaction(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
@@ -632,6 +633,7 @@ impl AcceptPegInProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_operator_won_transaction(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,

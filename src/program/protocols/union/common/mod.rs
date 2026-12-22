@@ -458,7 +458,7 @@ impl<'a> InputSigningInfo<'a> {
                 tx_name: name.to_string(),
                 input_index,
                 script_index: None,
-                source: e,
+                source: Box::new(e),
             })?;
 
         let (sig_index, mut args) = if let Some(script_idx) = script_index {
@@ -470,7 +470,7 @@ impl<'a> InputSigningInfo<'a> {
             tx_name: name.to_string(),
             input_index,
             script_index,
-            source: ProtocolBuilderError::MissingSignature,
+            source: Box::new(ProtocolBuilderError::MissingSignature),
         })?;
 
         args.push_taproot_signature(signature)?;
@@ -490,7 +490,7 @@ impl<'a> InputSigningInfo<'a> {
                 tx_name: name.to_string(),
                 input_index,
                 script_index: None,
-                source: e,
+                source: Box::new(e),
             })?;
         let mut args = InputArgs::new_segwit_args();
         args.push_ecdsa_signature(signature)?;

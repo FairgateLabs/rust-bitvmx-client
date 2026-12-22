@@ -579,6 +579,7 @@ pub trait ProtocolHandler {
         Ok(protocol.transaction_to_send(name, &all_input_args.as_slice())?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_witness_for_tx<BC: BitcoinCoordinatorApi>(
         &self,
         name: &str,
@@ -822,6 +823,7 @@ pub trait ProtocolHandler {
         ]
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_connection_with_scripts<
         V: Into<AmountType> + std::fmt::Debug + std::clone::Clone,
         BC: BitcoinCoordinatorApi,
@@ -978,6 +980,7 @@ pub trait ProtocolHandler {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_action(
         &self,
         protocol: &mut Protocol,

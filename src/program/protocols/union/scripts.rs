@@ -52,6 +52,7 @@ pub fn verify_winternitz(
     Ok(protocol_script)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn init_challenge_script(
     wt_dispute_key: &PublicKey,
     sign_mode: SignMode,

@@ -679,6 +679,7 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_operator_disabler<BC: BitcoinCoordinatorApi>(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,
@@ -1383,6 +1384,7 @@ impl FullPenalizationProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_watchtower_disabler<BC: BitcoinCoordinatorApi>(
         &self,
         protocol: &mut protocol_builder::builder::Protocol,

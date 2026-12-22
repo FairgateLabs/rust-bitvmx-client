@@ -6,6 +6,7 @@ use bitvmx_broker::{
 };
 use bitvmx_cpu_definitions::challenge::EmulatorResultError;
 use bitvmx_job_dispatcher::dispatcher_error::DispatcherError;
+use bitvmx_wallet::wallet::errors::WalletError;
 use emulator::{loader::program_definition::ProgramDefinitionError, EmulatorError};
 use key_manager::{
     errors::{KeyManagerError, LamportError, WinternitzError},
@@ -134,7 +135,7 @@ pub enum BitVMXError {
      * Wallet / Storage
      * ========================= */
     #[error("Wallet error {0}")]
-    WalletError(#[from] bitvmx_wallet::wallet::errors::WalletError),
+    WalletError(#[source] Box<WalletError>),
 
     #[error("Error when creating the storagge: {0}")]
     StorageError(#[from] StorageError),
@@ -298,7 +299,7 @@ pub enum BitVMXError {
         tx_name: String,
         input_index: usize,
         script_index: Option<usize>,
-        source: ProtocolBuilderError,
+        source: Box<ProtocolBuilderError>,
     },
 
     /* =========================
@@ -393,6 +394,12 @@ pub trait DispatcherResultExt<T> {
 impl<T, E: std::fmt::Display> DispatcherResultExt<T> for Result<T, E> {
     fn invalid_output(self, context: impl std::fmt::Display) -> Result<T, DispatcherResultError> {
         self.map_err(|error| DispatcherResultError::InvalidOutput(format!("{context}: {error}")))
+    }
+}
+
+impl From<WalletError> for BitVMXError {
+    fn from(err: WalletError) -> Self {
+        BitVMXError::WalletError(Box::new(err))
     }
 }
 

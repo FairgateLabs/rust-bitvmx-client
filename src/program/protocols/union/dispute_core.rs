@@ -1281,6 +1281,7 @@ impl DisputeCoreProtocol {
     /// dispute aggregated key. It holds the WT and OP claim gates plus the two stopper outputs
     /// consumed by OP_NO_COSIGN_TX and WT_NO_CHALLENGE_TX, and ends with a speedup output for the
     /// watchtower followed by one for the operator.
+    #[allow(clippy::too_many_arguments)]
     fn create_claim_init(
         &self,
         protocol: &mut Protocol,
@@ -1555,6 +1556,7 @@ impl DisputeCoreProtocol {
         Ok(outputs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_dispute_core<BC: BitcoinCoordinatorApi>(
         &self,
         protocol: &mut Protocol,
@@ -4248,6 +4250,7 @@ impl DisputeCoreProtocol {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_wt_utxos<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
