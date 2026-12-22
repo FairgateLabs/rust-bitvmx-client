@@ -213,14 +213,20 @@ mod tests {
         try_send_error_report(
             &env.context.broker_channel,
             &env.context.components_config.l2,
-            ErrorReport::new(ErrorScope::Node, ErrorReportKind::FundingNotAvailable, None),
+            ErrorReport::new(
+                ErrorScope::Node,
+                ErrorReportKind::FundingNotAvailable {
+                    channel: "default".to_string(),
+                },
+                None,
+            ),
         )
         .unwrap();
         let messages = env.l2_messages().unwrap();
         assert!(matches!(
             messages.as_slice(),
             [OutgoingBitVMXApiMessages::Error(ErrorReport {
-                kind: ErrorReportKind::FundingNotAvailable,
+                kind: ErrorReportKind::FundingNotAvailable { .. },
                 ..
             })]
         ));
@@ -230,8 +236,15 @@ mod tests {
     fn fallible_error_report_propagates_send_failure() {
         let env = crate::test_utils::TestProgramContextEnv::new("fallible-report-error").unwrap();
         let invalid_dest = Identifier::new(String::new(), 1);
-        let report =
-            || ErrorReport::new(ErrorScope::Node, ErrorReportKind::FundingNotAvailable, None);
+        let report = || {
+            ErrorReport::new(
+                ErrorScope::Node,
+                ErrorReportKind::FundingNotAvailable {
+                    channel: "default".to_string(),
+                },
+                None,
+            )
+        };
         assert!(
             try_send_error_report(&env.context.broker_channel, &invalid_dest, report(),).is_err()
         );

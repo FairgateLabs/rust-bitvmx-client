@@ -265,13 +265,23 @@ pub enum ErrorReportKind {
         effective_fee_rate: u64,
     },
     InsufficientFunds {
+        channel: String,
         available: u64,
         required: u64,
     },
-    FundingNotAvailable,
+    FundingNotAvailable {
+        channel: String,
+    },
     InvalidFundingUtxo {
         amount: u64,
         min_required: u64,
+    },
+    /// A funding UTXO was provided that is already registered, so it was ignored.
+    /// `channel` is the funding channel it already belongs to.
+    DuplicateFundingUtxo {
+        txid: Txid,
+        vout: u32,
+        channel: String,
     },
     /// A confirmed transaction that the program has to answer carries a witness the client
     /// cannot decode, so the program cannot answer it.
