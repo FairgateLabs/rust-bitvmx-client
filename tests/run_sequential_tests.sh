@@ -17,7 +17,7 @@ clean_mempool_between_tests() {
         # In CI: clean mempool via RPC (bitcoind already running from workflow)
         echo "CI mode: Cleaning mempool via docker exec..."
         
-        # Use docker exec to generate blocks (Bitcoin Core 29.1 requires generatetoaddress)
+        # Use docker exec to generate blocks (Bitcoin Core requires generatetoaddress)
         BITCOIND_CONTAINER=$(docker ps --filter "name=bitcoind" --format "{{.Names}}" | head -1)
         if [[ -n "$BITCOIND_CONTAINER" ]]; then
             # First, check mempool size

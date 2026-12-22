@@ -1,7 +1,7 @@
-# ubuntu:focal (20.04) - Has GLIBC 2.31 which is required for Bitcoin Core 29.1
+# ubuntu:focal (20.04) - Its GLIBC 2.31 runs the Bitcoin Core release binaries
 FROM ubuntu:focal AS build
 
-ENV VERSION=29.1
+ENV VERSION=32.1
 ENV ARCH=x86_64-linux-gnu
 
 ARG BITCOIND_RPC_NETWORK
