@@ -68,7 +68,7 @@ impl GCConfiguration {
     }
 
     pub fn get_setup_message(&self) -> Result<String, BitVMXError> {
-        Ok(VariableTypes::String(serde_json::to_string(&self)?).set_msg(self.id, Self::NAME)?)
+        VariableTypes::String(serde_json::to_string(&self)?).set_msg(self.id, Self::NAME)
     }
 }
 
@@ -191,7 +191,7 @@ impl SetupStep for GarblerStep {
                 prove_result.num_inputs,
                 &config,
                 context,
-                &protocol_id,
+                protocol_id,
             )? {
                 Ok(keys) => keys,
                 Err(reason) => {
@@ -444,7 +444,7 @@ fn import_public_input_signature<BC: BitcoinCoordinatorApi>(
     }
 
     context.globals.set_var(
-        &protocol_id,
+        protocol_id,
         GC_PUBLIC_INPUT_SIGNATURE,
         VariableTypes::Input(public_input_signature.clone()),
     )?;
@@ -503,7 +503,7 @@ fn import_public_keys<BC: BitcoinCoordinatorApi>(
     let public_input_pk = match import_public_lamport(
         &commitments[..public_input_size],
         GC_PUBLIC_INPUT_PK,
-        &context,
+        context,
         protocol_id,
     )? {
         Ok(key) => key,
@@ -513,7 +513,7 @@ fn import_public_keys<BC: BitcoinCoordinatorApi>(
     let input_pk = match import_public_lamport(
         &commitments[public_input_size..num_inputs],
         GC_INPUT_PK,
-        &context,
+        context,
         protocol_id,
     )? {
         Ok(key) => key,
@@ -523,7 +523,7 @@ fn import_public_keys<BC: BitcoinCoordinatorApi>(
     let output_pk = match import_public_lamport(
         &commitments[num_inputs..],
         GC_OUTPUT_PK,
-        &context,
+        context,
         protocol_id,
     )? {
         Ok(key) => key,
@@ -696,7 +696,7 @@ fn import_public_lamport<BC: BitcoinCoordinatorApi>(
     };
 
     context.globals.set_var(
-        &protocol_id,
+        protocol_id,
         name,
         VariableTypes::LamportPubKey(public_key.clone()),
     )?;

@@ -428,7 +428,7 @@ impl FullPenalizationProtocol {
     ) -> Result<Vec<Option<PartialUtxo>>, BitVMXError> {
         let data = context
             .globals
-            .get_var(&dispute_core_pid, &WT_INIT_CHALLENGE_UTXOS)?
+            .get_var(&dispute_core_pid, WT_INIT_CHALLENGE_UTXOS)?
             .unwrap()
             .string()?;
 
@@ -443,7 +443,7 @@ impl FullPenalizationProtocol {
     ) -> Result<Vec<Option<ClaimInitUtxos>>, BitVMXError> {
         let data = context
             .globals
-            .get_var(&dispute_core_pid, &CLAIM_INIT_UTXOS)?
+            .get_var(&dispute_core_pid, CLAIM_INIT_UTXOS)?
             .unwrap()
             .string()?;
 
@@ -476,14 +476,14 @@ impl FullPenalizationProtocol {
         slot_index: usize,
         wt_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_core_pid,
                 &double_indexed_name(INPUT_NOT_REVEALED_ENABLER, slot_index, wt_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn create_claim_init_references(
@@ -712,7 +712,7 @@ impl FullPenalizationProtocol {
         // Input to disabler directory from initial deposit UTXO
         protocol.add_connection(
             "funds",
-            &initial_deposit_name,
+            initial_deposit_name,
             (disabler_directory_utxo.1 as usize).into(),
             &op_disabler_directory_name,
             InputSpec::Auto(
@@ -751,7 +751,7 @@ impl FullPenalizationProtocol {
             debug!("{} to {}", initial_deposit_name, op_disabler_name);
             protocol.add_connection(
                 "from_initial_deposit",
-                &initial_deposit_name,
+                initial_deposit_name,
                 (initial_deposit_utxo.1 as usize).into(),
                 &op_disabler_name,
                 InputSpec::Auto(
@@ -860,7 +860,7 @@ impl FullPenalizationProtocol {
             // Connect REVEAL INPUT TX to STOP_OP_WON_TX
             protocol.add_connection(
                 "from_reveal_input",
-                &reveal_name,
+                reveal_name,
                 (operator_won_enablers[slot_index].1 as usize).into(),
                 &stop_op_won_name,
                 InputSpec::Auto(
@@ -891,14 +891,14 @@ impl FullPenalizationProtocol {
         dispute_core_pid: Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_core_pid,
                 &indexed_name(OPERATOR_TAKE_ENABLER, slot_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn operator_won_enabler<BC: BitcoinCoordinatorApi>(
@@ -907,14 +907,14 @@ impl FullPenalizationProtocol {
         dispute_core_pid: Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(
                 &dispute_core_pid,
                 &indexed_name(OPERATOR_WON_ENABLER, slot_index),
             )?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn op_disabler_directory_utxo<BC: BitcoinCoordinatorApi>(
@@ -922,11 +922,11 @@ impl FullPenalizationProtocol {
         context: &ProgramContext<BC>,
         dispute_core_pid: Uuid,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
-            .get_var(&dispute_core_pid, &OP_DISABLER_DIRECTORY_UTXO)?
+            .get_var(&dispute_core_pid, OP_DISABLER_DIRECTORY_UTXO)?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     fn wt_disabler_directory_utxo<BC: BitcoinCoordinatorApi>(
@@ -934,11 +934,11 @@ impl FullPenalizationProtocol {
         context: &ProgramContext<BC>,
         dispute_core_pid: Uuid,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
-            .get_var(&dispute_core_pid, &WT_DISABLER_DIRECTORY_UTXO)?
+            .get_var(&dispute_core_pid, WT_DISABLER_DIRECTORY_UTXO)?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     pub(super) fn stop_operator_won_tx(
@@ -958,7 +958,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}", name, txid);
@@ -999,7 +999,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}", name, txid);
@@ -1029,7 +1029,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}.", name, txid);
@@ -1059,7 +1059,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         let (_wt_index, op_index, _member_index) = extract_triple_index(name)?;
@@ -1103,7 +1103,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         let committee =
@@ -1149,7 +1149,7 @@ impl FullPenalizationProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         let txid = tx.compute_txid();
 
         let committee =
@@ -1235,7 +1235,7 @@ impl FullPenalizationProtocol {
                     protocol,
                     context,
                     data.committee_id,
-                    &committee,
+                    committee,
                     operator_index,
                     watchtower_index,
                     &initial_deposit_name,
@@ -1371,7 +1371,7 @@ impl FullPenalizationProtocol {
                     protocol,
                     context,
                     data.committee_id,
-                    &committee,
+                    committee,
                     wt_index,
                     op_index,
                     &init_challenge_utxos,

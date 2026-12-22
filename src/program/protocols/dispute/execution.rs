@@ -300,7 +300,7 @@ pub fn execution_result<BC: BitcoinCoordinatorApi>(
                 CHALLENGE
             };
 
-            let (tx, sp) = drp.get_tx_with_speedup_data(context, name, 0, leaf as u32, true)?;
+            let (tx, sp) = drp.get_tx_with_speedup_data(context, name, 0, leaf, true)?;
             drp.dispatch(context, tx, Some(sp), None)?;
         }
         EmulatorResultType::ProverGetHashesAndStepResult {

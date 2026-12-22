@@ -267,7 +267,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
 
         Ok(vec![(
             "pregenerated".to_string(),
-            config.operators_aggregated_pub.clone(),
+            config.operators_aggregated_pub,
         )])
     }
 
@@ -275,7 +275,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         &self,
         program_context: &mut ProgramContext<BC>,
     ) -> Result<ParticipantKeyDeclaration, BitVMXError> {
-        let program_def = self.get_program_definition(&program_context)?.0;
+        let program_def = self.get_program_definition(program_context)?.0;
 
         let aggregated_1 = program_context
             .key_manager
@@ -304,7 +304,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         if self.role() == ParticipantRole::Prover {
             set_inputs(
                 &self.ctx.id,
-                &program_context,
+                program_context,
                 vec![
                     ("prover_continue", 0u8).into(),
                     ("prover_continue2", 0u8).into(),
@@ -348,7 +348,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
         _context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        tx_news::handle_tx_news(&self, tx_id, vout, tx_status, program_context)
+        tx_news::handle_tx_news(self, tx_id, vout, tx_status, program_context)
     }
 
     fn build<BC: BitcoinCoordinatorApi>(
@@ -461,7 +461,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &mut protocol,
                 utxo,
                 leaves,
-                &prover_speedup_pub,
+                prover_speedup_pub,
                 &ParticipantRole::Prover,
                 PROVER_WINS,
                 n as u32 + 1,
@@ -473,7 +473,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &mut protocol,
                 utxo,
                 leaves,
-                &verifier_speedup_pub,
+                verifier_speedup_pub,
                 &ParticipantRole::Verifier,
                 VERIFIER_WINS,
                 n as u32 + 1,
@@ -536,7 +536,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
             let input_var = (offset..offset + words)
                 .map(|i| program_input(i, Some(&owner)))
                 .collect::<Vec<_>>();
-            let composite_input_vars = vec![input_var, extra_vars];
+            let composite_input_vars = [input_var, extra_vars];
             let input_vars = composite_input_vars.iter().collect();
 
             self.add_connection_with_scripts(
@@ -548,7 +548,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 speedup_dust,
                 &prev_tx,
                 &input_tx,
-                &claim,
+                claim,
                 Self::winternitz_check_cosigned_input_script(
                     agg,
                     sign_mode,
@@ -573,7 +573,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
             PRE_COMMITMENT,
             &claim_prover,
             Self::winternitz_check(agg_or_verifier, sign_mode, &keys[1], &Vec::<&str>::new())?,
-            (&verifier_speedup_pub, &prover_speedup_pub),
+            (verifier_speedup_pub, prover_speedup_pub),
         )?;
 
         let reverse_script = Self::get_reverse_script(16 + 40); // sizeof prover_last_step + sizeof prover_last_hash
@@ -597,7 +597,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &vec!["prover_last_step", "prover_last_hash"],
                 Some(vec![reverse_script, validate_last_step_script]),
             )?,
-            (&prover_speedup_pub, &verifier_speedup_pub),
+            (prover_speedup_pub, verifier_speedup_pub),
         )?;
 
         self.add_connection_with_scripts(
@@ -617,7 +617,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &vec![&vec!["prover_last_step"], &vec!["verifier_last_step_tk"]],
                 Some(vec![Self::get_verify_last_step_script()]),
             )?,
-            (&verifier_speedup_pub, prover_speedup_pub),
+            (verifier_speedup_pub, prover_speedup_pub),
         )?;
 
         let mut prev = POST_COMMITMENT.to_string();
@@ -644,7 +644,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                     &keys[0],
                     &vars.iter().map(|s| s.as_str()).collect::<Vec<&str>>(),
                 )?,
-                (&prover_speedup_pub, &verifier_speedup_pub),
+                (prover_speedup_pub, verifier_speedup_pub),
             )?;
 
             prev = next;
@@ -670,7 +670,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                     &vec![&format!("verifier_selection_bits_{}", i)],
                     Some(vec![validate_selection_bits_script]),
                 )?,
-                (&verifier_speedup_pub, &prover_speedup_pub),
+                (verifier_speedup_pub, prover_speedup_pub),
             )?;
             prev = next;
         }
@@ -692,7 +692,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &keys,
                 NArySearchType::ConflictStep,
             )?,
-            (&prover_speedup_pub, &verifier_speedup_pub),
+            (prover_speedup_pub, verifier_speedup_pub),
         )?;
 
         let (program_def, _) = self.get_program_definition(context)?;
@@ -716,7 +716,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &keys,
                 NArySearchType::ConflictStep,
             )?,
-            (&verifier_speedup_pub, &prover_speedup_pub),
+            (verifier_speedup_pub, prover_speedup_pub),
         )?;
 
         prev = CHALLENGE.to_string();
@@ -758,7 +758,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &next,
                 &claim_verifier,
                 winternitz_check,
-                (&prover_speedup_pub, &verifier_speedup_pub),
+                (prover_speedup_pub, verifier_speedup_pub),
             )?;
 
             prev = next;
@@ -784,7 +784,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                     &vec![&format!("verifier_selection_bits2_{}", i)],
                     Some(vec![validate_selection_bits_script]),
                 )?,
-                (&verifier_speedup_pub, &prover_speedup_pub),
+                (verifier_speedup_pub, prover_speedup_pub),
             )?;
             prev = next;
         }
@@ -806,7 +806,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &keys,
                 NArySearchType::ReadValueChallenge,
             )?,
-            (&prover_speedup_pub, &verifier_speedup_pub),
+            (prover_speedup_pub, verifier_speedup_pub),
         )?;
 
         self.add_connection_with_scripts(
@@ -816,7 +816,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
             timelock_blocks,
             AmountType::Auto,
             speedup_dust,
-            &GET_HASHES_AND_STEP,
+            GET_HASHES_AND_STEP,
             CHALLENGE_READ,
             &claim_prover,
             challenge_scripts(
@@ -829,20 +829,20 @@ impl ProtocolHandler for DisputeResolutionProtocol {
                 &keys,
                 NArySearchType::ReadValueChallenge,
             )?,
-            (&verifier_speedup_pub, &prover_speedup_pub),
+            (verifier_speedup_pub, prover_speedup_pub),
         )?;
 
         let mut speedup_timeout =
-            scripts::check_aggregated_signature(&aggregated, SignMode::Aggregate);
+            scripts::check_aggregated_signature(aggregated, SignMode::Aggregate);
         speedup_timeout.set_assert_leaf_id(0);
         let mut verifier_final =
-            scripts::timelock(2 * timelock_blocks, &aggregated, SignMode::Aggregate);
+            scripts::timelock(2 * timelock_blocks, aggregated, SignMode::Aggregate);
         verifier_final.set_assert_leaf_id(1);
 
         let output_type = OutputType::taproot(
             AmountType::Auto,
             aggregated,
-            &vec![speedup_timeout, verifier_final],
+            &[speedup_timeout, verifier_final],
         )?;
 
         protocol.add_connection(
@@ -874,7 +874,7 @@ impl ProtocolHandler for DisputeResolutionProtocol {
             &mut protocol,
             VERIFIER_FINAL,
             speedup_dust,
-            &verifier_speedup_pub,
+            verifier_speedup_pub,
         )?;
 
         // Last transaction of the protocol, so the remaining amount would be burned as fee.
@@ -1074,11 +1074,10 @@ impl DisputeResolutionProtocol {
         let names_and_keys: Vec<_> = keys
             .iter()
             .zip(var_names.iter())
-            .map(|(k, vars)| {
+            .flat_map(|(k, vars)| {
                 vars.iter()
                     .map(move |v| Ok::<_, BitVMXError>((v, k.get_winternitz(v.as_ref())?)))
             })
-            .flatten()
             .collect::<Result<Vec<_>, _>>()?;
 
         let winternitz_check = scripts::verify_winternitz_signatures_aux(
@@ -1305,7 +1304,7 @@ impl DisputeResolutionProtocol {
 
         let winternitz_check = scripts::verify_winternitz_signatures_aux(
             aggregated,
-            &challenge_names_and_keys.iter().cloned().collect(),
+            &challenge_names_and_keys.to_vec(),
             sign_mode,
             true,
             Some(vec![reverse_script, stack.get_script()]),
@@ -1383,7 +1382,7 @@ impl DisputeResolutionProtocol {
                 let mut instruction_names: Vec<_> = mapping.keys().cloned().collect();
                 instruction_names.sort();
 
-                for (_, name) in instruction_names.iter().enumerate() {
+                for name in instruction_names.iter() {
                     let (script, requires_witness) = mapping[name].clone();
                     let (reverse, strip) = if requires_witness {
                         (reverse_script.clone(), strip_script.clone())
@@ -1428,7 +1427,7 @@ impl DisputeResolutionProtocol {
         job_context: &Context,
         context: &ProgramContext<BC>,
     ) -> Result<(), BitVMXError> {
-        execution_result(&self.ctx.id, &self, result, job_context, context)
+        execution_result(&self.ctx.id, self, result, job_context, context)
     }
 
     fn get_execution_path(&self) -> Result<String, BitVMXError> {

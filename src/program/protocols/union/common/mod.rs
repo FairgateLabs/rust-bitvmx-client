@@ -257,7 +257,7 @@ pub fn get_initial_deposit_output_type(
     internal_key: &PublicKey,
     script: &[ProtocolScript],
 ) -> Result<OutputType, BitVMXError> {
-    Ok(OutputType::taproot(amount, &internal_key, script)?)
+    Ok(OutputType::taproot(amount, internal_key, script)?)
 }
 
 /// Size in vB used for every output in `estimate_fee`: a P2TR output (8 value + 1 length + 34
@@ -453,7 +453,7 @@ impl<'a> InputSigningInfo<'a> {
         };
 
         let signatures = protocol
-            .sign_taproot_input(name, input_index, &spend_mode, key_manager, &id)
+            .sign_taproot_input(name, input_index, &spend_mode, key_manager, id)
             .map_err(|e| BitVMXError::ErrorSigningInput {
                 tx_name: name.to_string(),
                 input_index,

@@ -85,12 +85,12 @@ impl LockProtocolConfiguration {
         leader: u16,
     ) -> Result<Vec<String>, BitVMXError> {
         Ok(vec![
-            VariableTypes::PubKey(self.operators_aggregated_pub.clone())
+            VariableTypes::PubKey(self.operators_aggregated_pub)
                 .set_msg(self.id, "operators_aggregated_pub")?,
-            VariableTypes::PubKey(self.operators_aggregated_pub_happy_path.clone())
+            VariableTypes::PubKey(self.operators_aggregated_pub_happy_path)
                 .set_msg(self.id, "operators_aggregated_happy_path")?,
-            VariableTypes::PubKey(self.unspendable.clone()).set_msg(self.id, "unspendable")?,
-            VariableTypes::PubKey(self.user_pubkey.clone()).set_msg(self.id, "user_pubkey")?,
+            VariableTypes::PubKey(self.unspendable).set_msg(self.id, "unspendable")?,
+            VariableTypes::PubKey(self.user_pubkey).set_msg(self.id, "user_pubkey")?,
             VariableTypes::Secret(self.secret.clone()).set_msg(self.id, "secret")?,
             VariableTypes::Utxo(self.ordinal_utxo.clone()).set_msg(self.id, "ordinal_utxo")?,
             VariableTypes::Utxo(self.protocol_utxo.clone()).set_msg(self.id, "protocol_utxo")?,
@@ -126,7 +126,7 @@ impl LockProtocolConfiguration {
     pub fn get_asset_utxo(&self, txid: &Txid) -> Result<PartialUtxo, BitVMXError> {
         let taproot_script_eol_timelock_expired_tx_lock = scripts::timelock(
             self.eol_timelock_duration,
-            &bitcoin::PublicKey::from(self.user_pubkey),
+            &self.user_pubkey,
             SignMode::Skip,
         );
 
@@ -148,6 +148,6 @@ impl LockProtocolConfiguration {
             asset_value,
         )?;
 
-        Ok((txid.clone(), 0, Some(asset_value), Some(asset_output_type)))
+        Ok((*txid, 0, Some(asset_value), Some(asset_output_type)))
     }
 }

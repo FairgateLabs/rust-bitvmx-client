@@ -37,10 +37,11 @@ use uuid::Uuid;
 
 use super::participant::CommsAddress;
 
-#[derive(PartialEq, Clone, Serialize, Deserialize, Debug)]
+#[derive(PartialEq, Clone, Serialize, Deserialize, Debug, Default)]
 pub enum ProgramState {
     /// Program is in setup phase using SetupEngine.
     /// The actual setup flow is managed by SetupEngine.
+    #[default]
     SettingUp,
 
     /// Waiting data
@@ -51,12 +52,6 @@ pub enum ProgramState {
 
     /// Setup failed unrecoverably. Terminal: L2 has been told and the program is no longer driven.
     Failed,
-}
-
-impl Default for ProgramState {
-    fn default() -> Self {
-        ProgramState::SettingUp
-    }
 }
 
 impl ProgramState {
@@ -442,7 +437,7 @@ impl Program {
                 // After all setup steps complete, sign and finalize
                 if is_complete {
                     self.protocol.sign(&program_context.key_manager)?;
-                    self.protocol.setup_complete(&program_context)?;
+                    self.protocol.setup_complete(program_context)?;
                     self.start_monitoring(program_context)?;
                     self.state = ProgramState::Ready;
                     program_context
@@ -899,12 +894,7 @@ impl Program {
                     "Program::process_comms_message() - Routing {:?} to receive_setup_data()",
                     msg_type
                 );
-                return self.receive_setup_data(
-                    data,
-                    msg_type.clone(),
-                    comms_address,
-                    program_context,
-                );
+                return self.receive_setup_data(data, *msg_type, comms_address, program_context);
             }
         }
 

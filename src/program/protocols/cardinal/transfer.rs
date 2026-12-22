@@ -97,11 +97,9 @@ impl ProtocolHandler for TransferProtocol {
             .key_manager
             .next_keypair(BitcoinKeyType::P2tr)?;
 
-        program_context.globals.set_var(
-            &self.ctx.id,
-            "speedup",
-            VariableTypes::PubKey(speedup.clone()),
-        )?;
+        program_context
+            .globals
+            .set_var(&self.ctx.id, "speedup", VariableTypes::PubKey(speedup))?;
 
         let keys = vec![("speedup".to_string(), speedup.into())];
         ParticipantKeyDeclaration::new(keys, vec![])
@@ -181,7 +179,7 @@ impl ProtocolHandler for TransferProtocol {
 
                 //add the assest as first input
                 protocol.add_connection(
-                    &format!("{}__{}", ASSET_TX, &txname),
+                    &format!("{}__{}", ASSET_TX, txname),
                     ASSET_TX,
                     (tc.locked_asset_utxo.1 as usize).into(),
                     &txname,
@@ -192,7 +190,7 @@ impl ProtocolHandler for TransferProtocol {
 
                 //gid enabler
                 protocol.add_connection(
-                    &format!("{}__{}", gid_tx_name, &txname),
+                    &format!("{}__{}", gid_tx_name, txname),
                     &gid_tx_name,
                     gidtx.3.as_ref().unwrap().clone().into(),
                     &txname,
@@ -203,7 +201,7 @@ impl ProtocolHandler for TransferProtocol {
 
                 //won enabler
                 protocol.add_connection(
-                    &format!("{}__{}", operator_won_tx_name_str, &txname),
+                    &format!("{}__{}", operator_won_tx_name_str, txname),
                     &operator_won_tx_name_str,
                     (operator_won_tx.1 as usize).into(),
                     &txname,
@@ -263,7 +261,7 @@ impl TransferProtocol {
 
         let signature = self
             .load_protocol()?
-            .input_taproot_script_spend_signature(&name, 0, 1)?
+            .input_taproot_script_spend_signature(name, 0, 1)?
             .unwrap();
 
         let mut spending_args = InputArgs::new_taproot_script_args(1);
@@ -272,7 +270,7 @@ impl TransferProtocol {
 
         let signature = self
             .load_protocol()?
-            .input_taproot_script_spend_signature(&name, 1, 0)?
+            .input_taproot_script_spend_signature(name, 1, 0)?
             .unwrap();
 
         let mut spending_args = InputArgs::new_taproot_script_args(0);
@@ -281,7 +279,7 @@ impl TransferProtocol {
 
         let signature = self
             .load_protocol()?
-            .input_taproot_script_spend_signature(&name, 2, 0)?
+            .input_taproot_script_spend_signature(name, 2, 0)?
             .unwrap();
 
         let mut spending_args = InputArgs::new_taproot_script_args(0);

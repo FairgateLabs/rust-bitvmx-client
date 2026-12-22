@@ -68,10 +68,7 @@ impl ProtocolHandler for RejectPegInProtocol {
         let keys = &mut vec![];
         let speedup_key = context.key_manager.next_keypair(BitcoinKeyType::P2tr)?;
 
-        keys.push((
-            SPEEDUP_KEY.to_string(),
-            PublicKeyType::Public(speedup_key.clone()),
-        ));
+        keys.push((SPEEDUP_KEY.to_string(), PublicKeyType::Public(speedup_key)));
 
         context.globals.set_var(
             &self.ctx.id,
@@ -268,10 +265,10 @@ impl RejectPegInProtocol {
         &self,
         context: &ProgramContext<BC>,
     ) -> Result<PublicKey, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(&self.ctx.id, SPEEDUP_KEY)?
             .unwrap()
-            .pubkey()?)
+            .pubkey()
     }
 }

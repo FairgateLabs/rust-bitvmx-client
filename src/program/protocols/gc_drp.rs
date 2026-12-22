@@ -196,7 +196,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
 
         Ok(vec![(
             "pregenerated".to_string(),
-            config.pair_0_1_aggregated.clone(),
+            config.pair_0_1_aggregated,
         )])
     }
 
@@ -316,7 +316,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
                 &mut protocol,
                 utxo,
                 leaves,
-                &prover_speedup_pub,
+                prover_speedup_pub,
                 &ParticipantRole::Prover,
                 PROVER_WINS,
                 n as u32 + 1,
@@ -328,7 +328,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
                 &mut protocol,
                 utxo,
                 leaves,
-                &verifier_speedup_pub,
+                verifier_speedup_pub,
                 &ParticipantRole::Verifier,
                 VERIFIER_WINS,
                 n as u32 + 1,
@@ -356,7 +356,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
                 SignMode::Single,
                 None,
             )?],
-            (&prover_speedup_pub, &verifier_speedup_pub),
+            (prover_speedup_pub, verifier_speedup_pub),
         )?;
 
         let gc_output_pk = context
@@ -367,7 +367,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
         let mut connection_leaf = scripts::check_signature(aggregated, SignMode::Aggregate);
         connection_leaf.set_assert_leaf_id(0);
 
-        let mut timeout = scripts::timelock(2 * timelock_blocks, &aggregated, SignMode::Aggregate);
+        let mut timeout = scripts::timelock(2 * timelock_blocks, aggregated, SignMode::Aggregate);
         timeout.set_assert_leaf_id(1);
 
         let mut script = Self::lamport_check_false(
@@ -381,7 +381,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
         let output_type = OutputType::taproot(
             AmountType::Auto,
             aggregated,
-            &vec![connection_leaf, timeout, script],
+            &[connection_leaf, timeout, script],
         )?;
 
         protocol.add_connection(
@@ -418,7 +418,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
             &mut protocol,
             VERIFIER_FINAL,
             speedup_dust,
-            &verifier_speedup_pub,
+            verifier_speedup_pub,
         )?;
 
         context.globals.set_var(
@@ -431,7 +431,7 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
             &mut protocol,
             &timeout_tx(VERIFIER_FINAL),
             speedup_dust,
-            &prover_speedup_pub,
+            prover_speedup_pub,
         )?;
 
         claim_verifier.add_claimer_win_connection(&mut protocol, VERIFIER_FINAL)?;
@@ -560,52 +560,49 @@ impl ProtocolHandler for GCDisputeResolutionProtocol {
                     return Ok(ResultDisposition::Success);
                 }
 
-                match (name.as_str(), self.role()) {
-                    (INPUT, ParticipantRole::Verifier) => {
-                        let prover_circuit_input =
-                            self.decode_lamport_for_speedup(tx_id, vout, &name, transaction)?;
+                if let (INPUT, ParticipantRole::Verifier) = (name.as_str(), self.role()) {
+                    let prover_circuit_input =
+                        self.decode_lamport_for_speedup(tx_id, vout, &name, transaction)?;
 
-                        let protocol_id = &self.ctx.id;
-                        let config = GCConfiguration::load(protocol_id, &program_context.globals)?;
-                        let output_dir = format!("runs/gc/{}/{}", config.role, protocol_id);
+                    let protocol_id = &self.ctx.id;
+                    let config = GCConfiguration::load(protocol_id, &program_context.globals)?;
+                    let output_dir = format!("runs/gc/{}/{}", config.role, protocol_id);
 
-                        let public_input_signature = program_context
-                            .globals
-                            .get_var_or_err(&self.ctx.id, GC_PUBLIC_INPUT_SIGNATURE)?
-                            .input()?;
+                    let public_input_signature = program_context
+                        .globals
+                        .get_var_or_err(&self.ctx.id, GC_PUBLIC_INPUT_SIGNATURE)?
+                        .input()?;
 
-                        let (public_input_signature, _) = public_input_signature.as_chunks::<32>();
+                    let (public_input_signature, _) = public_input_signature.as_chunks::<32>();
 
-                        let public_input: Vec<([u8; 32], u8)> = public_input_signature
-                            .iter()
-                            .copied()
-                            .zip(config.circuit_public_input.iter().map(|b| *b as u8))
-                            .collect();
+                    let public_input: Vec<([u8; 32], u8)> = public_input_signature
+                        .iter()
+                        .copied()
+                        .zip(config.circuit_public_input.iter().map(|b| *b as u8))
+                        .collect();
 
-                        let circuit_input = [public_input, prover_circuit_input].concat();
+                    let circuit_input = [public_input, prover_circuit_input].concat();
 
-                        let commitments = program_context
-                            .globals
-                            .get_var_or_err(protocol_id, GC_COMMITMENTS)?
-                            .vec_number()?
-                            .iter()
-                            .map(|&n| n as u8)
-                            .collect();
+                    let commitments = program_context
+                        .globals
+                        .get_var_or_err(protocol_id, GC_COMMITMENTS)?
+                        .vec_number()?
+                        .iter()
+                        .map(|&n| n as u8)
+                        .collect();
 
-                        self.execute_job(
-                            program_context,
-                            JobDispatcherType::Garbler,
-                            GarbledJobType::Evaluate(
-                                config.circuit,
-                                commitments,
-                                circuit_input,
-                                output_dir,
-                            ),
-                            "verifier_evaluate_circuit",
-                            None,
-                        )?;
-                    }
-                    _ => {}
+                    self.execute_job(
+                        program_context,
+                        JobDispatcherType::Garbler,
+                        GarbledJobType::Evaluate(
+                            config.circuit,
+                            commitments,
+                            circuit_input,
+                            output_dir,
+                        ),
+                        "verifier_evaluate_circuit",
+                        None,
+                    )?;
                 }
             }
         }

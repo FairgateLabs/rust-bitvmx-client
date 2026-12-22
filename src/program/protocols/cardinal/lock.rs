@@ -77,11 +77,9 @@ impl ProtocolHandler for LockProtocol {
             .key_manager
             .next_keypair(BitcoinKeyType::P2tr)?;
 
-        program_context.globals.set_var(
-            &self.ctx.id,
-            "speedup",
-            VariableTypes::PubKey(speedup.clone()),
-        )?;
+        program_context
+            .globals
+            .set_var(&self.ctx.id, "speedup", VariableTypes::PubKey(speedup))?;
 
         let keys = vec![("speedup".to_string(), speedup.into())];
 
@@ -292,7 +290,7 @@ impl LockProtocol {
         // START DEFINING THE HAPPY_PATH_TX
 
         let happy_path_check =
-            scripts::check_aggregated_signature(&ops_agg_happy_path, SignMode::Skip);
+            scripts::check_aggregated_signature(ops_agg_happy_path, SignMode::Skip);
 
         protocol.add_connection(
             "spend_hp_1",
@@ -316,11 +314,19 @@ impl LockProtocol {
 
         protocol.add_transaction_output(
             HAPPY_PATH_TX,
-            &OutputType::taproot(amount_ordinal, &unspendable, &[happy_path_check.clone()])?,
+            &OutputType::taproot(
+                amount_ordinal,
+                unspendable,
+                std::slice::from_ref(&happy_path_check),
+            )?,
         )?;
         protocol.add_transaction_output(
             HAPPY_PATH_TX,
-            &OutputType::taproot(amount_protocol, &unspendable, &[happy_path_check.clone()])?,
+            &OutputType::taproot(
+                amount_protocol,
+                unspendable,
+                std::slice::from_ref(&happy_path_check),
+            )?,
         )?;
 
         Ok(())

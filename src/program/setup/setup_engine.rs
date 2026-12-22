@@ -70,6 +70,12 @@ impl SetupEngineState {
     }
 }
 
+impl Default for SetupEngineState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Engine that orchestrates the setup process using SetupSteps.
 ///
 /// The SetupEngine manages the lifecycle of protocol setup by:
@@ -118,10 +124,7 @@ impl SetupEngine {
             ));
         }
 
-        let steps: Vec<SetupStepEnum> = step_names
-            .iter()
-            .map(|name| create_setup_step(name))
-            .collect();
+        let steps: Vec<SetupStepEnum> = step_names.iter().map(create_setup_step).collect();
 
         Ok(Self {
             steps,
@@ -342,7 +345,7 @@ impl SetupEngine {
 
         let data = step.receive_dispatcher_result(
             result,
-            msg_type.clone(),
+            *msg_type,
             sub_step,
             program_context,
             program_id,
@@ -350,7 +353,7 @@ impl SetupEngine {
 
         self.process_produced_data(
             data,
-            msg_type.clone(),
+            *msg_type,
             my_idx,
             leader,
             participants,

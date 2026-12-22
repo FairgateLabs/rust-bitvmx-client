@@ -142,12 +142,15 @@ impl ClaimGate {
         // if exclusive vout will be added create the output for it
         let exclusive_success_vout = if add_exclusive_success {
             let verify_aggregated =
-                scripts::check_aggregated_signature(&aggregated, SignMode::Aggregate);
-            let exclusive_output =
-                OutputType::taproot(amount_dust, aggregated, &vec![verify_aggregated.clone()])?;
+                scripts::check_aggregated_signature(aggregated, SignMode::Aggregate);
+            let exclusive_output = OutputType::taproot(
+                amount_dust,
+                aggregated,
+                std::slice::from_ref(&verify_aggregated),
+            )?;
 
             let vout_idx = protocol.transaction_by_name(from)?.output.len();
-            protocol.add_transaction_output(&from, &exclusive_output)?;
+            protocol.add_transaction_output(from, &exclusive_output)?;
             Some(vout_idx)
         } else {
             exclusive_success_vout
@@ -157,13 +160,12 @@ impl ClaimGate {
         // This transaction will verify onlye the claimer's signature
         // as the claimer is the one who will be able to spend it
         let claim_start_check = scripts::check_signature(claimer.0, claimer.1);
-        let claim_start =
-            OutputType::taproot(claim_start_value, aggregated, &vec![claim_start_check])?;
+        let claim_start = OutputType::taproot(claim_start_value, aggregated, &[claim_start_check])?;
 
         let vout_idx = protocol.transaction_by_name(from)?.output.len();
         let stx = Self::tx_start(claim_name);
         protocol.add_connection(
-            &format!("{}__{}", from, &stx),
+            &format!("{}__{}", from, stx),
             from,
             claim_start.clone().into(),
             &stx,
@@ -176,13 +178,13 @@ impl ClaimGate {
         // 1. The aggregated signature for the stoppers
         // 2. The timelock script that will be used by the claimer if he succeeds the claim
         let verify_aggregated =
-            scripts::check_aggregated_signature(&aggregated, SignMode::Aggregate);
-        let timeout = scripts::timelock(timelock_blocks, &aggregated, SignMode::Aggregate);
+            scripts::check_aggregated_signature(aggregated, SignMode::Aggregate);
+        let timeout = scripts::timelock(timelock_blocks, aggregated, SignMode::Aggregate);
 
         let start_tx_output = OutputType::taproot(
             start_output_value,
             aggregated,
-            &vec![verify_aggregated.clone(), timeout],
+            &[verify_aggregated.clone(), timeout],
         )?;
         protocol.add_transaction_output(&stx, &start_tx_output)?;
 
@@ -206,7 +208,7 @@ impl ClaimGate {
 
             let stopname = Self::tx_stop(claim_name, i as u8);
             protocol.add_connection(
-                &format!("{}__{}", from, &stopname),
+                &format!("{}__{}", from, stopname),
                 from,
                 claim_stop.into(),
                 &stopname,
@@ -230,13 +232,13 @@ impl ClaimGate {
                 None,
             )?;
 
-            pb.add_speedup_output(protocol, &stopname, amount_dust, &stopper_pub)?;
+            pb.add_speedup_output(protocol, &stopname, amount_dust, stopper_pub)?;
         }
 
         // add the claimer success tx that is able to fullfill the claim is he was not stopped after TL
         let success = Self::tx_success(claim_name);
         protocol.add_connection(
-            &format!("{}_TL_{}", from, &success),
+            &format!("{}_TL_{}", from, success),
             &stx,
             OutputSpec::Last,
             &success,
@@ -247,8 +249,8 @@ impl ClaimGate {
 
         if let Some(exclusive_success_vout) = exclusive_success_vout {
             protocol.add_connection(
-                &format!("{}_EXCLUSIVE_{}", from, &success),
-                &from,
+                &format!("{}_EXCLUSIVE_{}", from, success),
+                from,
                 OutputSpec::Index(exclusive_success_vout),
                 &success,
                 InputSpec::Auto(SighashType::taproot_all(), SpendMode::Script { leaf: 0 }),
@@ -463,7 +465,7 @@ pub fn claim_state_handle<T: ProtocolHandler + WithClaimGateConfig, BC: BitcoinC
         let config = T::Config::load(&protocol_handler.context().id, &program_context.globals)?;
 
         for (protocol_name, protocol_id) in config.get_notify_protocol() {
-            let protocol = protocol_handler.load_protocol_by_name(&protocol_name, *protocol_id)?;
+            let protocol = protocol_handler.load_protocol_by_name(protocol_name, *protocol_id)?;
             info!(
                 "Notifying protocol {} about tx {}:{:?} seen on-chain",
                 protocol_name, tx_id, vout

@@ -233,7 +233,7 @@ pub fn unify_witnesses<BC: BitcoinCoordinatorApi>(
     idx: usize,
 ) -> Result<(), BitVMXError> {
     let (input_txs, input_txs_sizes, input_txs_offsets, _) =
-        get_txs_configuration(&id, program_context)?;
+        get_txs_configuration(id, program_context)?;
     let owner = &input_txs[idx];
     let offset = input_txs_offsets[idx];
     let size = input_txs_sizes[idx];
@@ -267,7 +267,7 @@ pub fn unify_inputs<BC: BitcoinCoordinatorApi>(
     id: &Uuid,
     program_context: &ProgramContext<BC>,
 ) -> Result<Vec<u8>, BitVMXError> {
-    let (input_txs, input_txs_sizes, _, _) = get_txs_configuration(&id, program_context)?;
+    let (input_txs, input_txs_sizes, _, _) = get_txs_configuration(id, program_context)?;
 
     let mut full_input = vec![];
     // We walk tx space, but keep a separate entry counter.
@@ -307,7 +307,7 @@ pub fn unify_inputs<BC: BitcoinCoordinatorApi>(
                 //copy the witness to the current program so the when needed it can be used to sign txs
                 program_context
                     .witness
-                    .copy_witness(&previous_protocol, &id, &key)?;
+                    .copy_witness(&previous_protocol, id, &key)?;
                 full_input.extend_from_slice(&signature.message_bytes());
             }
             info!(

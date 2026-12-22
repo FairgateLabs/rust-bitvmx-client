@@ -217,7 +217,7 @@ impl ProtocolHandler for UserTakeProtocol {
             "UserTakeProtocol setup complete for program {}", self.ctx.id
         );
 
-        self.send_pegout_accepted(&program_context)?;
+        self.send_pegout_accepted(program_context)?;
 
         Ok(())
     }
@@ -255,11 +255,11 @@ impl UserTakeProtocol {
         committee_id: &Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(committee_id, &indexed_name(ACCEPT_PEGIN_TX, slot_index))?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     pub fn user_take_tx(&self) -> Result<Transaction, BitVMXError> {
@@ -284,11 +284,11 @@ impl UserTakeProtocol {
         committee_id: &Uuid,
         slot_index: usize,
     ) -> Result<PartialUtxo, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(committee_id, &indexed_name(CANCEL_TAKE0_TX, slot_index))?
             .unwrap()
-            .utxo()?)
+            .utxo()
     }
 
     pub fn send_pegout_accepted<BC: BitcoinCoordinatorApi>(

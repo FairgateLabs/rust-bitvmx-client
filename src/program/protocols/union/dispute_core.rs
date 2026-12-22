@@ -375,11 +375,11 @@ impl ProtocolHandler for DisputeCoreProtocol {
         Ok(vec![
             (
                 TAKE_AGGREGATED_KEY.to_string(),
-                committee.take_aggregated_key.clone(),
+                committee.take_aggregated_key,
             ),
             (
                 DISPUTE_AGGREGATED_KEY.to_string(),
-                committee.dispute_aggregated_key.clone(),
+                committee.dispute_aggregated_key,
             ),
         ])
     }
@@ -395,10 +395,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
 
         let speedup_key = context.key_manager.next_keypair(BitcoinKeyType::P2tr)?;
 
-        keys.push((
-            SPEEDUP_KEY.to_string(),
-            PublicKeyType::Public(speedup_key.clone()),
-        ));
+        keys.push((SPEEDUP_KEY.to_string(), PublicKeyType::Public(speedup_key)));
 
         context.globals.set_var(
             &self.ctx.id,
@@ -407,16 +404,16 @@ impl ProtocolHandler for DisputeCoreProtocol {
         )?;
 
         let dispute_pair_keys =
-            self.get_dispute_pair_keys(&context, data.committee_id, &committee.members)?;
+            self.get_dispute_pair_keys(context, data.committee_id, &committee.members)?;
 
         keys.extend(dispute_pair_keys);
 
         if self.is_prover(context)? {
             let slot_id_keys =
-                self.load_or_create_slot_id_keys(&context, &data.committee_id, &committee)?;
+                self.load_or_create_slot_id_keys(context, &data.committee_id, &committee)?;
 
             let pegout_id_keys =
-                self.load_or_create_pegout_id_keys(&context, &data.committee_id, &committee)?;
+                self.load_or_create_pegout_id_keys(context, &data.committee_id, &committee)?;
 
             for slot_index in 0..packet_size as usize {
                 keys.push((
@@ -550,7 +547,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
             self.create_op_initial_deposit(&mut protocol, &committee, &dispute_core_data)?;
 
             reimbursement_outputs =
-                self.create_reimbursement_output(&dispute_core_data, &keys, &committee, &settings)?;
+                self.create_reimbursement_output(&dispute_core_data, &keys, &committee, settings)?;
 
             for i in 0..committee.packet_size as usize {
                 self.create_dispute_core(
@@ -562,7 +559,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
                     reimbursement_outputs[i].clone(),
                     context,
                     &reveal_output,
-                    &settings,
+                    settings,
                 )?;
 
                 self.create_two_dispute_penalization(&mut protocol, i, &committee)?;
@@ -571,7 +568,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
 
         // Add speedup output
         protocol.add_transaction_output(
-            &PROTOCOL_FUNDING_TX,
+            PROTOCOL_FUNDING_TX,
             &OutputType::segwit_key(
                 SPEEDUP_VALUE,
                 keys[dispute_core_data.member_index].get_public(SPEEDUP_KEY)?,
@@ -581,7 +578,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
         // protocol_funding_tx relies on this position to build the speedup UTXO
         let speedup_vout = protocol_funding_speedup_vout(&member.role);
         let funding_outputs = protocol
-            .transaction_by_name(&PROTOCOL_FUNDING_TX)?
+            .transaction_by_name(PROTOCOL_FUNDING_TX)?
             .output
             .len();
         if funding_outputs != speedup_vout + 1 {
@@ -903,14 +900,14 @@ impl DisputeCoreProtocol {
 
         // Connect the PROTOCOL_FUNDING_TX transaction to the operator funding transaction.
         // Create the funding transaction reference
-        create_transaction_reference(protocol, &FUNDING_TX, &mut [funding_utxo.clone()].to_vec())?;
+        create_transaction_reference(protocol, FUNDING_TX, &mut [funding_utxo.clone()].to_vec())?;
 
         // The operator_utxo must be of type P2WPKH
         protocol.add_connection(
             "funds",
-            &FUNDING_TX,
+            FUNDING_TX,
             (funding_utxo.1 as usize).into(),
-            &PROTOCOL_FUNDING_TX,
+            PROTOCOL_FUNDING_TX,
             InputSpec::Auto(SighashType::ecdsa_all(), SpendMode::None),
             None,
             Some(funding_utxo.0),
@@ -925,13 +922,13 @@ impl DisputeCoreProtocol {
         // Connect the initial deposit transaction to the PROTOCOL_FUNDING_TX transaction.
         protocol.add_connection(
             "initial_deposit",
-            &PROTOCOL_FUNDING_TX,
+            PROTOCOL_FUNDING_TX,
             OutputSpec::Auto(OutputType::taproot(
                 AmountType::Auto,
                 take_aggregated_key,
                 &[owner_leaf],
             )?),
-            &WT_START_ENABLER_TX,
+            WT_START_ENABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
                 SpendMode::Script {
@@ -945,9 +942,9 @@ impl DisputeCoreProtocol {
         // Connect the self-disabler (recover funds) transaction.
         protocol.add_connection(
             "self_disabler",
-            &PROTOCOL_FUNDING_TX,
+            PROTOCOL_FUNDING_TX,
             OutputSpec::Index(PROTOCOL_FUNDING_WT_START_ENABLER_VOUT),
-            &WT_SELF_DISABLER_TX,
+            WT_SELF_DISABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
                 SpendMode::Script {
@@ -959,11 +956,11 @@ impl DisputeCoreProtocol {
         )?;
 
         protocol.add_transaction_output(
-            &WT_SELF_DISABLER_TX,
+            WT_SELF_DISABLER_TX,
             &OutputType::segwit_key(AmountType::Recover, watchtower_dispute_key)?,
         )?;
 
-        return Ok(());
+        Ok(())
     }
 
     fn is_challengeable_operator(
@@ -1007,7 +1004,7 @@ impl DisputeCoreProtocol {
             if !self.is_challengeable_operator(data, committee, op_index) {
                 protocol.add_transaction_output(
                     WT_START_ENABLER_TX,
-                    &OutputType::taproot(AmountType::Auto, wt_dispute_key, &vec![])?,
+                    &OutputType::taproot(AmountType::Auto, wt_dispute_key, &[])?,
                 )?;
 
                 init_challenge_cosign_outputs.push(None);
@@ -1045,9 +1042,9 @@ impl DisputeCoreProtocol {
                     self.get_sign_mode(data.member_index),
                     slot as u32,
                     op_index,
-                    &op_slot_id_key,
+                    op_slot_id_key,
                     op_pegout_id_key,
-                    &wt_cosign_slot_key,
+                    wt_cosign_slot_key,
                     &wt_cosign_pegout_id_keys,
                 )?;
 
@@ -1099,7 +1096,7 @@ impl DisputeCoreProtocol {
             let op_no_cosign_timelock_script = scripts::op_no_cosign_timelock_script(
                 settings.op_no_cosign_timelock,
                 &committee.dispute_aggregated_key,
-                &wt_dispute_key,
+                wt_dispute_key,
             );
 
             // The internal key is the dispute aggregated key and its key path is intentionally
@@ -1108,7 +1105,7 @@ impl DisputeCoreProtocol {
             let init_challenge_output = OutputType::taproot(
                 AmountType::Auto,
                 &committee.dispute_aggregated_key,
-                &vec![
+                &[
                     cosign_script,
                     op_no_cosign_timelock_script,
                     verify_dispute_aggregated.clone(),
@@ -1140,7 +1137,7 @@ impl DisputeCoreProtocol {
             let op_cosign_output = OutputType::taproot(
                 challenge_cost,
                 wt_dispute_key,
-                &vec![wt_not_challenge_timelock_script, verify_wt_signature],
+                &[wt_not_challenge_timelock_script, verify_wt_signature],
             )?;
 
             op_cosign_outputs.push(Some(op_cosign_output.clone()));
@@ -1191,7 +1188,7 @@ impl DisputeCoreProtocol {
 
             protocol.add_transaction_output(
                 &init_challenge_name,
-                &OutputType::segwit_key(SPEEDUP_VALUE, &wt_speedup_key)?,
+                &OutputType::segwit_key(SPEEDUP_VALUE, wt_speedup_key)?,
             )?;
         }
 
@@ -1203,11 +1200,7 @@ impl DisputeCoreProtocol {
             if !self.is_challengeable_operator(data, committee, op_index) {
                 protocol.add_transaction_output(
                     WT_START_ENABLER_TX,
-                    &OutputType::taproot(
-                        AmountType::Auto,
-                        &committee.dispute_aggregated_key,
-                        &vec![],
-                    )?,
+                    &OutputType::taproot(AmountType::Auto, &committee.dispute_aggregated_key, &[])?,
                 )?;
 
                 claim_init_outputs.push(None);
@@ -1234,16 +1227,16 @@ impl DisputeCoreProtocol {
         let wt_disabler_directory_fee = estimate_fee(2, op_count as usize * 2 + 1, 1);
 
         let disabler_directory_funds_output = OutputType::taproot(
-            SPEEDUP_VALUE * op_count * 2 as u64 + wt_disabler_directory_fee,
+            SPEEDUP_VALUE * op_count * 2_u64 + wt_disabler_directory_fee,
             &committee.dispute_aggregated_key,
             &[],
         )?;
-        protocol.add_transaction_output(&WT_START_ENABLER_TX, &disabler_directory_funds_output)?;
+        protocol.add_transaction_output(WT_START_ENABLER_TX, &disabler_directory_funds_output)?;
 
         // Add speedup output
         protocol.add_transaction_output(
-            &WT_START_ENABLER_TX,
-            &OutputType::segwit_key(SPEEDUP_VALUE, &wt_speedup_key)?,
+            WT_START_ENABLER_TX,
+            &OutputType::segwit_key(SPEEDUP_VALUE, wt_speedup_key)?,
         )?;
 
         Ok((
@@ -1305,8 +1298,7 @@ impl DisputeCoreProtocol {
         protocol.add_connection(
             "claim_init",
             WT_START_ENABLER_TX,
-            OutputType::taproot(AmountType::Auto, &committee.dispute_aggregated_key, &vec![])?
-                .into(),
+            OutputType::taproot(AmountType::Auto, &committee.dispute_aggregated_key, &[])?.into(),
             &claim_init_name,
             InputSpec::Auto(
                 SighashType::taproot_all(),
@@ -1463,13 +1455,13 @@ impl DisputeCoreProtocol {
         // Connect the initial deposit transaction to the PROTOCOL_FUNDING_TX transaction.
         protocol.add_connection(
             "initial_deposit",
-            &PROTOCOL_FUNDING_TX,
+            PROTOCOL_FUNDING_TX,
             OutputSpec::Auto(OutputType::taproot(
                 AmountType::Auto,
                 take_aggregated_key,
                 &[owner_leaf],
             )?),
-            &OP_INITIAL_DEPOSIT_TX,
+            OP_INITIAL_DEPOSIT_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
                 SpendMode::Script {
@@ -1483,9 +1475,9 @@ impl DisputeCoreProtocol {
         // Connect the self-disabler (recover funds) transaction.
         protocol.add_connection(
             "self_disabler",
-            &PROTOCOL_FUNDING_TX,
+            PROTOCOL_FUNDING_TX,
             OutputSpec::Index(PROTOCOL_FUNDING_OP_INITIAL_DEPOSIT_VOUT),
-            &OP_SELF_DISABLER_TX,
+            OP_SELF_DISABLER_TX,
             InputSpec::Auto(
                 SighashType::taproot_all(),
                 SpendMode::Script {
@@ -1497,7 +1489,7 @@ impl DisputeCoreProtocol {
         )?;
 
         protocol.add_transaction_output(
-            &OP_SELF_DISABLER_TX,
+            OP_SELF_DISABLER_TX,
             &OutputType::segwit_key(AmountType::Recover, operator_dispute_key)?,
         )?;
 
@@ -1618,7 +1610,7 @@ impl DisputeCoreProtocol {
         // leaf and the recovery leaf (owner only, RECOVER_DISPUTE_FUNDS_TX).
         protocol.add_connection(
             "start_dispute_core",
-            &OP_INITIAL_DEPOSIT_TX,
+            OP_INITIAL_DEPOSIT_TX,
             get_initial_deposit_output_type(
                 AmountType::Auto,
                 dispute_aggregated_key,
@@ -1644,7 +1636,7 @@ impl DisputeCoreProtocol {
         let recover_name = indexed_name(RECOVER_DISPUTE_FUNDS_TX, dispute_core_index);
         protocol.add_connection(
             "recover_dispute_funds",
-            &OP_INITIAL_DEPOSIT_TX,
+            OP_INITIAL_DEPOSIT_TX,
             OutputSpec::Index(dispute_core_index),
             &recover_name,
             InputSpec::Auto(
@@ -1674,7 +1666,7 @@ impl DisputeCoreProtocol {
         let key_name = &indexed_name(SLOT_ID_KEY, dispute_core_index);
         let slot_id_key = operator_keys.get_winternitz(key_name)?;
         let reveal_script = protocol_builder::scripts::verify_winternitz_signatures_aux(
-            &operator_dispute_key,
+            operator_dispute_key,
             &vec![(key_name, slot_id_key)],
             self.get_sign_mode(dispute_core_data.member_index),
             false,
@@ -1803,7 +1795,7 @@ impl DisputeCoreProtocol {
                     + SPEEDUP_VALUE
                     + directory_fee;
             protocol.add_transaction_output(
-                &OP_INITIAL_DEPOSIT_TX,
+                OP_INITIAL_DEPOSIT_TX,
                 &OutputType::taproot(
                     disabler_directory_amount,
                     &committee.dispute_aggregated_key,
@@ -1812,7 +1804,7 @@ impl DisputeCoreProtocol {
             )?;
 
             protocol.add_transaction_output(
-                &OP_INITIAL_DEPOSIT_TX,
+                OP_INITIAL_DEPOSIT_TX,
                 &OutputType::segwit_key(AmountType::Auto, operator_speedup_key)?,
             )?;
         }
@@ -1854,7 +1846,7 @@ impl DisputeCoreProtocol {
     ) -> Result<(), BitVMXError> {
         // Add a change output to the PROTOCOL_FUNDING_TX transaction
         let funding_amount = dispute_core_data.funding_utxo.2.unwrap();
-        let tx = protocol.transaction_by_name(&PROTOCOL_FUNDING_TX)?;
+        let tx = protocol.transaction_by_name(PROTOCOL_FUNDING_TX)?;
         let fees = estimate_fee(1, tx.output.len() + 1, 1);
         let mut total_cost = 0;
 
@@ -1871,10 +1863,10 @@ impl DisputeCoreProtocol {
             );
             protocol
                 .add_transaction_output(
-                    &PROTOCOL_FUNDING_TX,
+                    PROTOCOL_FUNDING_TX,
                     &OutputType::segwit_key(change, member_change_key)?,
                 )
-                .map_err(|e| BitVMXError::ProtocolBuilderError(e))?;
+                .map_err(BitVMXError::ProtocolBuilderError)?;
         }
 
         Ok(())
@@ -1896,7 +1888,7 @@ impl DisputeCoreProtocol {
             }],
         )?;
 
-        let tx = protocol.transaction_to_send(&tx_name, &args)?;
+        let tx = protocol.transaction_to_send(tx_name, &args)?;
 
         // The speedup output position depends on the owner's role, and the change output after
         // it is optional.
@@ -1950,7 +1942,7 @@ impl DisputeCoreProtocol {
             }],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {} tx", name);
 
         let txid = tx.compute_txid();
@@ -1985,7 +1977,7 @@ impl DisputeCoreProtocol {
             }],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {} tx", name);
 
         // Speedup data
@@ -2087,7 +2079,7 @@ impl DisputeCoreProtocol {
         input_args.push_taproot_signature(wt_dispute_key_signature)?;
         input_args.push_slice(scriptint_vec(slot_index as i64).as_slice());
 
-        let tx = protocol.transaction_to_send(&name, &[input_args])?;
+        let tx = protocol.transaction_to_send(name, &[input_args])?;
         info!(id = self.ctx.my_idx, "Signed {} tx", name);
 
         // Speedup data
@@ -2118,7 +2110,7 @@ impl DisputeCoreProtocol {
             &vec![InputSigningInfo::KeySpend { input_index: 0 }],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         let (wt_index, op_index) = extract_double_index(name)?;
@@ -2199,7 +2191,7 @@ impl DisputeCoreProtocol {
         pid: &Uuid,
         var_name: &str,
     ) -> Result<u32, BitVMXError> {
-        Ok(context.globals.get_var(pid, var_name)?.unwrap().number()?)
+        context.globals.get_var(pid, var_name)?.unwrap().number()
     }
 
     fn set_number<BC: BitcoinCoordinatorApi>(
@@ -2258,11 +2250,11 @@ impl DisputeCoreProtocol {
         &self,
         context: &ProgramContext<BC>,
     ) -> Result<PublicKey, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(&self.ctx.id, SPEEDUP_KEY)?
             .unwrap()
-            .pubkey()?)
+            .pubkey()
     }
 
     // fn my_dispute_key<BC: BitcoinCoordinatorApi>(&self, context: &ProgramContext<BC>) -> Result<PublicKey, BitVMXError> {
@@ -2480,15 +2472,8 @@ impl DisputeCoreProtocol {
                     drp_op_index,
                 )?;
             }
-        } else if role == ParticipantRole::Verifier {
-            if my_idx == wt_index {
-                self.dispatch_claim_gate(
-                    context,
-                    ClaimGateAction::Start,
-                    WT_CLAIM_GATE,
-                    drp_op_index,
-                )?;
-            }
+        } else if role == ParticipantRole::Verifier && my_idx == wt_index {
+            self.dispatch_claim_gate(context, ClaimGateAction::Start, WT_CLAIM_GATE, drp_op_index)?;
         }
 
         Ok(())
@@ -2589,7 +2574,7 @@ impl DisputeCoreProtocol {
         let mut protocol = self.load_protocol()?;
         let args = collect_input_signatures(&mut protocol, name, signing_infos)?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         let speedup_utxo: Option<SpeedupData> = if with_speedup {
@@ -2726,11 +2711,11 @@ impl DisputeCoreProtocol {
         protocol_id: &Uuid,
         op_index: usize,
     ) -> Result<bool, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(protocol_id, &Self::claim_init_mined_key(op_index))?
-            .unwrap_or_else(|| VariableTypes::Bool(false))
-            .bool()?)
+            .unwrap_or(VariableTypes::Bool(false))
+            .bool()
     }
 
     fn is_wt_start_enabler_dispatched<BC: BitcoinCoordinatorApi>(
@@ -2738,11 +2723,11 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
         wt_dispute_core_id: &Uuid,
     ) -> Result<bool, BitVMXError> {
-        Ok(context
+        context
             .globals
             .get_var(wt_dispute_core_id, WT_START_ENABLER_DISPATCHED)?
-            .unwrap_or_else(|| VariableTypes::Bool(false))
-            .bool()?)
+            .unwrap_or(VariableTypes::Bool(false))
+            .bool()
     }
 
     /// Dispatches this watchtower's WT_START_ENABLER_TX the first time one of its outputs is
@@ -2871,7 +2856,7 @@ impl DisputeCoreProtocol {
             ],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         // The operator dispatches this transaction, so it keeps the speedup output.
@@ -3073,11 +3058,9 @@ impl DisputeCoreProtocol {
                     },
                 )?;
 
-                return Ok(true);
+                Ok(true)
             }
-            None => {
-                return Ok(false);
-            }
+            None => Ok(false),
         }
     }
 
@@ -3115,7 +3098,7 @@ impl DisputeCoreProtocol {
         )?;
         args.insert(0, timelock_input);
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         Ok((tx, None))
@@ -3197,8 +3180,7 @@ impl DisputeCoreProtocol {
         )?;
 
         // Create input arguments
-        let mut input_args =
-            InputArgs::new_taproot_script_args(WT_INIT_CHALLENGE_TX_COSIGN_LEAF as usize);
+        let mut input_args = InputArgs::new_taproot_script_args(WT_INIT_CHALLENGE_TX_COSIGN_LEAF);
 
         for word in (0..PEGOUT_ID_KEY_WORDS).rev() {
             let wt_key_name = double_indexed_name(WT_COSIGN_PEGOUT_ID_KEY, op_index, word);
@@ -3235,7 +3217,7 @@ impl DisputeCoreProtocol {
         input_args.push_taproot_signature(op_dispute_key_signature)?;
         input_args.push_taproot_signature(aggregated_signature)?;
 
-        let tx = protocol.transaction_to_send(&name, &[input_args])?;
+        let tx = protocol.transaction_to_send(name, &[input_args])?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         // The operator dispatches this transaction, so it keeps the speedup output.
@@ -3251,7 +3233,7 @@ impl DisputeCoreProtocol {
         tx_name: &str,
         tx_status: &TransactionStatus,
     ) -> Result<(), BitVMXError> {
-        let slot_index = extract_index(&tx_name, REVEAL_INPUT_TX)?;
+        let slot_index = extract_index(tx_name, REVEAL_INPUT_TX)?;
         info!(
             id = self.ctx.my_idx,
             "Handling reveal input tx for slot {}", slot_index
@@ -3617,7 +3599,7 @@ impl DisputeCoreProtocol {
             }],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         // Speedup data
@@ -3650,7 +3632,7 @@ impl DisputeCoreProtocol {
             }],
         )?;
 
-        let tx = protocol.transaction_to_send(&name, &args)?;
+        let tx = protocol.transaction_to_send(name, &args)?;
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         Ok((tx, None))
@@ -3668,7 +3650,7 @@ impl DisputeCoreProtocol {
                 "No reveal in progress, setting slot index: {} as in progress", slot_index
             );
             self.set_reveal_in_progress(context, slot_index)?;
-            return Ok(false);
+            Ok(false)
         } else {
             info!(
                 id = self.ctx.my_idx,
@@ -3692,7 +3674,7 @@ impl DisputeCoreProtocol {
                 .globals
                 .unset_var(&self.ctx.id, REVEAL_IN_PROGRESS)?;
 
-            return Ok(true);
+            Ok(true)
         }
     }
 
@@ -3906,11 +3888,9 @@ impl DisputeCoreProtocol {
                     },
                 )?;
 
-                return Ok(true);
+                Ok(true)
             }
-            None => {
-                return Ok(false);
-            }
+            None => Ok(false),
         }
     }
 
@@ -4140,7 +4120,7 @@ impl DisputeCoreProtocol {
             let reimbursement_output_index = 0;
             let reimbursement_output_value =
                 reimbursement_kickoff_tx.output[reimbursement_output_index].value;
-            reimbursement_outputs[i].set_value(reimbursement_output_value.clone());
+            reimbursement_outputs[i].set_value(reimbursement_output_value);
 
             let operator_take_utxo = (
                 reimbursement_kickoff_tx.compute_txid(),
@@ -4243,7 +4223,7 @@ impl DisputeCoreProtocol {
         info!("Saving op disabler utxo: {:?}", op_disabler_directory_utxo);
         context.globals.set_var(
             &self.ctx.id,
-            &OP_DISABLER_DIRECTORY_UTXO,
+            OP_DISABLER_DIRECTORY_UTXO,
             VariableTypes::Utxo(op_disabler_directory_utxo),
         )?;
 
@@ -4283,7 +4263,7 @@ impl DisputeCoreProtocol {
 
         context.globals.set_var(
             &self.ctx.id,
-            &WT_DISABLER_DIRECTORY_UTXO,
+            WT_DISABLER_DIRECTORY_UTXO,
             VariableTypes::Utxo(disabler_directory_utxo),
         )?;
 
@@ -4399,19 +4379,19 @@ impl DisputeCoreProtocol {
 
         context.globals.set_var(
             &self.ctx.id,
-            &WT_INIT_CHALLENGE_UTXOS,
+            WT_INIT_CHALLENGE_UTXOS,
             VariableTypes::String(serde_json::to_string(&init_challenge_utxos)?),
         )?;
 
         context.globals.set_var(
             &self.ctx.id,
-            &CLAIM_INIT_UTXOS,
+            CLAIM_INIT_UTXOS,
             VariableTypes::String(serde_json::to_string(&claim_init_utxos)?),
         )?;
 
         context.globals.set_var(
             &self.ctx.id,
-            &OP_COSIGN_UTXOS,
+            OP_COSIGN_UTXOS,
             VariableTypes::String(serde_json::to_string(&op_cosign_utxos)?),
         )?;
 
@@ -4458,7 +4438,7 @@ impl DisputeCoreProtocol {
         committee: &Committee,
     ) -> Result<Vec<PublicKeyType>, BitVMXError> {
         let mut slot_id_keys: Vec<PublicKeyType> =
-            match context.globals.get_var(&committee_id, SLOT_ID_KEYS)? {
+            match context.globals.get_var(committee_id, SLOT_ID_KEYS)? {
                 Some(var) => serde_json::from_str(&var.string()?)?,
                 None => Vec::new(),
             };
@@ -4497,7 +4477,7 @@ impl DisputeCoreProtocol {
         committee: &Committee,
     ) -> Result<Vec<PublicKeyType>, BitVMXError> {
         let mut pegout_id_keys: Vec<PublicKeyType> =
-            match context.globals.get_var(&committee_id, PEGOUT_ID_KEYS)? {
+            match context.globals.get_var(committee_id, PEGOUT_ID_KEYS)? {
                 Some(var) => serde_json::from_str(&var.string()?)?,
                 None => Vec::new(),
             };
@@ -4779,9 +4759,7 @@ impl DisputeCoreProtocol {
             )));
         }
 
-        Ok(self.committee(context)?.members[member_index]
-            .dispute_key
-            .clone())
+        Ok(self.committee(context)?.members[member_index].dispute_key)
     }
 
     // Dispute key of the owner of this dispute core, who must be the dispatching member

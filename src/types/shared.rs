@@ -375,13 +375,13 @@ impl OutgoingBitVMXApiMessages {
 
     pub fn comm_info(&self) -> Option<(Uuid, CommsAddress)> {
         match self {
-            OutgoingBitVMXApiMessages::CommInfo(uuid, info) => Some((uuid.clone(), info.clone())),
+            OutgoingBitVMXApiMessages::CommInfo(uuid, info) => Some((*uuid, info.clone())),
             _ => None,
         }
     }
     pub fn aggregated_pub_key(&self) -> Option<PublicKey> {
         match self {
-            OutgoingBitVMXApiMessages::AggregatedPubkey(_, pub_key) => Some(pub_key.clone()),
+            OutgoingBitVMXApiMessages::AggregatedPubkey(_, pub_key) => Some(*pub_key),
             _ => None,
         }
     }
@@ -389,7 +389,7 @@ impl OutgoingBitVMXApiMessages {
     pub fn transaction(&self) -> Option<(Uuid, TransactionStatus, Option<String>)> {
         match self {
             OutgoingBitVMXApiMessages::Transaction(uuid, status, tx) => {
-                Some((uuid.clone(), status.clone(), tx.clone()))
+                Some((*uuid, status.clone(), tx.clone()))
             }
             _ => None,
         }
@@ -398,7 +398,7 @@ impl OutgoingBitVMXApiMessages {
     pub fn key_pair(&self) -> Option<(Uuid, PrivateKey, PublicKey)> {
         match self {
             OutgoingBitVMXApiMessages::KeyPair(uuid, priv_key, pub_key) => {
-                Some((uuid.clone(), priv_key.clone(), pub_key.clone()))
+                Some((*uuid, *priv_key, *pub_key))
             }
             _ => None,
         }
@@ -406,9 +406,7 @@ impl OutgoingBitVMXApiMessages {
 
     pub fn public_key(&self) -> Option<(Uuid, PublicKey)> {
         match self {
-            OutgoingBitVMXApiMessages::PubKey(uuid, pub_key) => {
-                Some((uuid.clone(), pub_key.clone()))
-            }
+            OutgoingBitVMXApiMessages::PubKey(uuid, pub_key) => Some((*uuid, *pub_key)),
             _ => None,
         }
     }
@@ -434,7 +432,7 @@ impl OutgoingBitVMXApiMessages {
     pub fn witness(&self) -> Option<(Uuid, String, WitnessTypes)> {
         match self {
             OutgoingBitVMXApiMessages::Witness(uuid, name, witness) => {
-                Some((uuid.clone(), name.clone(), witness.clone()))
+                Some((*uuid, name.clone(), witness.clone()))
             }
             _ => None,
         }
@@ -443,7 +441,7 @@ impl OutgoingBitVMXApiMessages {
     pub fn variable(&self) -> Option<(Uuid, String, VariableTypes)> {
         match self {
             OutgoingBitVMXApiMessages::Variable(uuid, name, var_type) => {
-                Some((uuid.clone(), name.clone(), var_type.clone()))
+                Some((*uuid, name.clone(), var_type.clone()))
             }
             _ => None,
         }
@@ -452,7 +450,7 @@ impl OutgoingBitVMXApiMessages {
     pub fn encrypted(&self) -> Option<(Uuid, Vec<u8>)> {
         match self {
             OutgoingBitVMXApiMessages::Encrypted(uuid, encrypted) => {
-                Some((uuid.clone(), encrypted.clone()))
+                Some((*uuid, encrypted.clone()))
             }
             _ => None,
         }
@@ -461,7 +459,7 @@ impl OutgoingBitVMXApiMessages {
     pub fn decrypted(&self) -> Option<(Uuid, Vec<u8>)> {
         match self {
             OutgoingBitVMXApiMessages::Decrypted(uuid, decrypted) => {
-                Some((uuid.clone(), decrypted.clone()))
+                Some((*uuid, decrypted.clone()))
             }
             _ => None,
         }

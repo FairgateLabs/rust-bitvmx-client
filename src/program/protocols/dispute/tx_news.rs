@@ -243,7 +243,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
                         unify_witnesses(&drp.ctx.id, program_context, idx as usize)?;
 
                         if drp.role() == ParticipantRole::Prover {
-                            if idx != last_tx_id as u32 {
+                            if idx != last_tx_id {
                                 // This branch only fires for a verifier input tx (a tx that is not ours as prover), so the next tx is its cosign.
                                 let offset = input_txs_offsets[idx as usize];
                                 let committed = program_context
@@ -363,7 +363,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
                             .parse::<u32>()?;
 
                         handle_nary_verifier(
-                            &name,
+                            name,
                             drp,
                             program_context,
                             &fail_force_config,
@@ -377,7 +377,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
 
                     name if name.starts_with("NARY_PROVER") => {
                         handle_nary_prover(
-                            &name,
+                            name,
                             drp,
                             program_context,
                             leaf,
@@ -554,7 +554,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
                             .ok_or_else(|| BitVMXError::InvalidStringOperation(name.to_string()))?
                             .parse::<u32>()?;
                         handle_nary_verifier(
-                            &name,
+                            name,
                             drp,
                             program_context,
                             &fail_force_config,
@@ -568,7 +568,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
 
                     name if name.starts_with("NARY2_PROVER") => {
                         handle_nary_prover(
-                            &name,
+                            name,
                             drp,
                             program_context,
                             leaf,
@@ -644,8 +644,7 @@ pub fn handle_tx_news<BC: BitcoinCoordinatorApi>(
             }
 
             if CHALLENGE_READ == name && ParticipantRole::Verifier == drp.role() {
-                let tx =
-                    drp.get_signed(program_context, &VERIFIER_FINAL, vec![(1, true).into()])?;
+                let tx = drp.get_signed(program_context, VERIFIER_FINAL, vec![(1, true).into()])?;
                 let speedup_data = drp.get_speedup_data_from_tx(&tx, program_context, None)?;
                 let height = Some(current_height + 2 * timelock_blocks as u32);
                 drp.dispatch(program_context, tx, Some(speedup_data), height)?;
@@ -740,11 +739,9 @@ fn handle_nary_common<BC: BitcoinCoordinatorApi>(
     };
 
     //TODO: make this value return from execution
-    program_context.globals.set_var(
-        &drp.ctx.id,
-        current_round,
-        VariableTypes::Number(round as u32),
-    )?;
+    program_context
+        .globals
+        .set_var(&drp.ctx.id, current_round, VariableTypes::Number(round))?;
 
     Ok(fail_config)
 }

@@ -77,10 +77,10 @@ impl TransferConfig {
             .get_var(&id, OPERATORS_AGGREGATED_PUB)?
             .unwrap()
             .pubkey()?;
-        let operator_count = globals.get_var(&id, OPERATOR_COUNT)?.unwrap().number()? as u32;
+        let operator_count = globals.get_var(&id, OPERATOR_COUNT)?.unwrap().number()?;
         let locked_asset_utxo = globals.get_var(&id, LOCKED_ASSET_UTXO)?.unwrap().utxo()?;
 
-        let too_groups = 2_u32.pow(operator_count as u32) - 1;
+        let too_groups = 2_u32.pow(operator_count) - 1;
         let groups_pub_keys: Vec<PublicKey> = (1..=too_groups)
             .map(|gid| globals.get_var(&id, &pub_too_group(gid))?.unwrap().pubkey())
             .collect::<Result<Vec<_>, _>>()?;
@@ -95,7 +95,7 @@ impl TransferConfig {
 
         let slot_id = globals
             .get_var(&id, "slot_program_id")?
-            .and_then(|v| Some(v.uuid().unwrap()));
+            .map(|v| v.uuid().unwrap());
 
         Ok(Self {
             id,
@@ -116,8 +116,8 @@ impl TransferConfig {
         leader: u16,
     ) -> Result<Vec<String>, BitVMXError> {
         let mut config_vec = vec![
-            VariableTypes::PubKey(self.unspendable.clone()).set_msg(self.id, UNSPENDABLE)?,
-            VariableTypes::PubKey(self.aggregated_pub.clone())
+            VariableTypes::PubKey(self.unspendable).set_msg(self.id, UNSPENDABLE)?,
+            VariableTypes::PubKey(self.aggregated_pub)
                 .set_msg(self.id, OPERATORS_AGGREGATED_PUB)?,
             VariableTypes::Number(self.operator_count).set_msg(self.id, OPERATOR_COUNT)?,
             VariableTypes::Utxo(self.locked_asset_utxo.clone())
@@ -126,7 +126,7 @@ impl TransferConfig {
 
         for gid in 1..=self.too_groups {
             config_vec.push(
-                VariableTypes::PubKey(self.groups_pub_keys[gid as usize - 1].clone())
+                VariableTypes::PubKey(self.groups_pub_keys[gid as usize - 1])
                     .set_msg(self.id, &pub_too_group(gid))?,
             );
         }

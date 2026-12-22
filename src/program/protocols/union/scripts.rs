@@ -29,7 +29,7 @@ pub fn verify_winternitz(
     winternitz_pubkey: &WinternitzPublicKey,
 ) -> Result<ProtocolScript, ScriptError> {
     let script = script!(
-        { XOnlyPublicKey::from(pubkey.clone()).serialize().to_vec() }
+        { XOnlyPublicKey::from(*pubkey).serialize().to_vec() }
         OP_CHECKSIGVERIFY
 
         { ots_checksig(winternitz_pubkey, false)? }
@@ -37,7 +37,7 @@ pub fn verify_winternitz(
     )
     .compile();
 
-    let mut protocol_script = ProtocolScript::new(script, &pubkey, sign_mode);
+    let mut protocol_script = ProtocolScript::new(script, pubkey, sign_mode);
 
     protocol_script.add_key(
         winternitz_name,
@@ -47,7 +47,7 @@ pub fn verify_winternitz(
     )?;
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(&winternitz_pubkey));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(winternitz_pubkey));
 
     Ok(protocol_script)
 }
@@ -231,7 +231,7 @@ pub fn operator_pegout_id(
     secret_key: &WinternitzPublicKey,
 ) -> Result<ProtocolScript, ScriptError> {
     let script = script!(
-        { XOnlyPublicKey::from(public_key.clone()).serialize().to_vec() }
+        { XOnlyPublicKey::from(*public_key).serialize().to_vec() }
         OP_CHECKSIGVERIFY
 
         { ots_checksig(pegout_id_key, false)? }
@@ -240,7 +240,7 @@ pub fn operator_pegout_id(
     )
     .compile();
 
-    let mut protocol_script = ProtocolScript::new(script, &public_key, SignMode::Aggregate);
+    let mut protocol_script = ProtocolScript::new(script, public_key, SignMode::Aggregate);
     protocol_script.add_key(
         "pegout_id",
         pegout_id_key.derivation_index()?,
@@ -280,10 +280,10 @@ pub fn aggregated_and_member_script(
     member_key: &PublicKey,
 ) -> Result<ProtocolScript, ScriptError> {
     let script = script!(
-        { XOnlyPublicKey::from(aggregated_key.clone()).serialize().to_vec() }
+        { XOnlyPublicKey::from(*aggregated_key).serialize().to_vec() }
         OP_CHECKSIGVERIFY
 
-        { XOnlyPublicKey::from(member_key.clone()).serialize().to_vec() }
+        { XOnlyPublicKey::from(*member_key).serialize().to_vec() }
         OP_CHECKSIG
     )
     .compile();
