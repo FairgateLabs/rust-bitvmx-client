@@ -684,7 +684,7 @@ pub(crate) mod tests {
             env.context.comms.get_address(),
             env.context.comms.get_pubk_hash(),
         )];
-        Program::new(
+        Program::setup(
             hold.program,
             PROGRAM_TYPE_ADVANCE_FUNDS,
             peers,

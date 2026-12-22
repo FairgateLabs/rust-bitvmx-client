@@ -644,7 +644,7 @@ mod tests {
         let mut participants = vec![env.self_address().unwrap()];
         participants.extend(additional_participants);
         let store = env.context.leader_broadcast_helper.store.clone();
-        Program::new(
+        Program::setup(
             program_id,
             PROGRAM_TYPE_AGGREGATED_KEY,
             participants,

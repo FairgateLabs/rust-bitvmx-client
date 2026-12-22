@@ -474,7 +474,7 @@ mod tests {
             env.bitvmx.program_context.comms.get_pubk_hash(),
         );
         let program_id = Uuid::new_v4();
-        Program::new(
+        Program::setup(
             program_id,
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![self_address],
@@ -794,7 +794,7 @@ mod tests {
             env.bitvmx.program_context.comms.get_pubk_hash(),
         );
         let program_id = Uuid::new_v4();
-        Program::new(
+        Program::setup(
             program_id,
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![self_address],
@@ -894,7 +894,7 @@ mod tests {
                 env.bitvmx.program_context.comms.get_pubk_hash(),
             );
             let program_id = Uuid::new_v4();
-            Program::new(
+            Program::setup(
                 program_id,
                 PROGRAM_TYPE_AGGREGATED_KEY,
                 vec![self_address],

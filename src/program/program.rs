@@ -270,8 +270,8 @@ impl Program {
         SetupEngine::new(step_names, total_participants)
     }
 
-    /// Creates and initializes a new Program instance
-    pub fn new<BC: BitcoinCoordinatorApi>(
+    /// Validates the participants, then creates and persists a new program in the setting-up state.
+    pub fn setup<BC: BitcoinCoordinatorApi>(
         program_id: Uuid,
         program_type: &str,
         peers: Vec<CommsAddress>,
@@ -1152,7 +1152,7 @@ mod tests {
         let dir = TestStorageDir::new("program-new-validation-storage");
         let self_address = env.self_address().unwrap();
 
-        let empty_result = Program::new(
+        let empty_result = Program::setup(
             Uuid::new_v4(),
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![],
@@ -1163,7 +1163,7 @@ mod tests {
         );
         assert!(matches!(empty_result, Err(BitVMXError::InvalidMessage(_))));
 
-        let bad_leader_result = Program::new(
+        let bad_leader_result = Program::setup(
             Uuid::new_v4(),
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![self_address.clone()],
@@ -1182,7 +1182,7 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         )
         .unwrap();
-        let missing_local_result = Program::new(
+        let missing_local_result = Program::setup(
             Uuid::new_v4(),
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![stranger],
@@ -1205,7 +1205,7 @@ mod tests {
         let program_id = Uuid::new_v4();
         let self_address = env.self_address().unwrap();
 
-        Program::new(
+        Program::setup(
             program_id,
             PROGRAM_TYPE_AGGREGATED_KEY,
             vec![self_address.clone()],
