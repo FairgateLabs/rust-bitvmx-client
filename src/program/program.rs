@@ -11,7 +11,9 @@ use crate::{
     errors::{BitVMXError, DispatcherResultError, ProgramError},
     program::{
         participant::{get_comms_address_by_pubkey_hash, validate_participants},
-        protocols::protocol_handler::{new_protocol_type, ErrorNews, ProtocolHandler, ProtocolType},
+        protocols::protocol_handler::{
+            new_protocol_type, ErrorNews, ProtocolHandler, ProtocolType,
+        },
         setup::{SetupEngine, SetupEngineState, StepState},
     },
     signature_verifier::OperatorVerificationStore,
@@ -29,11 +31,7 @@ use serde::{
 };
 use serde_json::Value;
 use std::{rc::Rc, time::Duration};
-use storage_backend::{
-    error::StorageError,
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{error::StorageError, key::StorageKey, storage::Storage};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -968,13 +966,9 @@ impl Program {
         context: String,
         program_context: &ProgramContext<BC>,
     ) -> Result<ResultDisposition, BitVMXError> {
-        let disposition = self.protocol.notify_news(
-            tx_id,
-            vout,
-            tx_status.clone(),
-            context,
-            program_context,
-        )?;
+        let disposition =
+            self.protocol
+                .notify_news(tx_id, vout, tx_status.clone(), context, program_context)?;
 
         // Send transaction notification to L2 channel, only for a transaction's own news and when the protocol kept its reaction
         if disposition == ResultDisposition::Success && vout.is_none() {

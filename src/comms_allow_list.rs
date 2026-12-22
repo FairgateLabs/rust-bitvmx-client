@@ -13,10 +13,7 @@ use std::{
 
 use bitvmx_broker::identification::{allow_list::AllowList, identifier::PubkHash};
 use serde::{Deserialize, Serialize};
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 use tracing::info;
 
 use crate::errors::BitVMXError;

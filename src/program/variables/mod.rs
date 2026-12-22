@@ -4,10 +4,7 @@ pub use shared::*;
 use std::rc::Rc;
 
 use crate::errors::BitVMXError;
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 use uuid::Uuid;
 
 pub struct Globals {

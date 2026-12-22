@@ -2,10 +2,7 @@ use crate::errors::BitVMXError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{rc::Rc, sync::LazyLock, time::Duration};
-use storage_backend::{
-    key::StorageKey,
-    storage::Storage,
-};
+use storage_backend::{key::StorageKey, storage::Storage};
 use uuid::Uuid;
 
 static OPERATION_TIMEOUT_IDS_KEY: LazyLock<StorageKey> = LazyLock::new(|| {
