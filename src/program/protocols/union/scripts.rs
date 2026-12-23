@@ -47,7 +47,7 @@ pub fn verify_winternitz(
     )?;
 
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
-    protocol_script.add_stack_item(StackItem::new_winternitz_sig(winternitz_pubkey));
+    protocol_script.add_stack_item(StackItem::new_winternitz_sig(winternitz_pubkey)?);
 
     Ok(protocol_script)
 }
@@ -182,7 +182,7 @@ pub fn cosign_script(
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
     protocol_script.add_stack_item(StackItem::new_schnorr_sig(true));
     for (_, key) in &keys {
-        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key));
+        protocol_script.add_stack_item(StackItem::new_winternitz_sig(key)?);
     }
 
     Ok(protocol_script)
