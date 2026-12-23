@@ -14,18 +14,21 @@ use crate::{
                 common::{
                     add_speedups, collect_input_signatures, create_transaction_reference,
                     double_indexed_name, estimate_fee, extract_double_index, extract_index,
-                    extract_index_from_claim_gate, get_accept_pegin_pid, get_dispatch_action,
-                    get_dispute_channel_pid, get_dispute_core_pid, get_dispute_pair_key_name,
-                    get_full_penalization_pid, get_initial_deposit_output_type, get_my_idx,
+                    extract_index_from_claim_gate, first_unspent_reveal_stopper,
+                    get_accept_pegin_pid, get_dispatch_action, get_dispute_channel_pid,
+                    get_dispute_core_pid, get_dispute_pair_key_name, get_full_penalization_pid,
+                    get_initial_deposit_output_type, get_my_idx,
                     get_op_disabler_directory_output_value, get_reveal_output_value, indexed_name,
-                    lazy_disabler_height, load_penalized_member, reveal_challenge_settled_vout,
-                    reveal_op_stopper_vout, save_kickoff_height, send_dispute_tx_notification,
-                    set_my_idx, triple_indexed_name, unspendable_placeholder_output,
-                    InputSigningInfo, WinternitzData, REVEAL_CLAIM_START_VOUT,
+                    is_reveal_stopper_consumed, lazy_disabler_height, load_penalized_member,
+                    reveal_challenge_settled_vout, reveal_claim_start_height,
+                    reveal_op_stopper_vout, save_kickoff_height, save_reveal_stopper_consumed,
+                    send_dispute_tx_notification, set_my_idx, triple_indexed_name,
+                    unspendable_placeholder_output, InputSigningInfo, WinternitzData,
+                    REVEAL_CLAIM_START_VOUT,
                 },
                 dispute_core_claim_gate::{
                     ClaimGateAction, CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
-                    CLAIM_GATE_START_SUCCESS_LEAF,
+                    CLAIM_GATE_START_STOP_LEAF, CLAIM_GATE_START_SUCCESS_LEAF,
                 },
                 dispute_transaction_tree::validate_member_count,
                 scripts,
@@ -267,6 +270,21 @@ enum DisputeCoreTxType {
         op_index: usize,
         slot_index: usize,
     },
+    ChallengeSettled {
+        wt_index: usize,
+        op_index: usize,
+        slot_index: usize,
+    },
+    OperatorWonChallenge {
+        wt_index: usize,
+        op_index: usize,
+        slot_index: usize,
+    },
+    OperatorClaimStoppedPenalization {
+        wt_index: usize,
+        op_index: usize,
+        slot_index: usize,
+    },
     PenalizationOperatorLazyDisabler {
         wt_index: usize,
         op_index: usize,
@@ -344,6 +362,26 @@ impl DisputeCoreTxType {
                 op_index,
                 slot_index,
             } => triple_indexed_name(STOP_OP_WON_TX, *wt_index, *op_index, *slot_index),
+            DisputeCoreTxType::ChallengeSettled {
+                wt_index,
+                op_index,
+                slot_index,
+            } => triple_indexed_name(CHALLENGE_SETTLED_TX, *wt_index, *op_index, *slot_index),
+            DisputeCoreTxType::OperatorWonChallenge {
+                wt_index,
+                op_index,
+                slot_index,
+            } => triple_indexed_name(OP_WON_CHALLENGE_TX, *wt_index, *op_index, *slot_index),
+            DisputeCoreTxType::OperatorClaimStoppedPenalization {
+                wt_index,
+                op_index,
+                slot_index,
+            } => triple_indexed_name(
+                OP_CLAIM_STOPPED_PENALIZATION_TX,
+                *wt_index,
+                *op_index,
+                *slot_index,
+            ),
             DisputeCoreTxType::PenalizationOperatorLazyDisabler {
                 wt_index,
                 op_index,
@@ -698,6 +736,15 @@ impl ProtocolHandler for DisputeCoreProtocol {
             Ok(self.claim_gate_tx(context, name, &Self::reveal_claim_start_inputs(), true)?)
         } else if name.starts_with(REVEAL_CLAIM_GATE) && name.ends_with(CLAIM_GATE_SUCCESS) {
             Ok(self.claim_gate_tx(context, name, &Self::reveal_claim_success_inputs(), true)?)
+        } else if name.starts_with(REVEAL_CLAIM_GATE) && name.contains(CLAIM_GATE_STOP) {
+            // The last output is the speedup of the watchtower that owns this STOP
+            let (_, wt_index) = Self::reveal_claim_gate_stop_indices(name)?;
+            Ok(self.claim_gate_tx(
+                context,
+                name,
+                &Self::reveal_claim_stop_inputs(),
+                wt_index == self.ctx.my_idx,
+            )?)
         } else {
             Err(BitVMXError::InvalidTransactionName(name.to_string()))
         }
@@ -2904,6 +2951,28 @@ impl DisputeCoreProtocol {
                 context,
                 DisputeCoreTxType::WatchtowerDisablerDirectory { wt_index, op_index },
             )?;
+
+            // The operator won the challenge of this watchtower: consume the OP STOPPER the
+            // watchtower holds in the challenged reveal. The slot is the one the operator
+            // cosigned (see dispatch_op_cosign).
+            if self.ctx.my_idx == op_index {
+                match context.globals.get_var(&self.ctx.id, INIT_CHALLENGE_SLOT)? {
+                    Some(slot) => self.dispatch(
+                        context,
+                        DisputeCoreTxType::OperatorWonChallenge {
+                            wt_index,
+                            op_index,
+                            slot_index: slot.number()? as usize,
+                        },
+                    )?,
+                    None => warn!(
+                        id = self.ctx.my_idx,
+                        "No challenged slot recorded for watchtower {}, not dispatching {}",
+                        wt_index,
+                        OP_WON_CHALLENGE_TX
+                    ),
+                }
+            }
         } else {
             error!(
                 id = self.ctx.my_idx,
@@ -3241,6 +3310,23 @@ impl DisputeCoreProtocol {
                     wt_index: data.member_index,
                     op_index,
                     block_height,
+                },
+            )?;
+
+            // The challenge is on chain: settle it against the reveal, so the operator cannot
+            // consume my OP STOPPER with CHALLENGE_NO_SETTLED_TX and has to win the challenge.
+            // It must confirm within `challenge_not_settled_timelock` blocks of the reveal.
+            let slot_index = self.get_number(
+                context,
+                &self.ctx.id,
+                &indexed_name(INIT_CHALLENGE_SLOT, op_index),
+            )? as usize;
+            self.dispatch(
+                context,
+                DisputeCoreTxType::ChallengeSettled {
+                    wt_index: data.member_index,
+                    op_index,
+                    slot_index,
                 },
             )?;
             return Ok(());
@@ -3601,6 +3687,14 @@ impl DisputeCoreProtocol {
             // `challenge_not_settled_timelock` has passed. The claim starts when all of them are
             // mined (see handle_challenge_no_settled_tx).
             let committee = self.committee(context)?;
+            // The claim START is valid from this height on, whichever way the stoppers are
+            // consumed, so it is kept for a claim that starts after winning challenges.
+            self.set_number(
+                context,
+                &self.ctx.id,
+                &indexed_name(REVEAL_HEIGHT, slot_index),
+                self.get_dispatch_height(tx_status, 0)?,
+            )?;
             let block_height = self.get_dispatch_height(
                 tx_status,
                 committee.settings.challenge_not_settled_timelock,
@@ -3680,54 +3774,85 @@ impl DisputeCoreProtocol {
         }]
     }
 
-    /// Operator side of CHALLENGE_NO_SETTLED_TX_<slot>_<wt>: records that the OP STOPPER of the
-    /// watchtower is consumed and starts the reveal claim gate once no watchtower can stop it.
+    fn reveal_claim_stop_inputs() -> Vec<InputSigningInfo<'static>> {
+        vec![
+            InputSigningInfo::ScriptSpend {
+                input_index: 0,
+                script_index: REVEAL_OP_STOPPER_LEAF,
+                winternitz_data: None,
+            },
+            InputSigningInfo::ScriptSpend {
+                input_index: 1,
+                script_index: CLAIM_GATE_START_STOP_LEAF,
+                winternitz_data: None,
+            },
+        ]
+    }
+
+    /// CHALLENGE_NO_SETTLED_TX_<slot>_<wt> consumed the OP STOPPER of the watchtower. Every member
+    /// records it: a watchtower will not try to stop a claim with a stopper it no longer has, and
+    /// the operator starts the reveal claim gate once no watchtower can stop it.
     fn handle_challenge_no_settled_tx<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
         tx_name: &str,
     ) -> Result<(), BitVMXError> {
-        if !self.is_my_dispute_core(context)? {
+        // The name ends with <slot>_<wt>
+        let (slot_index, wt_index) = extract_double_index(tx_name)?;
+        save_reveal_stopper_consumed(context, self.ctx.id, slot_index, wt_index)?;
+
+        if self.is_my_dispute_core(context)? {
+            self.start_reveal_claim_if_unstoppable(context, slot_index)?;
+        }
+        Ok(())
+    }
+
+    /// Operator: dispatches REVEAL_CLAIM_GATE_<slot>_START once the OP STOPPER of every
+    /// watchtower is consumed, either by CHALLENGE_NO_SETTLED_TX or by OP_WON_CHALLENGE_TX. It is
+    /// targeted at the height where its `challenge_not_settled_timelock` is met.
+    fn start_reveal_claim_if_unstoppable<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+    ) -> Result<(), BitVMXError> {
+        let committee = self.committee(context)?;
+        if let Some(wt_index) = first_unspent_reveal_stopper(
+            context,
+            self.ctx.id,
+            slot_index,
+            committee.members.len(),
+            self.ctx.my_idx,
+        )? {
+            info!(
+                id = self.ctx.my_idx,
+                "OP STOPPER of watchtower {} is still unspent for slot {}, not starting the claim",
+                wt_index,
+                slot_index
+            );
             return Ok(());
         }
 
-        // The name ends with <slot>_<wt>
-        let (slot_index, wt_index) = extract_double_index(tx_name)?;
-        self.set_number(
+        let block_height = reveal_claim_start_height(
             context,
-            &self.ctx.id,
-            &double_indexed_name(REVEAL_OP_STOPPER_CONSUMED, slot_index, wt_index),
-            1,
+            self.ctx.id,
+            slot_index,
+            committee.settings.challenge_not_settled_timelock,
         )?;
-
-        let committee = self.committee(context)?;
-        for wt_index in 0..committee.members.len() {
-            if wt_index == self.ctx.my_idx {
-                continue;
-            }
-            let consumed = context.globals.get_var(
-                &self.ctx.id,
-                &double_indexed_name(REVEAL_OP_STOPPER_CONSUMED, slot_index, wt_index),
-            )?;
-            if consumed.is_none() {
-                info!(
-                    id = self.ctx.my_idx,
-                    "OP STOPPER of watchtower {} is still unspent for slot {}, not starting the claim",
-                    wt_index,
-                    slot_index
-                );
-                return Ok(());
-            }
-        }
-
         let name = ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, slot_index));
         let (tx, speedup) =
             self.claim_gate_tx(context, &name, &Self::reveal_claim_start_inputs(), true)?;
-        self.log_and_dispatch(context, &name, tx, speedup, None, self.ctx.id)
+        self.log_and_dispatch(context, &name, tx, speedup, block_height, self.ctx.id)
     }
 
-    /// Operator side of the reveal claim gate: SUCCESS is scheduled `claim_gate_timelock` blocks
-    /// after START, and OPERATOR_WON_TX is dispatched when SUCCESS is mined.
+    /// Reveal claim gate of the operator that owns this dispute core.
+    ///
+    /// - START: the operator schedules SUCCESS `claim_gate_timelock` blocks later. Every other
+    ///   member that has not seen its own OP STOPPER consumed dispatches its STOP: the operator
+    ///   started the claim without settling with it.
+    /// - STOP_<wt>: the operator cancels SUCCESS. The watchtower that stopped the claim dispatches
+    ///   CLAIM_INIT_TX if needed and OP_CLAIM_STOPPED_PENALIZATION_TX, which leads to the
+    ///   operator's penalization.
+    /// - SUCCESS: the operator dispatches OPERATOR_WON_TX.
     fn handle_reveal_claim_gate_txs<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
@@ -3736,37 +3861,137 @@ impl DisputeCoreProtocol {
     ) -> Result<(), BitVMXError> {
         info!(id = self.ctx.my_idx, "Handling {}", tx_name);
 
-        if !self.is_my_dispute_core(context)? {
-            return Ok(());
-        }
-
         let slot_index = Self::reveal_claim_gate_slot(tx_name)?;
+        let gate = indexed_name(REVEAL_CLAIM_GATE, slot_index);
+        let is_operator = self.is_my_dispute_core(context)?;
 
         if tx_name.ends_with(CLAIM_GATE_START) {
-            let committee = self.committee(context)?;
-            let block_height =
-                self.get_dispatch_height(tx_status, committee.settings.claim_gate_timelock)?;
-            let name = ClaimGate::tx_success(&indexed_name(REVEAL_CLAIM_GATE, slot_index));
-            let (tx, speedup) =
-                self.claim_gate_tx(context, &name, &Self::reveal_claim_success_inputs(), true)?;
-            self.log_and_dispatch(context, &name, tx, speedup, Some(block_height), self.ctx.id)?;
-        } else if tx_name.ends_with(CLAIM_GATE_SUCCESS) {
-            self.dispatch(
+            if is_operator {
+                let committee = self.committee(context)?;
+                let block_height =
+                    self.get_dispatch_height(tx_status, committee.settings.claim_gate_timelock)?;
+                let name = ClaimGate::tx_success(&gate);
+                let (tx, speedup) =
+                    self.claim_gate_tx(context, &name, &Self::reveal_claim_success_inputs(), true)?;
+                self.log_and_dispatch(
+                    context,
+                    &name,
+                    tx,
+                    speedup,
+                    Some(block_height),
+                    self.ctx.id,
+                )?;
+            } else if !is_reveal_stopper_consumed(
                 context,
-                DisputeCoreTxType::OperatorWon {
-                    op_index: self.ctx.my_idx,
+                self.ctx.id,
+                slot_index,
+                self.ctx.my_idx,
+            )? {
+                let name = ClaimGate::tx_stop(&gate, Self::stopper_index(self.ctx.my_idx)?);
+                info!(
+                    id = self.ctx.my_idx,
+                    "Reveal claim of slot {} started with my OP STOPPER unspent, dispatching {}",
                     slot_index,
-                    block_height: None,
-                },
-            )?;
-        } else {
+                    name
+                );
+                let (tx, speedup) =
+                    self.claim_gate_tx(context, &name, &Self::reveal_claim_stop_inputs(), true)?;
+                self.log_and_dispatch(context, &name, tx, speedup, None, self.ctx.id)?;
+            }
+        } else if tx_name.ends_with(CLAIM_GATE_SUCCESS) {
+            if is_operator {
+                self.dispatch(
+                    context,
+                    DisputeCoreTxType::OperatorWon {
+                        op_index: self.ctx.my_idx,
+                        slot_index,
+                        block_height: None,
+                    },
+                )?;
+            }
+        } else if tx_name.contains(CLAIM_GATE_STOP) {
+            let (_, wt_index) = Self::reveal_claim_gate_stop_indices(tx_name)?;
             info!(
                 id = self.ctx.my_idx,
-                "Reveal claim stopped for slot {}: {}", slot_index, tx_name
+                "Reveal claim of slot {} stopped by watchtower {}", slot_index, wt_index
+            );
+
+            if is_operator {
+                self.cancel_dispatch(context, &ClaimGate::tx_success(&gate), None);
+            } else if wt_index == self.ctx.my_idx {
+                self.dispatch_op_claim_stopped_penalization(context, tx_status, slot_index)?;
+            }
+        } else {
+            error!(
+                id = self.ctx.my_idx,
+                "Unknown reveal claim gate transaction name: {}", tx_name
             );
         }
 
         Ok(())
+    }
+
+    /// Watchtower: after stopping the reveal claim of the operator that owns this dispute core,
+    /// consumes the WT stopper of its CLAIM_INIT_TX with OP_CLAIM_STOPPED_PENALIZATION_TX, so the
+    /// operator cannot stop the watchtower's claim. FullPenalization starts that claim when the
+    /// transaction is mined.
+    fn dispatch_op_claim_stopped_penalization<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_status: &TransactionStatus,
+        slot_index: usize,
+    ) -> Result<(), BitVMXError> {
+        let data = self.dispute_core_data(context)?;
+        let wt_index = self.ctx.my_idx;
+        let op_index = data.member_index;
+        let committee = self.committee(context)?;
+        let wt_dispute_core_id =
+            get_dispute_core_pid(data.committee_id, &committee.members[wt_index].take_key);
+
+        if !self.is_claim_init_mined(context, &wt_dispute_core_id, op_index)? {
+            // CLAIM_INIT_TX spends a WT_START_ENABLER_TX output
+            let block_height =
+                self.dispatch_wt_start_enabler_if_needed(context, &wt_dispute_core_id, tx_status)?;
+            self.dispatch(
+                context,
+                DisputeCoreTxType::ClaimInit {
+                    wt_index,
+                    op_index,
+                    block_height,
+                },
+            )?;
+        }
+
+        self.dispatch(
+            context,
+            DisputeCoreTxType::OperatorClaimStoppedPenalization {
+                wt_index,
+                op_index,
+                slot_index,
+            },
+        )
+    }
+
+    fn stopper_index(wt_index: usize) -> Result<u8, BitVMXError> {
+        u8::try_from(wt_index).map_err(|_| {
+            BitVMXError::InvalidParameter(format!(
+                "Member index {wt_index} does not fit in a claim gate stopper index"
+            ))
+        })
+    }
+
+    /// Slot and watchtower of a REVEAL_CLAIM_GATE_<slot>_STOP_<wt> transaction name.
+    fn reveal_claim_gate_stop_indices(tx_name: &str) -> Result<(usize, usize), BitVMXError> {
+        let slot_index = Self::reveal_claim_gate_slot(tx_name)?;
+        let wt_index = tx_name
+            .rsplit_once(&format!("_{CLAIM_GATE_STOP}_"))
+            .and_then(|(_, wt_index)| wt_index.parse::<usize>().ok())
+            .ok_or_else(|| {
+                BitVMXError::InvalidTransactionName(format!(
+                    "'{tx_name}' is not a {REVEAL_CLAIM_GATE} STOP transaction"
+                ))
+            })?;
+        Ok((slot_index, wt_index))
     }
 
     /// Slot of a REVEAL_CLAIM_GATE_<slot>_<START|STOP_<wt>|SUCCESS> transaction name.
@@ -4542,6 +4767,9 @@ impl DisputeCoreProtocol {
                 (tx, speedup)
             }
             DisputeCoreTxType::WtStopperConsumer { .. }
+            | DisputeCoreTxType::ChallengeSettled { .. }
+            | DisputeCoreTxType::OperatorWonChallenge { .. }
+            | DisputeCoreTxType::OperatorClaimStoppedPenalization { .. }
             | DisputeCoreTxType::PenalizationStopOperatorWon { .. }
             | DisputeCoreTxType::PenalizationOperatorLazyDisabler { .. }
             | DisputeCoreTxType::PenalizationWatchtowerDisabler { .. }
@@ -8532,7 +8760,11 @@ mod tests {
                 .handle_challenge_no_settled_tx(context, &no_settled(wt_index))
                 .unwrap();
         }
-        assert_eq!(dispatches_of(&fixture, &start_name), vec![None]);
+        // START is targeted at the height where its own timelock is met
+        assert_eq!(
+            dispatches_of(&fixture, &start_name),
+            vec![Some(not_settled_height)]
+        );
 
         // A stopper consumed in another slot does not count for this one
         let other_slot_gate = ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, 1));
@@ -8558,12 +8790,9 @@ mod tests {
             vec![Some(140 + settings.claim_gate_timelock as u32)]
         );
 
-        // Other members do nothing on the operator's claim gate in this first pass
+        // A watchtower whose OP STOPPER was consumed does not react to the START
         let watchtower = fixture.handler(1);
         let before = context.bitcoin_coordinator.dispatched().len();
-        watchtower
-            .handle_challenge_no_settled_tx(context, &no_settled(1))
-            .unwrap();
         watchtower
             .handle_reveal_claim_gate_txs(
                 context,
@@ -8572,6 +8801,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(context.bitcoin_coordinator.dispatched().len(), before);
+    }
+
+    #[test]
+    fn a_watchtower_stops_a_reveal_claim_started_with_its_stopper_unspent() {
+        let fixture = deposit_fixture();
+        let context = &fixture.env.context;
+        let slot = 1;
+        let gate = indexed_name(REVEAL_CLAIM_GATE, slot);
+        let start_name = ClaimGate::tx_start(&gate);
+        let started = confirmed_at(&fixture, &start_name, 140);
+
+        // Each watchtower dispatches its own STOP, right away, and nothing else
+        for wt_index in 1..fixture.committee.members.len() {
+            let watchtower = fixture.handler(wt_index);
+            let stop_name = ClaimGate::tx_stop(&gate, wt_index as u8);
+            let before = context.bitcoin_coordinator.dispatched().len();
+            watchtower
+                .handle_reveal_claim_gate_txs(context, &start_name, &started)
+                .unwrap();
+            assert_eq!(dispatches_of(&fixture, &stop_name), vec![None]);
+            assert_eq!(context.bitcoin_coordinator.dispatched().len(), before + 1);
+
+            // The dispatched STOP spends the watchtower's OP STOPPER and the START output
+            let stop = context
+                .bitcoin_coordinator
+                .dispatched()
+                .into_iter()
+                .last()
+                .unwrap()
+                .tx;
+            assert!(execute_graph_input(&fixture.protocol, &stop, 0));
+            assert!(execute_graph_input(&fixture.protocol, &stop, 1));
+        }
+
+        // The operator reacts to the START by scheduling SUCCESS, never by stopping itself
+        let operator = fixture.handler(0);
+        operator
+            .handle_reveal_claim_gate_txs(context, &start_name, &started)
+            .unwrap();
+        assert_eq!(
+            dispatches_of(&fixture, &ClaimGate::tx_success(&gate)),
+            vec![Some(
+                140 + fixture.committee.settings.claim_gate_timelock as u32
+            )]
+        );
+
+        // Once CHALLENGE_NO_SETTLED_TX consumed a stopper, any member that saw it stays quiet
+        let other_gate = indexed_name(REVEAL_CLAIM_GATE, 0);
+        let other_start = ClaimGate::tx_start(&other_gate);
+        fixture
+            .handler(1)
+            .handle_challenge_no_settled_tx(
+                context,
+                &double_indexed_name(CHALLENGE_NO_SETTLED_TX, 0, 1),
+            )
+            .unwrap();
+        fixture
+            .handler(1)
+            .handle_reveal_claim_gate_txs(
+                context,
+                &other_start,
+                &confirmed_at(&fixture, &other_start, 140),
+            )
+            .unwrap();
+        assert!(dispatches_of(&fixture, &ClaimGate::tx_stop(&other_gate, 1)).is_empty());
     }
 
     #[test]
@@ -8587,6 +8881,15 @@ mod tests {
             );
         }
         assert!(DisputeCoreProtocol::reveal_claim_gate_slot("REVEAL_INPUT_TX_0").is_err());
+        assert_eq!(
+            DisputeCoreProtocol::reveal_claim_gate_stop_indices("REVEAL_CLAIM_GATE_12_STOP_3")
+                .unwrap(),
+            (12, 3)
+        );
+        assert!(
+            DisputeCoreProtocol::reveal_claim_gate_stop_indices("REVEAL_CLAIM_GATE_5_SUCCESS")
+                .is_err()
+        );
         assert_eq!(
             extract_double_index(&double_indexed_name(CHALLENGE_NO_SETTLED_TX, 4, 2)).unwrap(),
             (4, 2)

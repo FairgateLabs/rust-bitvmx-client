@@ -50,6 +50,9 @@ pub const OP_WON_CHALLENGE_ENABLER_UTXO: &str = "OP_WON_CHALLENGE_ENABLER_UTXO";
 /// Vout 0 of `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>`, indexed by slot and watchtower. It pays the
 /// watchtower's dispute key and is spent by `OP_CLAIM_STOPPED_PENALIZATION_TX`.
 pub const REVEAL_CLAIM_STOP_UTXO: &str = "REVEAL_CLAIM_STOP_UTXO";
+/// Confirmed block height of `REVEAL_INPUT_TX_<slot>`, indexed by slot, in the operator's dispute
+/// core. The reveal claim gate START is valid `challenge_not_settled_timelock` blocks after it.
+pub const REVEAL_HEIGHT: &str = "REVEAL_HEIGHT";
 /// Set (indexed by slot and watchtower) in the operator's dispute core once the OP STOPPER of that
 /// watchtower was consumed for the revealed slot.
 pub const REVEAL_OP_STOPPER_CONSUMED: &str = "REVEAL_OP_STOPPER_CONSUMED";

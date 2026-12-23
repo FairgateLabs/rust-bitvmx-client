@@ -19,7 +19,8 @@ use crate::{
         participant::ParticipantRole,
         protocols::union::types::{
             Committee, DisputeTxNotification, DisputeTxType, PenalizedMember, ACCEPT_PEGIN_TX,
-            MY_IDX, OP_CLAIM_GATE, REIMBURSEMENT_KICKOFF_HEIGHT, SPEEDUP_VALUE, WT_CLAIM_GATE,
+            MY_IDX, OP_CLAIM_GATE, REIMBURSEMENT_KICKOFF_HEIGHT, REVEAL_HEIGHT,
+            REVEAL_OP_STOPPER_CONSUMED, SPEEDUP_VALUE, WT_CLAIM_GATE,
         },
         variables::{PartialUtxo, VariableTypes},
     },
@@ -657,6 +658,73 @@ pub fn reveal_op_stopper_vout(member_index: usize) -> usize {
 
 pub fn reveal_challenge_settled_vout(members_count: usize, member_index: usize) -> usize {
     REVEAL_CLAIM_START_VOUT + 1 + members_count + member_index
+}
+
+/// Records, in the globals of the operator's dispute core `op_dispute_core_pid`, that the OP
+/// STOPPER of `wt_index` in the reveal of `slot_index` was consumed.
+pub fn save_reveal_stopper_consumed<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    op_dispute_core_pid: Uuid,
+    slot_index: usize,
+    wt_index: usize,
+) -> Result<(), BitVMXError> {
+    context.globals.set_var(
+        &op_dispute_core_pid,
+        &double_indexed_name(REVEAL_OP_STOPPER_CONSUMED, slot_index, wt_index),
+        VariableTypes::Bool(true),
+    )
+}
+
+/// Whether this node saw the OP STOPPER of `wt_index` in the reveal of `slot_index` consumed.
+pub fn is_reveal_stopper_consumed<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    op_dispute_core_pid: Uuid,
+    slot_index: usize,
+    wt_index: usize,
+) -> Result<bool, BitVMXError> {
+    Ok(context
+        .globals
+        .get_var(
+            &op_dispute_core_pid,
+            &double_indexed_name(REVEAL_OP_STOPPER_CONSUMED, slot_index, wt_index),
+        )?
+        .is_some())
+}
+
+/// First member, other than the operator, whose OP STOPPER in the reveal of `slot_index` this
+/// node has not seen consumed. `None` means no watchtower can stop the reveal claim.
+pub fn first_unspent_reveal_stopper<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    op_dispute_core_pid: Uuid,
+    slot_index: usize,
+    members_count: usize,
+    op_index: usize,
+) -> Result<Option<usize>, BitVMXError> {
+    for wt_index in (0..members_count).filter(|wt_index| *wt_index != op_index) {
+        if !is_reveal_stopper_consumed(context, op_dispute_core_pid, slot_index, wt_index)? {
+            return Ok(Some(wt_index));
+        }
+    }
+    Ok(None)
+}
+
+/// Target height of the reveal claim gate START of `slot_index`: the confirmed height of the
+/// reveal plus `challenge_not_settled_timelock`. `None` if this node did not record the reveal.
+pub fn reveal_claim_start_height<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    op_dispute_core_pid: Uuid,
+    slot_index: usize,
+    challenge_not_settled_timelock: u16,
+) -> Result<Option<u32>, BitVMXError> {
+    match context.globals.get_var(
+        &op_dispute_core_pid,
+        &indexed_name(REVEAL_HEIGHT, slot_index),
+    )? {
+        Some(height) => Ok(Some(
+            height.number()? + u32::from(challenge_not_settled_timelock),
+        )),
+        None => Ok(None),
+    }
 }
 
 pub fn get_op_disabler_directory_output_value(members_count: usize) -> u64 {

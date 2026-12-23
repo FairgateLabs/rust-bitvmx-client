@@ -4,7 +4,7 @@ use core::convert::Into;
 use std::{collections::HashMap, vec};
 
 use bitcoin::{PublicKey, ScriptBuf, Transaction, Txid};
-use bitcoin_coordinator::TransactionStatus;
+use bitcoin_coordinator::{MonitorTarget, TransactionStatus};
 use key_manager::winternitz::WinternitzType;
 use protocol_builder::{
     graph::graph::GraphOptions,
@@ -32,10 +32,12 @@ use crate::{
                 common::{
                     add_speedups, collect_input_signatures, create_transaction_reference,
                     double_indexed_name, extract_double_index, extract_triple_index,
-                    get_dispute_core_pid, get_initial_deposit_output_type,
-                    get_op_disabler_directory_output_value, indexed_name, lazy_disabler_height,
-                    load_kickoff_height, save_penalized_member, send_dispute_tx_notification,
-                    triple_indexed_name, InputSigningInfo, WinternitzData, REVEAL_CLAIM_START_VOUT,
+                    first_unspent_reveal_stopper, get_dispute_core_pid,
+                    get_initial_deposit_output_type, get_op_disabler_directory_output_value,
+                    indexed_name, lazy_disabler_height, load_kickoff_height,
+                    reveal_claim_start_height, save_penalized_member, save_reveal_stopper_consumed,
+                    send_dispute_tx_notification, triple_indexed_name, InputSigningInfo,
+                    WinternitzData, REVEAL_CLAIM_START_VOUT,
                 },
                 dispute_core::{
                     CHALLENGE_KEY, OP_INITIAL_DEPOSIT_TX_DISABLER_LEAF,
@@ -47,13 +49,13 @@ use crate::{
                 },
                 types::{
                     dust_value, ClaimInitUtxos, Committee, DisputeTxType, FullPenalizationData,
-                    MerkleTree, PacketSettings, PenalizedMember, CHALLENGE_SETTLED_ENABLER_UTXO,
-                    CHALLENGE_SETTLED_TX, CLAIM_INIT_TX, CLAIM_INIT_UTXOS, DISPUTE_AGGREGATED_KEY,
-                    INPUT_NOT_REVEALED_ENABLER, INPUT_NOT_REVEALED_TX, OPERATOR_TAKE_ENABLER,
-                    OP_CLAIM_GATE_SUCCESS, OP_CLAIM_STOPPED_PENALIZATION_TX,
-                    OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO, OP_COSIGN_UTXOS,
-                    OP_DISABLER_DIRECTORY_TX, OP_DISABLER_DIRECTORY_UTXO, OP_DISABLER_TX,
-                    OP_INITIAL_DEPOSIT_AMOUNT, OP_INITIAL_DEPOSIT_OUT_SCRIPT,
+                    MerkleTree, PacketSettings, PenalizedMember, CHALLENGE_NO_SETTLED_TX,
+                    CHALLENGE_SETTLED_ENABLER_UTXO, CHALLENGE_SETTLED_TX, CLAIM_INIT_TX,
+                    CLAIM_INIT_UTXOS, DISPUTE_AGGREGATED_KEY, INPUT_NOT_REVEALED_ENABLER,
+                    INPUT_NOT_REVEALED_TX, OPERATOR_TAKE_ENABLER, OP_CLAIM_GATE_SUCCESS,
+                    OP_CLAIM_STOPPED_PENALIZATION_TX, OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO,
+                    OP_COSIGN_UTXOS, OP_DISABLER_DIRECTORY_TX, OP_DISABLER_DIRECTORY_UTXO,
+                    OP_DISABLER_TX, OP_INITIAL_DEPOSIT_AMOUNT, OP_INITIAL_DEPOSIT_OUT_SCRIPT,
                     OP_INITIAL_DEPOSIT_TX, OP_INITIAL_DEPOSIT_TXID, OP_LAZY_DISABLER_TX,
                     OP_WON_CHALLENGE_ENABLER_UTXO, OP_WON_CHALLENGE_TX, REIMBURSEMENT_KICKOFF_TX,
                     REVEAL_CHALLENGE_SETTLED_UTXO, REVEAL_CLAIM_GATE, REVEAL_CLAIM_START_UTXO,
@@ -220,8 +222,15 @@ impl ProtocolHandler for FullPenalizationProtocol {
             self.handle_op_disabler_directory_tx(program_context, &tx_name)?;
         } else if tx_name.starts_with(WT_DISABLER_DIRECTORY_TX) {
             self.handle_wt_disabler_directory_tx(program_context, &tx_name)?;
-        } else if tx_name.starts_with(WT_STOPPER_CONSUMER_TX) {
+        } else if tx_name.starts_with(WT_STOPPER_CONSUMER_TX)
+            || tx_name.starts_with(OP_CLAIM_STOPPED_PENALIZATION_TX)
+        {
+            // Both consumed the WT stopper, so the watchtower can start its claim
             self.handle_wt_stopper_consumer_tx(program_context, &tx_name)?;
+        } else if tx_name.starts_with(CHALLENGE_SETTLED_TX) {
+            self.handle_challenge_settled_tx(program_context, &tx_name)?;
+        } else if tx_name.starts_with(OP_WON_CHALLENGE_TX) {
+            self.handle_op_won_challenge_tx(program_context, &tx_name)?;
         } else if tx_name.starts_with(STOP_OP_WON_TX) {
             let (_, op_index, slot_index) = extract_triple_index(&tx_name)?;
             let data = self.full_penalization_data(program_context)?;
@@ -768,6 +777,102 @@ impl FullPenalizationProtocol {
 
         info!(id = self.ctx.my_idx, "Signed {}, txid: {}", name, txid);
         Ok((tx, Some(speedup_utxo.into())))
+    }
+
+    /// CHALLENGE_SETTLED_TX_<wt>_<op>_<slot> spent the CHALLENGE SETTLED output of the reveal, so
+    /// the operator's CHALLENGE_NO_SETTLED_TX for that watchtower can never be valid. The operator
+    /// cancels its scheduled dispatch; it now has to win the challenge.
+    fn handle_challenge_settled_tx<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_name: &str,
+    ) -> Result<(), BitVMXError> {
+        let (wt_index, op_index, slot_index) = extract_triple_index(tx_name)?;
+        if self.ctx.my_idx != op_index {
+            return Ok(());
+        }
+
+        let data = self.full_penalization_data(context)?;
+        let committee = self.committee(context, data.committee_id)?;
+        let dispute_core_pid =
+            get_dispute_core_pid(data.committee_id, &committee.members[op_index].take_key);
+        let no_settled_name = double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot_index, wt_index);
+        let txid = self
+            .load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, dispute_core_pid)?
+            .get_transaction_id_by_name(&no_settled_name)?;
+
+        info!(
+            id = self.ctx.my_idx,
+            "Watchtower {} settled its challenge of slot {}, cancelling {}",
+            wt_index,
+            slot_index,
+            no_settled_name
+        );
+        context.bitcoin_coordinator.cancel(
+            &[MonitorTarget::Transaction(txid)],
+            &Context::ProgramId(dispute_core_pid).to_string()?,
+        )?;
+        Ok(())
+    }
+
+    /// OP_WON_CHALLENGE_TX_<wt>_<op>_<slot> consumed the OP STOPPER of the watchtower. Every
+    /// member records it. The operator starts its reveal claim gate once no watchtower can stop
+    /// it, targeted at the height where its `challenge_not_settled_timelock` is met.
+    fn handle_op_won_challenge_tx<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_name: &str,
+    ) -> Result<(), BitVMXError> {
+        let (wt_index, op_index, slot_index) = extract_triple_index(tx_name)?;
+        let data = self.full_penalization_data(context)?;
+        let committee = self.committee(context, data.committee_id)?;
+        let dispute_core_pid =
+            get_dispute_core_pid(data.committee_id, &committee.members[op_index].take_key);
+
+        save_reveal_stopper_consumed(context, dispute_core_pid, slot_index, wt_index)?;
+
+        if self.ctx.my_idx != op_index {
+            return Ok(());
+        }
+        if let Some(unspent) = first_unspent_reveal_stopper(
+            context,
+            dispute_core_pid,
+            slot_index,
+            committee.members.len(),
+            op_index,
+        )? {
+            info!(
+                id = self.ctx.my_idx,
+                "OP STOPPER of watchtower {} is still unspent for slot {}, not starting the claim",
+                unspent,
+                slot_index
+            );
+            return Ok(());
+        }
+
+        let block_height = reveal_claim_start_height(
+            context,
+            dispute_core_pid,
+            slot_index,
+            committee.settings.challenge_not_settled_timelock,
+        )?;
+        let start_name = ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, slot_index));
+        let protocol = self.load_protocol_by_name(PROGRAM_TYPE_DISPUTE_CORE, dispute_core_pid)?;
+        let (tx, speedup) = protocol.get_transaction_by_name(&start_name, context)?;
+        let txid = tx.compute_txid();
+
+        context.bitcoin_coordinator.dispatch(
+            tx,
+            speedup,
+            Context::ProgramId(dispute_core_pid).to_string()?,
+            block_height,
+            self.requested_confirmations(context),
+        )?;
+        info!(
+            id = self.ctx.my_idx,
+            "Dispatched {} with txid: {}. Block height: {:?}", start_name, txid, block_height
+        );
+        Ok(())
     }
 
     fn handle_wt_stopper_consumer_tx<BC: BitcoinCoordinatorApi>(

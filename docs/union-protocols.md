@@ -268,9 +268,16 @@ valid. The watchtower must confirm `WT_INIT_CHALLENGE_TX` and `CHALLENGE_SETTLED
 `PacketSettings::default()` carries the mainnet values: `challenge_not_settled_timelock` 30 and `claim_gate_timelock`
 18. `claim_gate_timelock` is shared with the claim gates of `CLAIM_INIT_TX`. `op_won_timelock` no longer exists.
 
-Runtime status: the operator side of the no-challenge path is automatic (see the hooks below). The watchtower side
-(`CHALLENGE_SETTLED_TX` after a challenge, `STOP_<wt>` against an early claim) and `OP_WON_CHALLENGE_TX` after a won
-challenge are built and presigned but not dispatched automatically yet.
+Every member records, per slot and watchtower, when it sees an OP STOPPER consumed (by `CHALLENGE_NO_SETTLED_TX` or
+`OP_WON_CHALLENGE_TX`). The operator starts the claim only when all of them are consumed, and a watchtower stops a
+started claim only if it has not seen its own stopper consumed. The dispatch of every transaction is listed in the
+hooks of this protocol and of `FullPenalization`.
+
+Timing: news are delivered after `pegin_confirmations`. A watchtower dispatches `WT_INIT_CHALLENGE_TX` when it sees
+the reveal and `CHALLENGE_SETTLED_TX` when it sees `WT_INIT_CHALLENGE_TX`, so `CHALLENGE_SETTLED_TX` is dispatched
+about `2 * pegin_confirmations + 1` blocks after the reveal and has to confirm before
+`challenge_not_settled_timelock` (13 and 30 blocks with the defaults). If it does not, the operator's
+`CHALLENGE_NO_SETTLED_TX` can consume the stopper while the challenge is still open.
 
 ### Automatic dispatch hooks
 
@@ -283,12 +290,14 @@ The protocol is event driven. The following describes dispatch behavior without 
 | Challenge observed | The challenged operator cancels its pending operator-take dispatch and reveals the committed input. Other members schedule the input-not-revealed fallback. |
 | Input not revealed observed | Every remaining member dispatches its `CLAIM_INIT_TX` if needed and its `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` through full penalization. The challenged operator takes no action. |
 | Reveal observed | The operator schedules one `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>` per watchtower at the reveal height plus `challenge_not_settled_timelock`. Watchtowers cancel input-not-revealed and start the watchtower/operator challenge handshake, unless penalization state requires a disabler. A second concurrent reveal triggers the double-reveal penalization path. |
-| Watchtower challenge handshake observed | Schedules the operator no-cosign timeout; the challenged operator can cosign and, once the cosign is observed, the owning watchtower starts the matching DRP challenge. The operator also schedules the watchtower no-challenge timeout. Competing events cancel the corresponding pending timeout. |
-| `CHALLENGE_NO_SETTLED_TX` observed | The operator records the consumed OP STOPPER and, once the stoppers of all watchtowers are consumed for that slot, dispatches `REVEAL_CLAIM_GATE_<slot>_START`. |
-| Reveal claim gate progress observed | The operator schedules `REVEAL_CLAIM_GATE_<slot>_SUCCESS` at the START height plus `claim_gate_timelock`, and dispatches `OPERATOR_WON_TX` when SUCCESS is observed. |
+| Watchtower challenge handshake observed | The owning watchtower also dispatches `CHALLENGE_SETTLED_TX_<wt>_<op>_<slot>` through full penalization when its `WT_INIT_CHALLENGE_TX` is observed. Schedules the operator no-cosign timeout; the challenged operator can cosign and, once the cosign is observed, the owning watchtower starts the matching DRP challenge. The operator also schedules the watchtower no-challenge timeout. Competing events cancel the corresponding pending timeout. |
+| `CHALLENGE_NO_SETTLED_TX` observed | Every member records the consumed OP STOPPER. The operator, once the stoppers of all watchtowers are consumed for that slot, dispatches `REVEAL_CLAIM_GATE_<slot>_START` targeted at the reveal height plus `challenge_not_settled_timelock`. |
+| Reveal claim gate START observed | The operator schedules `REVEAL_CLAIM_GATE_<slot>_SUCCESS` at the START height plus `claim_gate_timelock`. Every other member that has not seen its own OP STOPPER consumed dispatches `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>`. |
+| Reveal claim gate STOP observed | The operator cancels the scheduled SUCCESS. The watchtower that owns the STOP dispatches its `CLAIM_INIT_TX` if needed and `OP_CLAIM_STOPPED_PENALIZATION_TX_<wt>_<op>_<slot>` through full penalization. |
+| Reveal claim gate SUCCESS observed | The operator dispatches `OPERATOR_WON_TX`. |
 | DRP `START_CH` observed as external news | Cancels the watchtower no-challenge timeout for that operator/watchtower pair. |
 | DRP prover/verifier win observed as external news | Starts the appropriate operator or watchtower claim gate. |
-| Claim-gate progress observed | Schedules success after its timelock for the claimant, lets other parties stop the claim, and dispatches the relevant penalization directory when success is observed. |
+| Claim-gate progress observed | Schedules success after its timelock for the claimant, lets other parties stop the claim, and dispatches the relevant penalization directory when success is observed. When the operator claim gate succeeds, the operator also dispatches `OP_WON_CHALLENGE_TX_<wt>_<op>_<slot>` for the slot it cosigned. |
 | No-cosign or no-challenge timeout observed | Starts the claim gate for the party entitled to claim. |
 
 Two automatic routes load transactions owned by other protocol handlers:
@@ -737,6 +746,9 @@ The transaction tags and owner-specific SPV notifications are described in
 | Hook | Automatic behavior |
 | --- | --- |
 | Setup completed | Sends L2 the persisted Merkle root and txid-to-proof map. It does not dispatch a penalization transaction. |
+| `CHALLENGE_SETTLED_TX` observed | The challenged operator cancels its scheduled `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>`, which can no longer be valid. |
+| `OP_WON_CHALLENGE_TX` observed | Every member records the consumed OP STOPPER. The operator, once the stoppers of all watchtowers are consumed for that slot, dispatches `REVEAL_CLAIM_GATE_<slot>_START` from its dispute core, targeted at the reveal height plus `challenge_not_settled_timelock`. |
+| `OP_CLAIM_STOPPED_PENALIZATION_TX` observed | Same as the WT stopper consumer below: the owning watchtower starts its claim gate. |
 | WT stopper consumer observed | Only the owning WT dispatches its matching claim-start transaction in its own dispute core. The consumer spends the WT's input-not-revealed enabler and the corresponding `CLAIM_INIT_TX` WT stopper, preventing the operator from using that stopper to cancel the claim. Its single output holds `SPEEDUP_VALUE` and is locked to the WT's dispute key for CPFP. |
 | Operator-disabler directory observed | Stores `OPERATOR_PENALIZED_<op>`. Every participant other than the penalized operator attempts to dispatch, for every slot, the operator disabler, the path that prevents a later operator-won action, and the lazy-operator disabler. The lazy disablers are not part of the batch: they are dispatched afterwards, only for slots whose kickoff this node has already seen confirmed, with the kickoff height plus `short_timelock` as target height; the kickoff news of the other slots dispatch theirs. A signing or dispatch error fails the step, which is retried. |
 | Watchtower-disabler directory observed | Stores `WATCHTOWER_PENALIZED_<wt>`. Every participant other than the penalized watchtower attempts to dispatch the watchtower disabler for each operator path covered by that watchtower. |
@@ -750,7 +762,7 @@ For every watchtower, challengeable operator and slot, full penalization builds 
 `CHALLENGE_SETTLED_TX_<wt>_<op>_<slot>` and `OP_WON_CHALLENGE_TX_<wt>_<op>_<slot>`, described in "Reveal outputs and
 the operator-won claim gate". Each has a single `SPEEDUP_VALUE` output: to the watchtower's dispute key for
 `CHALLENGE_SETTLED_TX` and to the operator's dispute key for `OP_WON_CHALLENGE_TX`. Both can be requested by name;
-speedup data is returned only to the member that owns the output. Neither is dispatched automatically yet.
+speedup data is returned only to the member that owns the output. `DisputeCoreProtocol` dispatches them.
 
 ### Penalization after a stopped reveal claim
 
@@ -759,8 +771,8 @@ For every operator, slot and member that can stop the operator's reveal claim, f
 to `WT_STOPPER_CONSUMER_TX`: input 0 is vout 0 of that STOP, signed only by the watchtower's dispute key, and
 input 1 is the WT stopper of `CLAIM_INIT_TX_<wt>_<op>` through its committee leaf. Once it is mined the operator can
 no longer stop the watchtower's claim gate, so every stopped reveal claim can end in the operator's full
-penalization. Its single output holds `SPEEDUP_VALUE` for the watchtower's dispute key. It can be requested by name
-and is not dispatched automatically yet.
+penalization. Its single output holds `SPEEDUP_VALUE` for the watchtower's dispute key. `DisputeCoreProtocol`
+dispatches it when the watchtower sees its own STOP mined.
 
 ### Stop-operator-won requests
 
