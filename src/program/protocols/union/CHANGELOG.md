@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- `REVEAL_INPUT_TX_<slot>` no longer has an output timelocked by `op_won_timelock`. `OPERATOR_WON_TX` now spends output 0 of `REVEAL_CLAIM_GATE_<slot>_SUCCESS`, the SUCCESS transaction of a claim gate that starts at the reveal. The reveal outputs are: CLAIM_START (vout 0), one OP STOPPER per member, one CHALLENGE SETTLED output per member and the operator speedup. The entries of the revealing operator in both groups are unspendable dust taproot outputs (BIP-341 NUMS key). See "Reveal outputs and the operator-won claim gate" in `docs/union-protocols.md`.
+- The CLAIM_START leaf requires the operator's signature after `challenge_not_settled_timelock`, so the claim cannot start before that. Its key path stays with the committee and is spent, without waiting, by `TWO_DISPUTE_PENALIZATION_TX` and `STOP_OP_WON_TX`.
+- New transactions: `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>` and `REVEAL_CLAIM_GATE_<slot>_{START,STOP_<wt>,SUCCESS}` in the operator's dispute core; `CHALLENGE_SETTLED_TX_<wt>_<op>_<slot>` and `OP_WON_CHALLENGE_TX_<wt>_<op>_<slot>` in full penalization.
+- New `OP_CLAIM_STOPPED_PENALIZATION_TX_<wt>_<op>_<slot>` in full penalization. It spends vout 0 of `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>` (an output for the watchtower's dispute key, added before the STOP speedup) and the WT stopper of `CLAIM_INIT_TX_<wt>_<op>`, so a stopped reveal claim can end in the operator's full penalization. It is presigned but not dispatched automatically yet.
+- `WT_INIT_CHALLENGE_TX_<wt>_<op>` and `OP_CLAIM_GATE_<wt>_<op>_SUCCESS` have a new dust output at vout 1 for the committee key path, spent by `CHALLENGE_SETTLED_TX` and `OP_WON_CHALLENGE_TX`. Their marker and speedup outputs move one position; the speedup stays last.
+- `PacketSettings`: `op_won_timelock` is removed and `challenge_not_settled_timelock` is added (default 30). The default `claim_gate_timelock` goes from 6 to 18 and also applies to the reveal claim gate. Callers that serialize `PacketSettings` must be updated.
+- After a reveal the operator schedules one `CHALLENGE_NO_SETTLED_TX` per watchtower, starts the claim gate when all of them are mined, schedules SUCCESS and then dispatches `OPERATOR_WON_TX`. `CHALLENGE_SETTLED_TX`, `OP_WON_CHALLENGE_TX` and the STOP of the reveal claim gate are presigned but not dispatched automatically yet, so a watchtower challenge does not yet block the operator-won path at runtime.
+- Transaction ids of the dispute cores, full penalization and `OPERATOR_WON_TX` change, so committees must be set up again. The Union Bridge contracts and `union-bridge-client` are not updated yet.
+
 - `WT_NO_CHALLENGE_TX_<wt>_<op>` now pays a fixed fee of 4x the `estimate_fee()` estimate for its inputs and outputs (1,072 sat). It returns the rest to the watchtower's dispute key and ends with a `SPEEDUP_VALUE` output to the operator's dispute key, which is used to bump it. This replaces the zero-value `OP_RETURN` output and changes the transaction id, so dispute cores must be set up again.
 
 ### Documentation

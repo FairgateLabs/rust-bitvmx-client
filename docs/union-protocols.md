@@ -111,7 +111,11 @@ During setup, dispute core stores references to its generated covenant outputs. 
 | Scope | Name | Consumer |
 | --- | --- | --- |
 | Operator dispute-core ID | `OPERATOR_TAKE_ENABLER_<slot>` | `AcceptPeginProtocol` and `FullPenalizationProtocol` |
-| Operator dispute-core ID | `OPERATOR_WON_ENABLER_<slot>` | `AcceptPeginProtocol` and `FullPenalizationProtocol` |
+| Operator dispute-core ID | `OPERATOR_WON_ENABLER_<slot>` | `AcceptPeginProtocol` |
+| Operator dispute-core ID | `REVEAL_CLAIM_START_UTXO_<slot>` | `FullPenalizationProtocol` |
+| Operator dispute-core ID | `REVEAL_OP_STOPPER_UTXO_<slot>_<wt>` | `FullPenalizationProtocol` |
+| Operator dispute-core ID | `REVEAL_CHALLENGE_SETTLED_UTXO_<slot>_<wt>` | `FullPenalizationProtocol` |
+| Operator dispute-core ID | `REVEAL_CLAIM_STOP_UTXO_<slot>_<wt>` | `FullPenalizationProtocol` |
 | Operator dispute-core ID | `OP_INITIAL_DEPOSIT_TXID` | `FullPenalizationProtocol` |
 | Operator dispute-core ID | `OP_INITIAL_DEPOSIT_AMOUNT` | `FullPenalizationProtocol` |
 | Operator dispute-core ID | `OP_INITIAL_DEPOSIT_OUT_SCRIPT_<slot>` | `FullPenalizationProtocol` |
@@ -121,6 +125,8 @@ During setup, dispute core stores references to its generated covenant outputs. 
 | Watchtower dispute-core ID | `WT_INIT_CHALLENGE_UTXOS` | `FullPenalizationProtocol` |
 | Watchtower dispute-core ID | `WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO_<wt>_<op>` | `FullPenalizationProtocol` |
 | Watchtower dispute-core ID | `OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO_<wt>_<op>` | `FullPenalizationProtocol` |
+| Watchtower dispute-core ID | `CHALLENGE_SETTLED_ENABLER_UTXO_<wt>_<op>` | `FullPenalizationProtocol` |
+| Watchtower dispute-core ID | `OP_WON_CHALLENGE_ENABLER_UTXO_<wt>_<op>` | `FullPenalizationProtocol` |
 | DRP ID | `program_input_prev_protocol(4)` | DRP input 4: points back to the dispute-core instance carrying the cosigned pegout ID |
 | DRP ID | `program_input_prev_prefix(4)` | DRP input 4: prefix for the operator cosign pegout-ID witness words |
 | DRP ID | `program_input_prev_protocol(5)` | DRP input 5: points back to the dispute-core instance carrying the cosigned slot ID |
@@ -215,6 +221,57 @@ dispatches `CHALLENGE_TX_<slot>`. Errors reading the protocol, the stored data o
 validation result: they propagate and the news step is retried. Dispute cores created before this change have
 different outputs and transaction ids, so committees must be set up again.
 
+### Reveal outputs and the operator-won claim gate
+
+`REVEAL_INPUT_TX_<slot>` has no timelocked operator-won output. `OPERATOR_WON_TX` spends an output of the SUCCESS
+transaction of a claim gate that starts at the reveal, so the operator can only win after every watchtower either
+did not challenge or lost its challenge. For a committee of `N` members the reveal outputs are:
+
+| Vout | Output | Spend paths |
+| --- | --- | --- |
+| 0 | CLAIM_START | Key path (committee): `TWO_DISPUTE_PENALIZATION_TX` and `STOP_OP_WON_TX`, valid immediately. Leaf: the operator's signature after `challenge_not_settled_timelock`, spent by `REVEAL_CLAIM_GATE_<slot>_START`. |
+| 1 to N | OP STOPPER of member `vout - 1` | Committee leaf, presigned for `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>`, `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>` and `OP_WON_CHALLENGE_TX_<wt>_<op>_<slot>`. |
+| N+1 to 2N | CHALLENGE SETTLED of member `vout - N - 1` | Key path (committee): `CHALLENGE_SETTLED_TX_<wt>_<op>_<slot>`. Leaf: committee signature after `challenge_not_settled_timelock`, spent by `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>`. |
+| 2N+1 | Operator speedup | |
+
+The entries of the revealing operator in both groups are dust taproot outputs on the BIP-341 NUMS key with no leaves.
+Nobody can spend them; they keep one output per member in each group.
+
+The claim gate transactions belong to the operator's dispute core:
+
+- `REVEAL_CLAIM_GATE_<slot>_START` spends CLAIM_START. Its output 0 has a committee leaf (STOP) and a
+  `claim_gate_timelock` leaf (SUCCESS).
+- `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>` spends the OP STOPPER of `<wt>` and the START output. It exists for every
+  member except the operator. Vout 0 pays `SPEEDUP_VALUE` to that member's dispute key and is reserved as the enabler
+  of `OP_CLAIM_STOPPED_PENALIZATION_TX_<wt>_<op>_<slot>`; vout 1 is that member's speedup. While a stopper is
+  unspent, a started claim can be stopped.
+- `REVEAL_CLAIM_GATE_<slot>_SUCCESS` spends the START output after `claim_gate_timelock`. Its output 0 is
+  `OPERATOR_WON_ENABLER_<slot>`, a leaf of the take aggregated key that `OPERATOR_WON_TX` spends without a timelock.
+  Its value is the amount the former reveal output had, so the operator-won amounts do not change.
+- `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>` spends the OP STOPPER of `<wt>` (input 0) and the CHALLENGE SETTLED output
+  of `<wt>` (input 1), the latter after `challenge_not_settled_timelock`. Its only output is an operator speedup.
+
+The operator consumes the OP STOPPER of a watchtower in one of two ways:
+
+1. The watchtower does not challenge: `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>` after `challenge_not_settled_timelock`.
+2. The watchtower challenges: `WT_INIT_CHALLENGE_TX_<wt>_<op>` has, at vout 1, a dust output for the committee key
+   path. `CHALLENGE_SETTLED_TX_<wt>_<op>_<slot>` (FullPenalization) spends it together with the CHALLENGE SETTLED
+   output, which removes the `CHALLENGE_NO_SETTLED_TX` path. The operator then has to win the challenge:
+   `OP_CLAIM_GATE_<wt>_<op>_SUCCESS` has, at vout 1, a dust output for the committee key path, and
+   `OP_WON_CHALLENGE_TX_<wt>_<op>_<slot>` (FullPenalization) spends it together with the OP STOPPER.
+
+`WT_INIT_CHALLENGE_TX` and the claim gates of `CLAIM_INIT_TX` exist once per watchtower/operator pair, so the
+settlement transactions of every slot spend the same enabler output and only the ones of the revealed slot can be
+valid. The watchtower must confirm `WT_INIT_CHALLENGE_TX` and `CHALLENGE_SETTLED_TX` within
+`challenge_not_settled_timelock` blocks of the reveal; after that the operator can use `CHALLENGE_NO_SETTLED_TX`.
+
+`PacketSettings::default()` carries the mainnet values: `challenge_not_settled_timelock` 30 and `claim_gate_timelock`
+18. `claim_gate_timelock` is shared with the claim gates of `CLAIM_INIT_TX`. `op_won_timelock` no longer exists.
+
+Runtime status: the operator side of the no-challenge path is automatic (see the hooks below). The watchtower side
+(`CHALLENGE_SETTLED_TX` after a challenge, `STOP_<wt>` against an early claim) and `OP_WON_CHALLENGE_TX` after a won
+challenge are built and presigned but not dispatched automatically yet.
+
 ### Automatic dispatch hooks
 
 The protocol is event driven. The following describes dispatch behavior without detailing transaction structure:
@@ -225,8 +282,10 @@ The protocol is event driven. The following describes dispatch behavior without 
 | Reimbursement kickoff observed | The monitored operator schedules its operator-take path after the long timelock. Other members validate the registered advance-funds data and either schedule a challenge after the short timelock or, if the operator is already penalized, schedule the lazy disabler for that slot at the kickoff height plus the short timelock (no challenge is dispatched for a penalized operator). An SPV notification is also sent to the configured L2 component. |
 | Challenge observed | The challenged operator cancels its pending operator-take dispatch and reveals the committed input. Other members schedule the input-not-revealed fallback. |
 | Input not revealed observed | Every remaining member dispatches its `CLAIM_INIT_TX` if needed and its `WT_STOPPER_CONSUMER_TX_<wt>_<op>_<slot>` through full penalization. The challenged operator takes no action. |
-| Reveal observed | The operator schedules its operator-won path. Watchtowers cancel input-not-revealed and start the watchtower/operator challenge handshake, unless penalization state requires a disabler. A second concurrent reveal triggers the double-reveal penalization path. |
+| Reveal observed | The operator schedules one `CHALLENGE_NO_SETTLED_TX_<slot>_<wt>` per watchtower at the reveal height plus `challenge_not_settled_timelock`. Watchtowers cancel input-not-revealed and start the watchtower/operator challenge handshake, unless penalization state requires a disabler. A second concurrent reveal triggers the double-reveal penalization path. |
 | Watchtower challenge handshake observed | Schedules the operator no-cosign timeout; the challenged operator can cosign and, once the cosign is observed, the owning watchtower starts the matching DRP challenge. The operator also schedules the watchtower no-challenge timeout. Competing events cancel the corresponding pending timeout. |
+| `CHALLENGE_NO_SETTLED_TX` observed | The operator records the consumed OP STOPPER and, once the stoppers of all watchtowers are consumed for that slot, dispatches `REVEAL_CLAIM_GATE_<slot>_START`. |
+| Reveal claim gate progress observed | The operator schedules `REVEAL_CLAIM_GATE_<slot>_SUCCESS` at the START height plus `claim_gate_timelock`, and dispatches `OPERATOR_WON_TX` when SUCCESS is observed. |
 | DRP `START_CH` observed as external news | Cancels the watchtower no-challenge timeout for that operator/watchtower pair. |
 | DRP prover/verifier win observed as external news | Starts the appropriate operator or watchtower claim gate. |
 | Claim-gate progress observed | Schedules success after its timelock for the claimant, lets other parties stop the claim, and dispatches the relevant penalization directory when success is observed. |
@@ -295,11 +354,11 @@ The participant list must use the same ordering as `Committee.members`. That ord
 
 | Scope | Name | Type | Supplied by | Meaning |
 | --- | --- | --- | --- | --- |
-| `GLOBAL_SETTINGS_UUID` | `union_settings` | JSON-encoded `UnionSettings` | Union application/configuration | Provides the stream settings selected by the committee's denomination, including the request-peg-in, operator-take, and operator-won timelocks. |
+| `GLOBAL_SETTINGS_UUID` | `union_settings` | JSON-encoded `UnionSettings` | Union application/configuration | Provides the stream settings selected by the committee's denomination, including the request-peg-in and operator-take timelocks. |
 | `committee_id` | `committee` | JSON-encoded `Committee` | Dispute-core/committee setup | Supplies the ordered members, roles, dispute keys, stream denomination, and required peg-in confirmations. |
 | accept-pegin ID | `pegin_request` | JSON-encoded `PegInRequest` | Peg-in acceptance orchestration | Describes the external peg-in and the Union slot accepting it. |
 | Each operator's dispute-core ID | `OPERATOR_TAKE_ENABLER_<slot>` | `Utxo` | `DisputeCoreProtocol` | Connects the slot's normal reimbursement path to that operator's take action. |
-| Each operator's dispute-core ID | `OPERATOR_WON_ENABLER_<slot>` | `Utxo` | `DisputeCoreProtocol` | Connects the slot's successful dispute/reveal path to that operator's won action. |
+| Each operator's dispute-core ID | `OPERATOR_WON_ENABLER_<slot>` | `Utxo` | `DisputeCoreProtocol` | Output 0 of `REVEAL_CLAIM_GATE_<slot>_SUCCESS`. Connects the slot's successful reveal claim to that operator's won action, with no timelock on the input. |
 
 `PegInRequest` contains:
 
@@ -601,7 +660,10 @@ For every operator, setup reads these values from that operator's dispute-core I
 | `OP_INITIAL_DEPOSIT_AMOUNT` | `Amount` | Reconstructs the per-slot initial-deposit references. |
 | `OP_INITIAL_DEPOSIT_OUT_SCRIPT_<slot>` | JSON-encoded script collection | Reconstructs each slot's initial-deposit output. |
 | `OPERATOR_TAKE_ENABLER_<slot>` | `Utxo` | Connects penalization to the slot's reimbursement path. |
-| `OPERATOR_WON_ENABLER_<slot>` | `Utxo` | Connects penalization to the slot's reveal/operator-won path. |
+| `REVEAL_CLAIM_START_UTXO_<slot>` | `Utxo` | CLAIM_START output of the slot's reveal. `STOP_OP_WON_TX` spends its key path. |
+| `REVEAL_OP_STOPPER_UTXO_<slot>_<wt>` | `Utxo` | OP STOPPER of a watchtower in the slot's reveal, spent by `OP_WON_CHALLENGE_TX`. |
+| `REVEAL_CHALLENGE_SETTLED_UTXO_<slot>_<wt>` | `Utxo` | CHALLENGE SETTLED output of a watchtower in the slot's reveal, spent by `CHALLENGE_SETTLED_TX`. |
+| `REVEAL_CLAIM_STOP_UTXO_<slot>_<wt>` | `Utxo` | Vout 0 of `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>`, spent by `OP_CLAIM_STOPPED_PENALIZATION_TX`. |
 | `OP_DISABLER_DIRECTORY_UTXO` | `Utxo` | Funds the operator-disabler directory. |
 | `INPUT_NOT_REVEALED_ENABLER_<slot>_<member>` | `Utxo` | Supplies each member's dispute-key output from `INPUT_NOT_REVEALED_TX`. These outputs enable stopper consumers and are reserved for that purpose rather than offered directly for CPFP. |
 
@@ -614,6 +676,8 @@ For every member acting as a watchtower against an operator, setup reads these v
 | `CLAIM_INIT_UTXOS` | JSON-encoded `Vec<Option<ClaimInitUtxos>>` | Supplies the WT and OP stoppers from each `CLAIM_INIT_TX`. Full penalization imports these references once for both watchtower disablers and WT stopper consumers. |
 | `WT_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO_<wt>_<op>` | `Utxo` | Authorizes the operator-disabler directory after the watchtower wins its claim. |
 | `OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO_<wt>_<op>` | `Utxo` | Authorizes the watchtower-disabler directory after the operator wins its claim. |
+| `CHALLENGE_SETTLED_ENABLER_UTXO_<wt>_<op>` | `Utxo` | Vout 1 of `WT_INIT_CHALLENGE_TX_<wt>_<op>`, spent by `CHALLENGE_SETTLED_TX`. |
+| `OP_WON_CHALLENGE_ENABLER_UTXO_<wt>_<op>` | `Utxo` | Vout 1 of `OP_CLAIM_GATE_<wt>_<op>_SUCCESS`, spent by `OP_WON_CHALLENGE_TX`. |
 
 All per-slot collections must match `Committee.packet_size`, and all per-member collections and indices must match the stable committee ordering.
 
@@ -680,7 +744,28 @@ The transaction tags and owner-specific SPV notifications are described in
 
 The first directory transaction is dispatched by `DisputeCoreProtocol` after the corresponding claim gate succeeds. Individual disablers may also be requested by dispute core when it detects an already-penalized member during reimbursement, reveal, or cosign processing.
 
+### Challenge settlement transactions
+
+For every watchtower, challengeable operator and slot, full penalization builds and presigns
+`CHALLENGE_SETTLED_TX_<wt>_<op>_<slot>` and `OP_WON_CHALLENGE_TX_<wt>_<op>_<slot>`, described in "Reveal outputs and
+the operator-won claim gate". Each has a single `SPEEDUP_VALUE` output: to the watchtower's dispute key for
+`CHALLENGE_SETTLED_TX` and to the operator's dispute key for `OP_WON_CHALLENGE_TX`. Both can be requested by name;
+speedup data is returned only to the member that owns the output. Neither is dispatched automatically yet.
+
+### Penalization after a stopped reveal claim
+
+For every operator, slot and member that can stop the operator's reveal claim, full penalization builds
+`OP_CLAIM_STOPPED_PENALIZATION_TX_<wt>_<op>_<slot>`. It follows `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>` and is analogous
+to `WT_STOPPER_CONSUMER_TX`: input 0 is vout 0 of that STOP, signed only by the watchtower's dispute key, and
+input 1 is the WT stopper of `CLAIM_INIT_TX_<wt>_<op>` through its committee leaf. Once it is mined the operator can
+no longer stop the watchtower's claim gate, so every stopped reveal claim can end in the operator's full
+penalization. Its single output holds `SPEEDUP_VALUE` for the watchtower's dispute key. It can be requested by name
+and is not dispatched automatically yet.
+
 ### Stop-operator-won requests
+
+`STOP_OP_WON_TX` spends the key path of the reveal's CLAIM_START output, which is valid as soon as the reveal is
+mined, while the operator has to wait `challenge_not_settled_timelock` to start the claim.
 
 `DisputeCoreProtocol` can request `STOP_OP_WON_TX_<wt>_<op>_<slot>` by name when it observes the reveal of an operator that is already penalized. The directory fan-out registers the same transaction for every slot; if the reveal was not mined yet at that time, the registration fails and is sent again when the reveal is observed.
 

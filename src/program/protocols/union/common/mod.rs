@@ -629,6 +629,36 @@ pub fn get_reveal_output_value(members_count: usize) -> u64 {
     reveal_output_value
 }
 
+/// x coordinate of the BIP-341 NUMS point `H`. Nobody knows its discrete logarithm.
+const NUMS_X_ONLY_KEY: &str = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
+
+/// Dust taproot output that nobody can spend: its internal key is the BIP-341 NUMS point and it
+/// has no script leaves. It keeps one output per member in groups where a member has no output of
+/// its own, and it is the same for every participant so transaction ids match.
+pub fn unspendable_placeholder_output() -> Result<OutputType, BitVMXError> {
+    let key: PublicKey = format!("02{NUMS_X_ONLY_KEY}").parse().map_err(|e| {
+        BitVMXError::InvalidParameter(format!("Invalid NUMS key for placeholder output: {e}"))
+    })?;
+    Ok(OutputType::taproot(
+        OutputType::generic_dust_limit(None).to_sat(),
+        &key,
+        &[],
+    )?)
+}
+
+/// REVEAL_INPUT_TX output layout for a committee of `members_count` members: the CLAIM_START
+/// output, one OP STOPPER per member, one CHALLENGE SETTLED output per member and the operator
+/// speedup. The entries of the revealing operator in both groups are unspendable placeholders.
+pub const REVEAL_CLAIM_START_VOUT: usize = 0;
+
+pub fn reveal_op_stopper_vout(member_index: usize) -> usize {
+    REVEAL_CLAIM_START_VOUT + 1 + member_index
+}
+
+pub fn reveal_challenge_settled_vout(members_count: usize, member_index: usize) -> usize {
+    REVEAL_CLAIM_START_VOUT + 1 + members_count + member_index
+}
+
 pub fn get_op_disabler_directory_output_value(members_count: usize) -> u64 {
     (SPEEDUP_VALUE * members_count as u64 + estimate_fee(2, members_count, 1)) / 2
 }

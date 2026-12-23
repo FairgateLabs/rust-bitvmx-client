@@ -33,6 +33,26 @@ pub const OP_CLAIM_SUCCESS_DISABLER_DIRECTORY_UTXO: &str =
 pub const WT_INIT_CHALLENGE_UTXOS: &str = "WT_INIT_CHALLENGE_UTXOS";
 pub const CLAIM_INIT_UTXOS: &str = "CLAIM_INIT_UTXOS";
 pub const INPUT_NOT_REVEALED_ENABLER: &str = "INPUT_NOT_REVEALED_ENABLER";
+/// CLAIM_START output (vout 0) of `REVEAL_INPUT_TX_<slot>`, indexed by slot. Its key path is
+/// spent by `TWO_DISPUTE_PENALIZATION_TX` and `STOP_OP_WON_TX`.
+pub const REVEAL_CLAIM_START_UTXO: &str = "REVEAL_CLAIM_START_UTXO";
+/// OP STOPPER output of `REVEAL_INPUT_TX_<slot>` for a watchtower, indexed by slot and watchtower.
+pub const REVEAL_OP_STOPPER_UTXO: &str = "REVEAL_OP_STOPPER_UTXO";
+/// CHALLENGE SETTLED output of `REVEAL_INPUT_TX_<slot>` for a watchtower, indexed by slot and
+/// watchtower.
+pub const REVEAL_CHALLENGE_SETTLED_UTXO: &str = "REVEAL_CHALLENGE_SETTLED_UTXO";
+/// Output of `WT_INIT_CHALLENGE_TX_<wt>_<op>` spent by `CHALLENGE_SETTLED_TX`, indexed by
+/// watchtower and operator.
+pub const CHALLENGE_SETTLED_ENABLER_UTXO: &str = "CHALLENGE_SETTLED_ENABLER_UTXO";
+/// Output of `OP_CLAIM_GATE_<wt>_<op>_SUCCESS` spent by `OP_WON_CHALLENGE_TX`, indexed by
+/// watchtower and operator.
+pub const OP_WON_CHALLENGE_ENABLER_UTXO: &str = "OP_WON_CHALLENGE_ENABLER_UTXO";
+/// Vout 0 of `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>`, indexed by slot and watchtower. It pays the
+/// watchtower's dispute key and is spent by `OP_CLAIM_STOPPED_PENALIZATION_TX`.
+pub const REVEAL_CLAIM_STOP_UTXO: &str = "REVEAL_CLAIM_STOP_UTXO";
+/// Set (indexed by slot and watchtower) in the operator's dispute core once the OP STOPPER of that
+/// watchtower was consumed for the revealed slot.
+pub const REVEAL_OP_STOPPER_CONSUMED: &str = "REVEAL_OP_STOPPER_CONSUMED";
 pub const OP_COSIGN_UTXOS: &str = "OP_COSIGN_UTXOS";
 pub const PAIRWISE_DISPUTE_KEY: &str = "PAIRWISE_DISPUTE_KEY";
 pub const OPERATOR_PENALIZED: &str = "OPERATOR_PENALIZED";
@@ -95,6 +115,18 @@ pub const OP_COSIGN_TX: &str = "OP_COSIGN_TX";
 pub const OP_NO_COSIGN_TX: &str = "OP_NO_COSIGN_TX";
 pub const WT_NO_CHALLENGE_TX: &str = "WT_NO_CHALLENGE_TX";
 pub const STOP_OP_WON_TX: &str = "STOP_OP_WON_TX";
+/// Claim gate started from `REVEAL_INPUT_TX_<slot>`, indexed by slot. Its SUCCESS transaction
+/// enables `OPERATOR_WON_TX`.
+pub const REVEAL_CLAIM_GATE: &str = "REVEAL_CLAIM_GATE";
+/// Indexed by slot and watchtower inside the operator's dispute core.
+pub const CHALLENGE_NO_SETTLED_TX: &str = "CHALLENGE_NO_SETTLED_TX";
+/// Indexed by watchtower, challenged operator, and packet slot.
+pub const CHALLENGE_SETTLED_TX: &str = "CHALLENGE_SETTLED_TX";
+/// Indexed by watchtower, challenged operator, and packet slot.
+pub const OP_WON_CHALLENGE_TX: &str = "OP_WON_CHALLENGE_TX";
+/// Indexed by watchtower, stopped operator, and packet slot. Follows
+/// `REVEAL_CLAIM_GATE_<slot>_STOP_<wt>` and consumes the WT stopper of `CLAIM_INIT_TX_<wt>_<op>`.
+pub const OP_CLAIM_STOPPED_PENALIZATION_TX: &str = "OP_CLAIM_STOPPED_PENALIZATION_TX";
 /// Indexed by watchtower, challenged operator, and packet slot.
 pub const WT_STOPPER_CONSUMER_TX: &str = "WT_STOPPER_CONSUMER_TX";
 
@@ -453,8 +485,14 @@ pub struct PacketSettings {
     pub reject_pegin_confirmations: u32,
     pub short_timelock: u16,
     pub long_timelock: u16,
-    pub op_won_timelock: u16,
+    /// Blocks between a claim gate START and its SUCCESS, for the claim gates of `CLAIM_INIT_TX`
+    /// and for the claim gate of `REVEAL_INPUT_TX`. 18 blocks in mainnet.
     pub claim_gate_timelock: u16,
+    /// Blocks after `REVEAL_INPUT_TX` before the operator can spend a CHALLENGE SETTLED output
+    /// with `CHALLENGE_NO_SETTLED_TX` or start the reveal claim gate. A watchtower that challenges
+    /// has to confirm `WT_INIT_CHALLENGE_TX` and `CHALLENGE_SETTLED_TX` within it. About 30 blocks
+    /// in mainnet.
+    pub challenge_not_settled_timelock: u16,
     pub input_not_revealed_timelock: u16,
     /// Blocks after `WT_INIT_CHALLENGE_TX` before `OP_NO_COSIGN_TX` is valid. The operator
     /// dispatches `OP_COSIGN_TX` once `WT_INIT_CHALLENGE_TX` has `pegin_confirmations`, so it has
@@ -477,8 +515,8 @@ impl Default for PacketSettings {
             reject_pegin_confirmations: 1,
             short_timelock: 6,
             long_timelock: 12,
-            op_won_timelock: 250,
-            claim_gate_timelock: 6,
+            claim_gate_timelock: 18,
+            challenge_not_settled_timelock: 30,
             input_not_revealed_timelock: 14,
             op_no_cosign_timelock: 12,
             wt_no_challenge_timelock: 12,

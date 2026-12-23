@@ -49,6 +49,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const OP_WON_REVEAL_INPUT_INDEX: usize = 1;
+/// Reference, indexed by operator, to the SUCCESS transaction of the claim gate that starts at
+/// the operator's REVEAL_INPUT_TX. Its output enables OPERATOR_WON_TX.
+const REVEAL_CLAIM_SUCCESS_TX: &str = "REVEAL_CLAIM_SUCCESS_TX";
+/// Take aggregated key leaf of the reveal claim gate SUCCESS output.
 const OP_WON_REVEAL_INPUT_LEAF: usize = 0;
 const OP_WON_PEGIN_INPUT_INDEX: usize = 0;
 const OP_TAKE_REIMBURSEMENT_INPUT_INDEX: usize = 1;
@@ -276,12 +280,14 @@ impl ProtocolHandler for AcceptPegInProtocol {
             // Operator won transaction data
             let operator_won_enabler =
                 self.operator_won_enabler(context, dispute_protocol_id, pegin_request.slot_index)?;
-            let reveal_tx_name = &format!("REVEAL_TX_OP_{}", operator_index);
+            // The won enabler is an output of the SUCCESS transaction of the claim gate that
+            // starts at the operator's REVEAL_INPUT_TX.
+            let won_success_tx_name = &indexed_name(REVEAL_CLAIM_SUCCESS_TX, operator_index);
 
             // Create won enabler transaction reference
             create_transaction_reference(
                 &mut protocol,
-                reveal_tx_name,
+                won_success_tx_name,
                 &mut vec![operator_won_enabler.clone()],
             )?;
 
@@ -292,9 +298,8 @@ impl ProtocolHandler for AcceptPegInProtocol {
                 &dispute_key,
                 speedup_key,
                 pegin_request_txid,
-                reveal_tx_name,
+                won_success_tx_name,
                 operator_won_enabler.clone(),
-                &settings,
             )?;
         }
 
@@ -640,9 +645,8 @@ impl AcceptPegInProtocol {
         dispute_key: &PublicKey,
         speedup_key: &PublicKey,
         pegin_txid: Txid,
-        reveal_tx_name: &str,
+        won_success_tx_name: &str,
         won_enabler: PartialUtxo,
-        settings: &PacketSettings,
     ) -> Result<(), BitVMXError> {
         // Operator won transaction
         let operator_won_tx_name = &indexed_name(OPERATOR_WON_TX, operator_index);
@@ -654,10 +658,11 @@ impl AcceptPegInProtocol {
         let operator_output_amount =
             self.checked_sub(operator_input_amount, P2TR_FEE + SPEEDUP_VALUE)?;
 
-        // Input from try take 2 with timelock
+        // Input from the SUCCESS transaction of the reveal claim gate. The waiting periods are
+        // enforced by the claim gate, so this input has no timelock.
         protocol.add_connection(
             "reveal_conn",
-            reveal_tx_name,
+            won_success_tx_name,
             OutputSpec::Index(won_enabler.1 as usize),
             operator_won_tx_name,
             InputSpec::Auto(
@@ -666,7 +671,7 @@ impl AcceptPegInProtocol {
                     leaf: OP_WON_REVEAL_INPUT_LEAF,
                 },
             ),
-            Some(settings.op_won_timelock),
+            None,
             Some(won_enabler.0),
         )?;
 

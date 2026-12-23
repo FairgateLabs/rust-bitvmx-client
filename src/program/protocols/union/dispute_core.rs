@@ -18,12 +18,14 @@ use crate::{
                     get_dispute_channel_pid, get_dispute_core_pid, get_dispute_pair_key_name,
                     get_full_penalization_pid, get_initial_deposit_output_type, get_my_idx,
                     get_op_disabler_directory_output_value, get_reveal_output_value, indexed_name,
-                    lazy_disabler_height, load_penalized_member, save_kickoff_height,
-                    send_dispute_tx_notification, set_my_idx, triple_indexed_name,
-                    InputSigningInfo, WinternitzData,
+                    lazy_disabler_height, load_penalized_member, reveal_challenge_settled_vout,
+                    reveal_op_stopper_vout, save_kickoff_height, send_dispute_tx_notification,
+                    set_my_idx, triple_indexed_name, unspendable_placeholder_output,
+                    InputSigningInfo, WinternitzData, REVEAL_CLAIM_START_VOUT,
                 },
                 dispute_core_claim_gate::{
                     ClaimGateAction, CLAIM_GATE_INIT_STOPPER_COMMITTEE_LEAF,
+                    CLAIM_GATE_START_SUCCESS_LEAF,
                 },
                 dispute_transaction_tree::validate_member_count,
                 scripts,
@@ -50,8 +52,8 @@ use protocol_builder::{
     builder::Protocol,
     graph::graph::GraphOptions,
     scripts::{
-        op_return_script, timelock, verify_signature, verify_winternitz_signature_timelock,
-        ProtocolScript, SignMode,
+        check_aggregated_signature, op_return_script, timelock, verify_signature,
+        verify_winternitz_signature_timelock, ProtocolScript, SignMode,
     },
     types::{
         connection::{InputSpec, OutputSpec},
@@ -132,6 +134,23 @@ const WT_INIT_CHALLENGE_TX_TIMELOCK_LEAF: usize = 1;
 pub const WT_INIT_CHALLENGE_TX_COSIGN_DISABLER_LEAF: usize = 2;
 
 const WT_INIT_CHALLENGE_COSIGN_VOUT: u32 = 0;
+/// Output of WT_INIT_CHALLENGE_TX spent by CHALLENGE_SETTLED_TX. It only exists once the
+/// watchtower has started the challenge.
+const WT_INIT_CHALLENGE_SETTLED_ENABLER_VOUT: u32 = 1;
+/// Output of OP_CLAIM_GATE_<wt>_<op>_SUCCESS spent by OP_WON_CHALLENGE_TX. Vout 0 is the
+/// penalization action output.
+const OP_CLAIM_SUCCESS_WON_CHALLENGE_VOUT: u32 = 1;
+
+// REVEAL_INPUT_TX claim gate. The CLAIM_START output has a single leaf, spent by START. The
+// CHALLENGE SETTLED outputs have a single leaf, spent by CHALLENGE_NO_SETTLED_TX.
+const REVEAL_CLAIM_START_LEAF: usize = 0;
+const REVEAL_CHALLENGE_NOT_SETTLED_LEAF: usize = 0;
+const REVEAL_OP_STOPPER_LEAF: usize = 0;
+/// Output of the reveal claim gate STOP transaction reserved for
+/// OP_CLAIM_STOPPED_PENALIZATION_TX. The watchtower speedup follows it.
+const REVEAL_CLAIM_STOP_ENABLER_VOUT: u32 = 0;
+/// Output of the reveal claim gate SUCCESS transaction that enables OPERATOR_WON_TX.
+const REVEAL_CLAIM_SUCCESS_WON_VOUT: u32 = 0;
 
 // CLAIM_INIT_TX output layout. Vouts 0..=4 are produced by the two ClaimGate::new calls in
 // create_claim_init: the WT gate adds the exclusive success output (0), its start output (1) and
@@ -161,6 +180,24 @@ enum RevealReaction {
     StopDispatched,
     /// STOP_OP_WON_TX could not be dispatched, so the reveal was challenged.
     ChallengeDispatched { stop_error: String },
+}
+
+/// Output types of the claim gate that starts at REVEAL_INPUT_TX. They are the same for every
+/// slot of an operator.
+#[derive(Clone)]
+struct RevealOutputs {
+    /// REVEAL_INPUT_TX vout 0. Key path: TWO_DISPUTE_PENALIZATION_TX and STOP_OP_WON_TX. Leaf:
+    /// the operator after `challenge_not_settled_timelock`, spent by the gate START.
+    claim_start: OutputType,
+    /// START vout 0. Leaves: committee signature (STOP) and `claim_gate_timelock` (SUCCESS).
+    start: OutputType,
+    /// REVEAL_INPUT_TX OP STOPPER of a watchtower.
+    op_stopper: OutputType,
+    /// REVEAL_INPUT_TX CHALLENGE SETTLED output of a watchtower. Key path: CHALLENGE_SETTLED_TX.
+    /// Leaf: CHALLENGE_NO_SETTLED_TX after `challenge_not_settled_timelock`.
+    challenge_settled: OutputType,
+    /// SUCCESS vout 0, spent by OPERATOR_WON_TX with the take aggregated key.
+    won_enabler: OutputType,
 }
 
 enum DisputeCoreTxType {
@@ -533,17 +570,8 @@ impl ProtocolHandler for DisputeCoreProtocol {
             settings,
         )?;
 
-        let operator_won_script = timelock(
-            settings.op_won_timelock,
-            &committee.take_aggregated_key,
-            SignMode::Aggregate,
-        );
-
-        let mut reveal_output: OutputType = OutputType::taproot(
-            get_reveal_output_value(committee.members.len()),
-            &committee.dispute_aggregated_key,
-            &[operator_won_script],
-        )?;
+        let reveal_outputs =
+            self.reveal_outputs(&committee, &keys, dispute_core_data.member_index)?;
 
         // If member is an operator create Operator initial deposit and dispute cores
         if member.role == ParticipantRole::Prover {
@@ -561,7 +589,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
                     &keys,
                     reimbursement_outputs[i].clone(),
                     context,
-                    &reveal_output,
+                    &reveal_outputs,
                     &settings,
                 )?;
 
@@ -604,7 +632,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
                 context,
                 &committee,
                 &mut reimbursement_outputs,
-                &mut reveal_output,
+                &reveal_outputs,
             )?;
         }
 
@@ -664,6 +692,12 @@ impl ProtocolHandler for DisputeCoreProtocol {
         {
             let action = ClaimGateAction::Start;
             Ok(self.claim_gate_tx(context, name, &action.inputs(), action.with_speedup())?)
+        } else if name.starts_with(CHALLENGE_NO_SETTLED_TX) {
+            Ok(self.claim_gate_tx(context, name, &Self::challenge_no_settled_inputs(), true)?)
+        } else if name.starts_with(REVEAL_CLAIM_GATE) && name.ends_with(CLAIM_GATE_START) {
+            Ok(self.claim_gate_tx(context, name, &Self::reveal_claim_start_inputs(), true)?)
+        } else if name.starts_with(REVEAL_CLAIM_GATE) && name.ends_with(CLAIM_GATE_SUCCESS) {
+            Ok(self.claim_gate_tx(context, name, &Self::reveal_claim_success_inputs(), true)?)
         } else {
             Err(BitVMXError::InvalidTransactionName(name.to_string()))
         }
@@ -754,6 +788,10 @@ impl ProtocolHandler for DisputeCoreProtocol {
             self.handle_wt_claim_gate_txs(program_context, &tx_name, &tx_status)?;
         } else if tx_name.starts_with(OP_CLAIM_GATE) {
             self.handle_op_claim_gate_txs(program_context, &tx_name, &tx_status)?;
+        } else if tx_name.starts_with(CHALLENGE_NO_SETTLED_TX) {
+            self.handle_challenge_no_settled_tx(program_context, &tx_name)?;
+        } else if tx_name.starts_with(REVEAL_CLAIM_GATE) {
+            self.handle_reveal_claim_gate_txs(program_context, &tx_name, &tx_status)?;
         } else if tx_name.starts_with(OP_NO_COSIGN_TX) {
             self.handle_op_no_cosign_tx(program_context, &tx_name)?;
         } else if tx_name.starts_with(WT_NO_CHALLENGE_TX) {
@@ -1172,6 +1210,14 @@ impl DisputeCoreProtocol {
                 None,
             )?;
 
+            // Vout 1 enables CHALLENGE_SETTLED_TX (FullPenalization), which spends it by key path
+            // together with the CHALLENGE SETTLED output of the operator's reveal. It only
+            // exists once the watchtower has started the challenge.
+            protocol.add_transaction_output(
+                &init_challenge_name,
+                &Self::committee_key_path_output(committee)?,
+            )?;
+
             // Keep the spendable output at vout 0 and the WT speedup last. These markers
             // are part of the transaction before fees, txids and signatures are computed.
             protocol.add_transaction_output(
@@ -1252,6 +1298,16 @@ impl DisputeCoreProtocol {
             disabler_directory_funds_output,
             op_cosign_outputs,
         ))
+    }
+
+    /// Dust output that only the committee can spend, through the key path of the dispute
+    /// aggregated key.
+    fn committee_key_path_output(committee: &Committee) -> Result<OutputType, BitVMXError> {
+        Ok(OutputType::taproot(
+            dust_value(),
+            &committee.dispute_aggregated_key,
+            &[],
+        )?)
     }
 
     fn dispute_transaction_marker(
@@ -1361,11 +1417,12 @@ impl DisputeCoreProtocol {
             Some(vec![key_pair]),
             settings.claim_gate_timelock,
             1, // Single output to connect to FullPenalization
-            vec![Self::dispute_transaction_marker(
-                *b"OW",
-                data.member_index,
-                op_index,
-            )?],
+            vec![
+                // Vout 1 enables OP_WON_CHALLENGE_TX (FullPenalization), which lets the operator
+                // consume the OP STOPPER of this watchtower in its reveal.
+                Self::committee_key_path_output(committee)?,
+                Self::dispute_transaction_marker(*b"OW", data.member_index, op_index)?,
+            ],
             false,
             wt_claim_gate.exclusive_success_vout,
         )?;
@@ -1564,7 +1621,7 @@ impl DisputeCoreProtocol {
         keys: &Vec<ParticipantKeys>,
         reimbursement_output: OutputType,
         context: &ProgramContext<BC>,
-        reveal_output: &OutputType,
+        reveal_outputs: &RevealOutputs,
         settings: &PacketSettings,
     ) -> Result<(), BitVMXError> {
         // Operator keys
@@ -1700,7 +1757,15 @@ impl DisputeCoreProtocol {
             None,
         )?;
 
-        protocol.add_transaction_output(&reveal_input, reveal_output)?;
+        self.create_reveal_claim_gate(
+            protocol,
+            committee,
+            keys,
+            dispute_core_index,
+            dispute_core_data.member_index,
+            settings,
+            reveal_outputs,
+        )?;
 
         protocol.add_connection(
             "input_not_revealed",
@@ -1718,6 +1783,280 @@ impl DisputeCoreProtocol {
             dispute_core_index,
             dispute_core_data.member_index,
             committee,
+        )?;
+
+        Ok(())
+    }
+
+    /// Output types of the claim gate that starts at REVEAL_INPUT_TX for operator `op_index`.
+    fn reveal_outputs(
+        &self,
+        committee: &Committee,
+        keys: &Vec<ParticipantKeys>,
+        op_index: usize,
+    ) -> Result<RevealOutputs, BitVMXError> {
+        let settings = &committee.settings;
+        let aggregated = &committee.dispute_aggregated_key;
+        let op_speedup_key = keys[op_index].get_public(SPEEDUP_KEY)?;
+        let fee_and_dust = CLAIM_GATE_FEE + dust_value();
+
+        // OPERATOR_WON_TX belongs to AcceptPegin, which signs with the take aggregated key. The
+        // value keeps the amount the previous reveal output contributed to OPERATOR_WON_TX.
+        let won_enabler = OutputType::taproot(
+            get_reveal_output_value(committee.members.len()),
+            aggregated,
+            &[verify_signature(
+                &committee.take_aggregated_key,
+                SignMode::Aggregate,
+            )?],
+        )?;
+        let won_value = won_enabler.get_value_or_err()?.to_sat();
+
+        // SUCCESS pays the won enabler and the operator speedup.
+        let start = OutputType::taproot(
+            fee_and_dust + won_value,
+            aggregated,
+            &[
+                check_aggregated_signature(aggregated, SignMode::Aggregate),
+                timelock(
+                    settings.claim_gate_timelock,
+                    aggregated,
+                    SignMode::Aggregate,
+                ),
+            ],
+        )?;
+
+        // START pays its output and the operator speedup. Only the operator signs the leaf, and
+        // only after the timelock. The key path stays with the committee.
+        let claim_start = OutputType::taproot(
+            2 * fee_and_dust + won_value,
+            aggregated,
+            &[timelock(
+                settings.challenge_not_settled_timelock,
+                op_speedup_key,
+                self.get_sign_mode(op_index),
+            )],
+        )?;
+
+        let op_stopper = OutputType::taproot(
+            fee_and_dust,
+            aggregated,
+            &[check_aggregated_signature(aggregated, SignMode::Aggregate)],
+        )?;
+
+        let challenge_settled = OutputType::taproot(
+            dust_value(),
+            aggregated,
+            &[timelock(
+                settings.challenge_not_settled_timelock,
+                aggregated,
+                SignMode::Aggregate,
+            )],
+        )?;
+
+        Ok(RevealOutputs {
+            claim_start,
+            start,
+            op_stopper,
+            challenge_settled,
+            won_enabler,
+        })
+    }
+
+    /// Adds to REVEAL_INPUT_TX_<slot> the claim gate that enables OPERATOR_WON_TX:
+    ///
+    /// - vout 0, CLAIM_START, spent by the gate START after `challenge_not_settled_timelock`;
+    /// - one OP STOPPER per member. While one is unspent, its watchtower can stop a started claim
+    ///   with STOP_<wt>;
+    /// - one CHALLENGE SETTLED output per member. CHALLENGE_NO_SETTLED_TX_<slot>_<wt> spends it
+    ///   after `challenge_not_settled_timelock`, together with the OP STOPPER of that watchtower.
+    ///   Its key path is spent by CHALLENGE_SETTLED_TX (FullPenalization) once the watchtower has
+    ///   started a challenge.
+    ///
+    /// The entries of the operator itself in both groups are unspendable placeholders, so each
+    /// group holds exactly one output per member. The operator speedup is added afterwards and
+    /// stays last.
+    fn create_reveal_claim_gate(
+        &self,
+        protocol: &mut Protocol,
+        committee: &Committee,
+        keys: &Vec<ParticipantKeys>,
+        slot_index: usize,
+        op_index: usize,
+        settings: &PacketSettings,
+        outputs: &RevealOutputs,
+    ) -> Result<(), BitVMXError> {
+        let reveal_input = indexed_name(REVEAL_INPUT_TX, slot_index);
+        let gate = indexed_name(REVEAL_CLAIM_GATE, slot_index);
+        let start = ClaimGate::tx_start(&gate);
+        let success = ClaimGate::tx_success(&gate);
+        let op_speedup_key = keys[op_index].get_public(SPEEDUP_KEY)?;
+        let members = committee.members.len();
+        let stopper_index = |wt_index: usize| {
+            u8::try_from(wt_index).map_err(|_| {
+                BitVMXError::InvalidParameter(format!(
+                    "Member index {wt_index} does not fit in a claim gate stopper index"
+                ))
+            })
+        };
+
+        if protocol
+            .transaction_by_name(&reveal_input)
+            .map(|tx| tx.output.len())
+            .unwrap_or(0)
+            != REVEAL_CLAIM_START_VOUT
+        {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "{reveal_input} must have no outputs before its claim gate is added"
+            )));
+        }
+
+        protocol.add_connection(
+            "reveal_claim_start",
+            &reveal_input,
+            outputs.claim_start.clone().into(),
+            &start,
+            InputSpec::Auto(
+                SighashType::taproot_all(),
+                SpendMode::Script {
+                    leaf: REVEAL_CLAIM_START_LEAF,
+                },
+            ),
+            Some(settings.challenge_not_settled_timelock),
+            None,
+        )?;
+        protocol.add_transaction_output(&start, &outputs.start)?;
+
+        // OP STOPPERS
+        for wt_index in 0..members {
+            if wt_index == op_index {
+                protocol
+                    .add_transaction_output(&reveal_input, &unspendable_placeholder_output()?)?;
+                continue;
+            }
+
+            let stop = ClaimGate::tx_stop(&gate, stopper_index(wt_index)?);
+            protocol.add_connection(
+                "reveal_op_stopper",
+                &reveal_input,
+                outputs.op_stopper.clone().into(),
+                &stop,
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::Script {
+                        leaf: REVEAL_OP_STOPPER_LEAF,
+                    },
+                ),
+                None,
+                None,
+            )?;
+            protocol.add_connection(
+                "reveal_claim_stop",
+                &start,
+                OutputSpec::Index(0),
+                &stop,
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::All {
+                        key_path_sign: SignMode::Aggregate,
+                    },
+                ),
+                None,
+                None,
+            )?;
+            // Vout 0 pays the watchtower's dispute key and is reserved for
+            // OP_CLAIM_STOPPED_PENALIZATION_TX (FullPenalization), which only knows the members'
+            // dispute keys. The last output is the watchtower's speedup, so bumping STOP never
+            // spends the enabler.
+            protocol.add_transaction_output(
+                &stop,
+                &OutputType::segwit_key(SPEEDUP_VALUE, &committee.members[wt_index].dispute_key)?,
+            )?;
+            protocol.add_transaction_output(
+                &stop,
+                &OutputType::segwit_key(SPEEDUP_VALUE, keys[wt_index].get_public(SPEEDUP_KEY)?)?,
+            )?;
+        }
+
+        // CHALLENGE SETTLED outputs
+        for wt_index in 0..members {
+            if wt_index == op_index {
+                protocol
+                    .add_transaction_output(&reveal_input, &unspendable_placeholder_output()?)?;
+                continue;
+            }
+
+            let no_settled = double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot_index, wt_index);
+            protocol.add_transaction_output(&reveal_input, &outputs.challenge_settled)?;
+
+            // Input 0: the OP STOPPER of the watchtower
+            protocol.add_connection(
+                "challenge_not_settled_stopper",
+                &reveal_input,
+                OutputSpec::Index(reveal_op_stopper_vout(wt_index)),
+                &no_settled,
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::Script {
+                        leaf: REVEAL_OP_STOPPER_LEAF,
+                    },
+                ),
+                None,
+                None,
+            )?;
+            // Input 1: the CHALLENGE SETTLED output, after its timelock
+            protocol.add_connection(
+                "challenge_not_settled",
+                &reveal_input,
+                OutputSpec::Index(reveal_challenge_settled_vout(members, wt_index)),
+                &no_settled,
+                InputSpec::Auto(
+                    SighashType::taproot_all(),
+                    SpendMode::Script {
+                        leaf: REVEAL_CHALLENGE_NOT_SETTLED_LEAF,
+                    },
+                ),
+                Some(settings.challenge_not_settled_timelock),
+                None,
+            )?;
+            // The operator dispatches it, so the only output is its speedup.
+            protocol.add_transaction_output(
+                &no_settled,
+                &OutputType::segwit_key(SPEEDUP_VALUE, op_speedup_key)?,
+            )?;
+        }
+
+        let outputs_count = protocol.transaction_by_name(&reveal_input)?.output.len();
+        if outputs_count != reveal_challenge_settled_vout(members, members) {
+            return Err(BitVMXError::InvalidParameter(format!(
+                "{reveal_input} has {outputs_count} outputs after its claim gate, expected {}",
+                reveal_challenge_settled_vout(members, members)
+            )));
+        }
+
+        // SUCCESS, valid `claim_gate_timelock` blocks after START if no watchtower stopped it.
+        protocol.add_connection(
+            "reveal_claim_success",
+            &start,
+            OutputSpec::Index(0),
+            &success,
+            InputSpec::Auto(
+                SighashType::taproot_all(),
+                SpendMode::Script {
+                    leaf: CLAIM_GATE_START_SUCCESS_LEAF,
+                },
+            ),
+            Some(settings.claim_gate_timelock),
+            None,
+        )?;
+        protocol.add_transaction_output(&success, &outputs.won_enabler)?;
+        protocol.add_transaction_output(
+            &success,
+            &OutputType::segwit_key(SPEEDUP_VALUE, op_speedup_key)?,
+        )?;
+        protocol.add_transaction_output(
+            &start,
+            &OutputType::segwit_key(SPEEDUP_VALUE, op_speedup_key)?,
         )?;
 
         Ok(())
@@ -3256,24 +3595,40 @@ impl DisputeCoreProtocol {
         );
 
         if self.is_my_dispute_core(context)? {
-            // Operator won scenario, schedule OPERATOR_WON_TX
+            // Operator won scenario. OPERATOR_WON_TX needs the reveal claim gate to succeed, and
+            // the claim can be stopped while an OP STOPPER is unspent. Schedule, for every
+            // watchtower, the CHALLENGE_NO_SETTLED_TX that consumes its stopper once
+            // `challenge_not_settled_timelock` has passed. The claim starts when all of them are
+            // mined (see handle_challenge_no_settled_tx).
+            let committee = self.committee(context)?;
+            let block_height = self.get_dispatch_height(
+                tx_status,
+                committee.settings.challenge_not_settled_timelock,
+            )?;
             info!(
                 id = self.ctx.my_idx,
-                "This is my dispute_core, scheduling OPERATOR_WON_TX for slot {}", slot_index
+                "This is my dispute_core, scheduling {} for slot {} at height {}",
+                CHALLENGE_NO_SETTLED_TX,
+                slot_index,
+                block_height
             );
 
-            let committee = self.committee(context)?;
-            let settings = committee.settings;
-            self.dispatch(
-                context,
-                DisputeCoreTxType::OperatorWon {
-                    op_index: self.ctx.my_idx,
-                    slot_index,
-                    block_height: Some(
-                        self.get_dispatch_height(tx_status, settings.op_won_timelock)?,
-                    ),
-                },
-            )?;
+            for wt_index in 0..committee.members.len() {
+                if wt_index == self.ctx.my_idx {
+                    continue;
+                }
+                let name = double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot_index, wt_index);
+                let (tx, speedup) =
+                    self.claim_gate_tx(context, &name, &Self::challenge_no_settled_inputs(), true)?;
+                self.log_and_dispatch(
+                    context,
+                    &name,
+                    tx,
+                    speedup,
+                    Some(block_height),
+                    self.ctx.id,
+                )?;
+            }
 
             return Ok(());
         }
@@ -3292,6 +3647,140 @@ impl DisputeCoreProtocol {
         })?;
 
         Ok(())
+    }
+
+    fn challenge_no_settled_inputs() -> Vec<InputSigningInfo<'static>> {
+        vec![
+            InputSigningInfo::ScriptSpend {
+                input_index: 0,
+                script_index: REVEAL_OP_STOPPER_LEAF,
+                winternitz_data: None,
+            },
+            InputSigningInfo::ScriptSpend {
+                input_index: 1,
+                script_index: REVEAL_CHALLENGE_NOT_SETTLED_LEAF,
+                winternitz_data: None,
+            },
+        ]
+    }
+
+    fn reveal_claim_start_inputs() -> Vec<InputSigningInfo<'static>> {
+        vec![InputSigningInfo::ScriptSpend {
+            input_index: 0,
+            script_index: REVEAL_CLAIM_START_LEAF,
+            winternitz_data: None,
+        }]
+    }
+
+    fn reveal_claim_success_inputs() -> Vec<InputSigningInfo<'static>> {
+        vec![InputSigningInfo::ScriptSpend {
+            input_index: 0,
+            script_index: CLAIM_GATE_START_SUCCESS_LEAF,
+            winternitz_data: None,
+        }]
+    }
+
+    /// Operator side of CHALLENGE_NO_SETTLED_TX_<slot>_<wt>: records that the OP STOPPER of the
+    /// watchtower is consumed and starts the reveal claim gate once no watchtower can stop it.
+    fn handle_challenge_no_settled_tx<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_name: &str,
+    ) -> Result<(), BitVMXError> {
+        if !self.is_my_dispute_core(context)? {
+            return Ok(());
+        }
+
+        // The name ends with <slot>_<wt>
+        let (slot_index, wt_index) = extract_double_index(tx_name)?;
+        self.set_number(
+            context,
+            &self.ctx.id,
+            &double_indexed_name(REVEAL_OP_STOPPER_CONSUMED, slot_index, wt_index),
+            1,
+        )?;
+
+        let committee = self.committee(context)?;
+        for wt_index in 0..committee.members.len() {
+            if wt_index == self.ctx.my_idx {
+                continue;
+            }
+            let consumed = context.globals.get_var(
+                &self.ctx.id,
+                &double_indexed_name(REVEAL_OP_STOPPER_CONSUMED, slot_index, wt_index),
+            )?;
+            if consumed.is_none() {
+                info!(
+                    id = self.ctx.my_idx,
+                    "OP STOPPER of watchtower {} is still unspent for slot {}, not starting the claim",
+                    wt_index,
+                    slot_index
+                );
+                return Ok(());
+            }
+        }
+
+        let name = ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, slot_index));
+        let (tx, speedup) =
+            self.claim_gate_tx(context, &name, &Self::reveal_claim_start_inputs(), true)?;
+        self.log_and_dispatch(context, &name, tx, speedup, None, self.ctx.id)
+    }
+
+    /// Operator side of the reveal claim gate: SUCCESS is scheduled `claim_gate_timelock` blocks
+    /// after START, and OPERATOR_WON_TX is dispatched when SUCCESS is mined.
+    fn handle_reveal_claim_gate_txs<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_name: &str,
+        tx_status: &TransactionStatus,
+    ) -> Result<(), BitVMXError> {
+        info!(id = self.ctx.my_idx, "Handling {}", tx_name);
+
+        if !self.is_my_dispute_core(context)? {
+            return Ok(());
+        }
+
+        let slot_index = Self::reveal_claim_gate_slot(tx_name)?;
+
+        if tx_name.ends_with(CLAIM_GATE_START) {
+            let committee = self.committee(context)?;
+            let block_height =
+                self.get_dispatch_height(tx_status, committee.settings.claim_gate_timelock)?;
+            let name = ClaimGate::tx_success(&indexed_name(REVEAL_CLAIM_GATE, slot_index));
+            let (tx, speedup) =
+                self.claim_gate_tx(context, &name, &Self::reveal_claim_success_inputs(), true)?;
+            self.log_and_dispatch(context, &name, tx, speedup, Some(block_height), self.ctx.id)?;
+        } else if tx_name.ends_with(CLAIM_GATE_SUCCESS) {
+            self.dispatch(
+                context,
+                DisputeCoreTxType::OperatorWon {
+                    op_index: self.ctx.my_idx,
+                    slot_index,
+                    block_height: None,
+                },
+            )?;
+        } else {
+            info!(
+                id = self.ctx.my_idx,
+                "Reveal claim stopped for slot {}: {}", slot_index, tx_name
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Slot of a REVEAL_CLAIM_GATE_<slot>_<START|STOP_<wt>|SUCCESS> transaction name.
+    fn reveal_claim_gate_slot(tx_name: &str) -> Result<usize, BitVMXError> {
+        tx_name
+            .strip_prefix(REVEAL_CLAIM_GATE)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|slot| slot.parse::<usize>().ok())
+            .ok_or_else(|| {
+                BitVMXError::InvalidTransactionName(format!(
+                    "'{tx_name}' is not a {REVEAL_CLAIM_GATE} transaction"
+                ))
+            })
     }
 
     fn handle_input_not_revealed_tx<BC: BitcoinCoordinatorApi>(
@@ -4126,10 +4615,11 @@ impl DisputeCoreProtocol {
         context: &ProgramContext<BC>,
         committee: &Committee,
         reimbursement_outputs: &mut Vec<OutputType>,
-        reveal_output: &mut OutputType,
+        reveal_outputs: &RevealOutputs,
     ) -> Result<(), BitVMXError> {
         let protocol = self.load_or_create_protocol();
         let dispute_aggregated_key = &committee.dispute_aggregated_key;
+        let op_index = self.dispute_core_data(context)?.member_index;
 
         for i in 0..committee.packet_size as usize {
             let name = indexed_name(REIMBURSEMENT_KICKOFF_TX, i);
@@ -4149,15 +4639,112 @@ impl DisputeCoreProtocol {
 
             let name = indexed_name(REVEAL_INPUT_TX, i);
             let reveal_tx = protocol.transaction_by_name(&name)?;
-            let reveal_output_index = 0;
-            let reveal_output_value = reveal_tx.output[reveal_output_index].value;
-            reveal_output.set_value(reveal_output_value);
+            let reveal_txid = reveal_tx.compute_txid();
+            let reveal_utxo =
+                |vout: usize, output: &OutputType| -> Result<PartialUtxo, BitVMXError> {
+                    let value = output.get_value_or_err()?;
+                    if reveal_tx.output.get(vout).map(|out| out.value) != Some(value) {
+                        return Err(BitVMXError::InvalidParameter(format!(
+                            "{name} output {vout} does not hold the expected {value}"
+                        )));
+                    }
+                    Ok((
+                        reveal_txid,
+                        vout as u32,
+                        Some(value.to_sat()),
+                        Some(output.clone()),
+                    ))
+                };
 
+            // Spent by key path by TWO_DISPUTE_PENALIZATION_TX and STOP_OP_WON_TX
+            context.globals.set_var(
+                &self.ctx.id,
+                &indexed_name(REVEAL_CLAIM_START_UTXO, i),
+                VariableTypes::Utxo(reveal_utxo(
+                    REVEAL_CLAIM_START_VOUT,
+                    &reveal_outputs.claim_start,
+                )?),
+            )?;
+
+            let members = committee.members.len();
+            for wt_index in 0..members {
+                if wt_index == op_index {
+                    continue;
+                }
+                context.globals.set_var(
+                    &self.ctx.id,
+                    &double_indexed_name(REVEAL_OP_STOPPER_UTXO, i, wt_index),
+                    VariableTypes::Utxo(reveal_utxo(
+                        reveal_op_stopper_vout(wt_index),
+                        &reveal_outputs.op_stopper,
+                    )?),
+                )?;
+                context.globals.set_var(
+                    &self.ctx.id,
+                    &double_indexed_name(REVEAL_CHALLENGE_SETTLED_UTXO, i, wt_index),
+                    VariableTypes::Utxo(reveal_utxo(
+                        reveal_challenge_settled_vout(members, wt_index),
+                        &reveal_outputs.challenge_settled,
+                    )?),
+                )?;
+            }
+
+            // Output of each STOP, spent by OP_CLAIM_STOPPED_PENALIZATION_TX
+            for wt_index in 0..members {
+                if wt_index == op_index {
+                    continue;
+                }
+                let stop_name = ClaimGate::tx_stop(
+                    &indexed_name(REVEAL_CLAIM_GATE, i),
+                    u8::try_from(wt_index).map_err(|_| {
+                        BitVMXError::InvalidParameter(format!(
+                            "Member index {wt_index} does not fit in a claim gate stopper index"
+                        ))
+                    })?,
+                );
+                let stop_tx = protocol.transaction_by_name(&stop_name)?;
+                let stop_output = OutputType::segwit_key(
+                    SPEEDUP_VALUE,
+                    &committee.members[wt_index].dispute_key,
+                )?;
+                if stop_tx.output.len() != 2
+                    || stop_tx.output[REVEAL_CLAIM_STOP_ENABLER_VOUT as usize]
+                        .value
+                        .to_sat()
+                        != SPEEDUP_VALUE
+                    || &stop_tx.output[REVEAL_CLAIM_STOP_ENABLER_VOUT as usize].script_pubkey
+                        != stop_output.get_script_pubkey()
+                {
+                    return Err(BitVMXError::InvalidParameter(format!(
+                        "{stop_name} must have a {SPEEDUP_VALUE} sat output for the watchtower's dispute key at vout {REVEAL_CLAIM_STOP_ENABLER_VOUT}, followed by its speedup"
+                    )));
+                }
+                context.globals.set_var(
+                    &self.ctx.id,
+                    &double_indexed_name(REVEAL_CLAIM_STOP_UTXO, i, wt_index),
+                    VariableTypes::Utxo((
+                        stop_tx.compute_txid(),
+                        REVEAL_CLAIM_STOP_ENABLER_VOUT,
+                        Some(SPEEDUP_VALUE),
+                        Some(stop_output),
+                    )),
+                )?;
+            }
+
+            // OPERATOR_WON_TX spends the SUCCESS transaction of the reveal claim gate
+            let success_name = ClaimGate::tx_success(&indexed_name(REVEAL_CLAIM_GATE, i));
+            let success_tx = protocol.transaction_by_name(&success_name)?;
+            let won_value = reveal_outputs.won_enabler.get_value_or_err()?;
+            if success_tx.output[REVEAL_CLAIM_SUCCESS_WON_VOUT as usize].value != won_value {
+                return Err(BitVMXError::InvalidParameter(format!(
+                    "{success_name} output {REVEAL_CLAIM_SUCCESS_WON_VOUT} does not hold the expected {won_value}"
+                )));
+            }
             let operator_won_utxo = (
-                reveal_tx.compute_txid(),
-                reveal_output_index as u32,
-                Some(reveal_output_value.to_sat()),
-                Some(reveal_output.clone()),
+                success_tx.compute_txid(),
+                REVEAL_CLAIM_SUCCESS_WON_VOUT,
+                Some(won_value.to_sat()),
+                Some(reveal_outputs.won_enabler.clone()),
             );
 
             context.globals.set_var(
@@ -4332,6 +4919,59 @@ impl DisputeCoreProtocol {
                         Some(dust_value()),
                         Some(claim_success_output.clone()),
                     )),
+                )?;
+
+                // Enabler outputs of CHALLENGE_SETTLED_TX and OP_WON_CHALLENGE_TX
+                let enabler_output = Self::committee_key_path_output(committee)?;
+                let enabler_utxo = |tx_name: &str,
+                                    tx: &Transaction,
+                                    vout: u32|
+                 -> Result<PartialUtxo, BitVMXError> {
+                    let script = enabler_output.get_script_pubkey();
+                    let found = tx.output.get(vout as usize);
+                    if found.map(|out| (&out.script_pubkey, out.value.to_sat()))
+                        != Some((script, dust_value()))
+                    {
+                        return Err(BitVMXError::InvalidParameter(format!(
+                            "{tx_name} output {vout} is not the expected committee enabler output"
+                        )));
+                    }
+                    Ok((
+                        tx.compute_txid(),
+                        vout,
+                        Some(dust_value()),
+                        Some(enabler_output.clone()),
+                    ))
+                };
+
+                context.globals.set_var(
+                    &self.ctx.id,
+                    &double_indexed_name(
+                        OP_WON_CHALLENGE_ENABLER_UTXO,
+                        data.member_index,
+                        op_index,
+                    ),
+                    VariableTypes::Utxo(enabler_utxo(
+                        &op_success,
+                        op_success_tx,
+                        OP_CLAIM_SUCCESS_WON_CHALLENGE_VOUT,
+                    )?),
+                )?;
+
+                let wt_init_challenge =
+                    double_indexed_name(WT_INIT_CHALLENGE_TX, data.member_index, op_index);
+                context.globals.set_var(
+                    &self.ctx.id,
+                    &double_indexed_name(
+                        CHALLENGE_SETTLED_ENABLER_UTXO,
+                        data.member_index,
+                        op_index,
+                    ),
+                    VariableTypes::Utxo(enabler_utxo(
+                        &wt_init_challenge,
+                        protocol.transaction_by_name(&wt_init_challenge)?,
+                        WT_INIT_CHALLENGE_SETTLED_ENABLER_VOUT,
+                    )?),
                 )?;
 
                 let claim_init = double_indexed_name(CLAIM_INIT_TX, data.member_index, op_index);
@@ -5394,45 +6034,65 @@ mod tests {
     fn challenge_and_cosign_graph_outputs_include_markers() {
         let (_env, _dir, protocol, _committee) = wt_start_enabler_fixture();
         for op_index in 0..2 {
+            // (name, marker prefix, output count, marker vout, is claim gate success)
             let cases = [
                 (
                     double_indexed_name(WT_INIT_CHALLENGE_TX, 2, op_index),
                     *b"WS",
-                    3,
+                    4,
+                    2,
                     false,
                 ),
                 (
                     double_indexed_name(OP_COSIGN_TX, 2, op_index),
                     *b"OS",
                     3,
+                    1,
                     false,
                 ),
                 (
                     ClaimGate::tx_success(&double_indexed_name(WT_CLAIM_GATE, 2, op_index)),
                     *b"WW",
                     3,
+                    1,
                     true,
                 ),
                 (
                     ClaimGate::tx_success(&double_indexed_name(OP_CLAIM_GATE, 2, op_index)),
                     *b"OW",
-                    3,
+                    4,
+                    2,
                     true,
                 ),
             ];
-            for (name, prefix, count, is_success) in cases {
+            for (name, prefix, count, marker_vout, is_success) in cases {
                 let tx = protocol.transaction_by_name(&name).unwrap();
-                assert_eq!(tx.output.len(), count);
+                assert_eq!(tx.output.len(), count, "{name}");
                 assert!(tx.output[0].script_pubkey.is_p2tr());
-                assert_eq!(tx.output[1].value, Amount::ZERO);
+                // WT_INIT_CHALLENGE_TX and the OP claim gate SUCCESS carry at vout 1 the dust
+                // enabler of CHALLENGE_SETTLED_TX and OP_WON_CHALLENGE_TX: committee key path only
+                if marker_vout == 2 {
+                    assert_eq!(
+                        tx.output[1],
+                        bitcoin::TxOut {
+                            value: Amount::from_sat(dust_value()),
+                            script_pubkey: DisputeCoreProtocol::committee_key_path_output(
+                                &_committee
+                            )
+                            .unwrap()
+                            .get_script_pubkey()
+                            .clone(),
+                        },
+                        "{name}"
+                    );
+                }
+                assert_eq!(tx.output[marker_vout].value, Amount::ZERO);
                 assert_eq!(
-                    tx.output[1].script_pubkey.as_bytes(),
+                    tx.output[marker_vout].script_pubkey.as_bytes(),
                     &[0x6a, 4, prefix[0], prefix[1], 2, op_index as u8]
                 );
-                if count == 3 {
-                    assert_eq!(tx.output.last().unwrap().value.to_sat(), SPEEDUP_VALUE);
-                    assert!(tx.output.last().unwrap().script_pubkey.is_p2wpkh());
-                }
+                assert_eq!(tx.output.last().unwrap().value.to_sat(), SPEEDUP_VALUE);
+                assert!(tx.output.last().unwrap().script_pubkey.is_p2wpkh());
                 if is_success {
                     let minimum_fee = protocol_builder::graph::estimate::estimate_min_relay_fee(
                         &tx,
@@ -7400,16 +8060,9 @@ mod tests {
         let reimbursement_outputs = owner
             .create_reimbursement_output(&data, &fixture.keys, &committee, &settings)
             .unwrap();
-        let reveal_output = OutputType::taproot(
-            get_reveal_output_value(committee.members.len()),
-            &committee.dispute_aggregated_key,
-            &[timelock(
-                settings.op_won_timelock,
-                &committee.take_aggregated_key,
-                SignMode::Aggregate,
-            )],
-        )
-        .unwrap();
+        let reveal_outputs = owner
+            .reveal_outputs(&committee, &fixture.keys, data.member_index)
+            .unwrap();
         for (slot, reimbursement_output) in reimbursement_outputs.iter().enumerate() {
             owner
                 .create_dispute_core(
@@ -7420,7 +8073,7 @@ mod tests {
                     &fixture.keys,
                     reimbursement_output.clone(),
                     &fixture.env.context,
-                    &reveal_output,
+                    &reveal_outputs,
                     &settings,
                 )
                 .unwrap();
@@ -7454,71 +8107,17 @@ mod tests {
             .build(&fixture.env.context.key_manager, PROGRAM_TYPE_DISPUTE_CORE)
             .unwrap();
 
-        // The committee's setup signing over every aggregated message
-        let key_manager = &fixture.env.context.key_manager;
-        let other_key_manager = &fixture._other_signer_env.context.key_manager;
-        let aggregated = committee.dispute_aggregated_key;
-        let message_ids: Vec<String> = key_manager
-            .get_my_pub_nonces(&aggregated, PROGRAM_TYPE_DISPUTE_CORE)
-            .unwrap()
-            .into_iter()
-            .map(|(message_id, _)| message_id)
-            .collect();
-        assert!(!message_ids.is_empty());
-        for message_id in &message_ids {
-            let (rest, leaf) = message_id
-                .strip_prefix("tx:")
-                .unwrap()
-                .rsplit_once("_sx:")
-                .unwrap();
-            let (name, input) = rest.rsplit_once("_ix:").unwrap();
-            let message = protocol
-                .get_hashed_message(name, input.parse().unwrap(), leaf.parse().unwrap())
-                .unwrap()
-                .unwrap();
-            other_key_manager
-                .generate_nonce(
-                    message_id,
-                    message.as_ref().to_vec(),
-                    &aggregated,
-                    PROGRAM_TYPE_DISPUTE_CORE,
-                    None,
-                )
-                .unwrap();
-        }
-        let my_nonces = key_manager
-            .get_my_pub_nonces(&aggregated, PROGRAM_TYPE_DISPUTE_CORE)
-            .unwrap();
-        let other_nonces = other_key_manager
-            .get_my_pub_nonces(&aggregated, PROGRAM_TYPE_DISPUTE_CORE)
-            .unwrap();
-        key_manager
-            .aggregate_nonces(
-                &aggregated,
-                PROGRAM_TYPE_DISPUTE_CORE,
-                HashMap::from([(other_signer, other_nonces)]),
-            )
-            .unwrap();
-        other_key_manager
-            .aggregate_nonces(
-                &aggregated,
-                PROGRAM_TYPE_DISPUTE_CORE,
-                HashMap::from([(signer, my_nonces)]),
-            )
-            .unwrap();
-        let other_partials = other_key_manager
-            .get_my_partial_signatures(&aggregated, PROGRAM_TYPE_DISPUTE_CORE)
-            .unwrap();
-        key_manager
-            .save_partial_signatures_multi(
-                &aggregated,
-                PROGRAM_TYPE_DISPUTE_CORE,
-                HashMap::from([(other_signer, other_partials)]),
-            )
-            .unwrap();
-        protocol
-            .sign(key_manager, PROGRAM_TYPE_DISPUTE_CORE)
-            .unwrap();
+        // The committee's setup signing over every aggregated message. The reveal claim gate
+        // has committee key path spends, so key path messages need their taproot tweak.
+        committee_sign(
+            &mut protocol,
+            PROGRAM_TYPE_DISPUTE_CORE,
+            &committee.dispute_aggregated_key,
+            &signer,
+            &fixture.env.context.key_manager,
+            &other_signer,
+            &fixture._other_signer_env.context.key_manager,
+        );
         owner.save_protocol(protocol.clone()).unwrap();
         fixture.protocol = protocol;
         fixture
@@ -7567,6 +8166,431 @@ mod tests {
         .unwrap();
         while exec.exec_next().is_ok() {}
         exec.result().unwrap().success
+    }
+
+    // Executes script path input `input` of `tx`, whose inputs all spend outputs of the graph
+    fn execute_graph_input(protocol: &Protocol, tx: &Transaction, input: usize) -> bool {
+        use bitcoin::taproot::{ControlBlock, TapLeafHash};
+        use bitcoin_scriptexec::{Exec, ExecCtx, Options, TxTemplate};
+
+        let names = protocol.transaction_names();
+        let prevouts: Vec<bitcoin::TxOut> = tx
+            .input
+            .iter()
+            .map(|txin| {
+                names
+                    .iter()
+                    .map(|name| protocol.transaction_by_name(name).unwrap())
+                    .find(|previous| previous.compute_txid() == txin.previous_output.txid)
+                    .expect("previous transaction in the graph")
+                    .output[txin.previous_output.vout as usize]
+                    .clone()
+            })
+            .collect();
+
+        let items: Vec<Vec<u8>> = tx.input[input].witness.iter().map(|i| i.to_vec()).collect();
+        let script = ScriptBuf::from_bytes(items[items.len() - 2].clone());
+        let control_block = ControlBlock::decode(&items[items.len() - 1]).unwrap();
+        let output_key =
+            XOnlyPublicKey::from_slice(&prevouts[input].script_pubkey.as_bytes()[2..]).unwrap();
+        assert!(control_block.verify_taproot_commitment(&Secp256k1::new(), output_key, &script));
+
+        let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        let mut exec = Exec::new(
+            ExecCtx::Tapscript,
+            Options::default(),
+            TxTemplate {
+                tx: tx.clone(),
+                prevouts,
+                input_idx: input,
+                taproot_annex_scriptleaf: Some((leaf_hash, None)),
+            },
+            script,
+            items[..items.len() - 2].to_vec(),
+        )
+        .unwrap();
+        while exec.exec_next().is_ok() {}
+        exec.result().unwrap().success
+    }
+
+    fn txout(output: &OutputType) -> bitcoin::TxOut {
+        bitcoin::TxOut {
+            value: output.get_value_or_err().unwrap(),
+            script_pubkey: output.get_script_pubkey().clone(),
+        }
+    }
+
+    // Fee paid by `name`, whose inputs all spend outputs of the graph, against the relay minimum
+    fn assert_pays_relay_fee(protocol: &Protocol, name: &str) {
+        let tx = protocol.transaction_by_name(name).unwrap();
+        let names = protocol.transaction_names();
+        let input_value: u64 = tx
+            .input
+            .iter()
+            .map(|txin| {
+                names
+                    .iter()
+                    .map(|name| protocol.transaction_by_name(name).unwrap())
+                    .find(|previous| previous.compute_txid() == txin.previous_output.txid)
+                    .expect("previous transaction in the graph")
+                    .output[txin.previous_output.vout as usize]
+                    .value
+                    .to_sat()
+            })
+            .sum();
+        let output_value: u64 = tx.output.iter().map(|out| out.value.to_sat()).sum();
+        let minimum_fee = protocol_builder::graph::estimate::estimate_min_relay_fee(
+            tx,
+            name,
+            &protocol.inputs(name).unwrap(),
+            1,
+            5,
+        )
+        .unwrap();
+        assert!(
+            input_value >= output_value + minimum_fee,
+            "{name}: inputs {input_value} < outputs {output_value} + fee {minimum_fee}"
+        );
+    }
+
+    #[test]
+    fn reveal_outputs_are_the_claim_start_the_stoppers_and_the_settled_outputs() {
+        let fixture = deposit_fixture();
+        let committee = &fixture.committee;
+        let members = committee.members.len();
+        let owner = fixture.handler(0);
+        let op_index = owner
+            .dispute_core_data(&fixture.env.context)
+            .unwrap()
+            .member_index;
+        let outputs = owner
+            .reveal_outputs(committee, &fixture.keys, op_index)
+            .unwrap();
+        let placeholder = unspendable_placeholder_output().unwrap();
+        assert_eq!(
+            placeholder.get_value_or_err().unwrap().to_sat(),
+            dust_value()
+        );
+        assert!(placeholder.get_script_pubkey().is_p2tr());
+
+        for slot in 0..committee.packet_size as usize {
+            let name = indexed_name(REVEAL_INPUT_TX, slot);
+            let reveal = fixture.protocol.transaction_by_name(&name).unwrap();
+
+            // CLAIM_START, one OP STOPPER and one CHALLENGE SETTLED per member, operator speedup
+            assert_eq!(reveal.output.len(), 2 * members + 2, "{name}");
+            assert_eq!(
+                reveal.output[REVEAL_CLAIM_START_VOUT],
+                txout(&outputs.claim_start)
+            );
+            for member in 0..members {
+                let (stopper, settled) = if member == op_index {
+                    (&placeholder, &placeholder)
+                } else {
+                    (&outputs.op_stopper, &outputs.challenge_settled)
+                };
+                assert_eq!(
+                    reveal.output[reveal_op_stopper_vout(member)],
+                    txout(stopper),
+                    "{name} stopper {member}"
+                );
+                assert_eq!(
+                    reveal.output[reveal_challenge_settled_vout(members, member)],
+                    txout(settled),
+                    "{name} settled {member}"
+                );
+            }
+            assert!(reveal.output.last().unwrap().script_pubkey.is_p2wpkh());
+
+            // The CLAIM_START output still funds the committee key path spenders
+            assert!(
+                outputs.claim_start.get_value_or_err().unwrap().to_sat()
+                    >= get_reveal_output_value(members)
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_claim_gate_spend_paths_execute_and_wait_for_their_timelocks() {
+        let fixture = deposit_fixture();
+        let context = &fixture.env.context;
+        let committee = &fixture.committee;
+        let settings = &committee.settings;
+        let members = committee.members.len();
+        let owner = fixture.handler(0);
+        let op_index = owner.dispute_core_data(context).unwrap().member_index;
+        let outputs = owner
+            .reveal_outputs(committee, &fixture.keys, op_index)
+            .unwrap();
+        let not_settled = bitcoin::Sequence::from_height(settings.challenge_not_settled_timelock);
+        let claim_gate = bitcoin::Sequence::from_height(settings.claim_gate_timelock);
+        assert_eq!(settings.challenge_not_settled_timelock, 30);
+        assert_eq!(settings.claim_gate_timelock, 18);
+
+        let slot = 1;
+        let reveal_txid = fixture
+            .protocol
+            .transaction_by_name(&indexed_name(REVEAL_INPUT_TX, slot))
+            .unwrap()
+            .compute_txid();
+        let gate = indexed_name(REVEAL_CLAIM_GATE, slot);
+
+        // START: the operator alone, only after challenge_not_settled_timelock
+        let start_name = ClaimGate::tx_start(&gate);
+        let (start, speedup) = owner.get_transaction_by_name(&start_name, context).unwrap();
+        assert!(speedup.is_some());
+        assert_eq!(start.input.len(), 1);
+        assert_eq!(
+            start.input[0].previous_output,
+            bitcoin::OutPoint::new(reveal_txid, REVEAL_CLAIM_START_VOUT as u32)
+        );
+        assert_eq!(start.input[0].sequence, not_settled);
+        assert!(execute_graph_input(&fixture.protocol, &start, 0));
+        assert_eq!(start.output.len(), 2);
+        assert_eq!(start.output[0], txout(&outputs.start));
+        assert_eq!(start.output[1].value.to_sat(), SPEEDUP_VALUE);
+        assert_pays_relay_fee(&fixture.protocol, &start_name);
+        let start_txid = start.compute_txid();
+
+        // The leaf is the timelock followed by the operator signature and nothing else
+        let leaf = fixture
+            .protocol
+            .get_script_to_spend(&start_name, 0, REVEAL_CLAIM_START_LEAF as u32)
+            .unwrap();
+        assert_eq!(
+            leaf.get_script(),
+            timelock(
+                settings.challenge_not_settled_timelock,
+                fixture.keys[op_index].get_public(SPEEDUP_KEY).unwrap(),
+                SignMode::Single,
+            )
+            .get_script()
+        );
+
+        // SUCCESS: claim_gate_timelock after START, pays the won enabler
+        let success_name = ClaimGate::tx_success(&gate);
+        let (success, speedup) = owner
+            .get_transaction_by_name(&success_name, context)
+            .unwrap();
+        assert!(speedup.is_some());
+        assert_eq!(success.input.len(), 1);
+        assert_eq!(
+            success.input[0].previous_output,
+            bitcoin::OutPoint::new(start_txid, 0)
+        );
+        assert_eq!(success.input[0].sequence, claim_gate);
+        assert!(execute_graph_input(&fixture.protocol, &success, 0));
+        assert_eq!(success.output.len(), 2);
+        assert_eq!(
+            success.output[REVEAL_CLAIM_SUCCESS_WON_VOUT as usize],
+            txout(&outputs.won_enabler)
+        );
+        assert_eq!(
+            success.output[0].value.to_sat(),
+            get_reveal_output_value(members)
+        );
+        assert_pays_relay_fee(&fixture.protocol, &success_name);
+
+        for wt_index in 0..members {
+            let no_settled_name = double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot, wt_index);
+            let stop_name = ClaimGate::tx_stop(&gate, wt_index as u8);
+            if wt_index == op_index {
+                assert!(fixture
+                    .protocol
+                    .transaction_by_name(&no_settled_name)
+                    .is_err());
+                assert!(fixture.protocol.transaction_by_name(&stop_name).is_err());
+                continue;
+            }
+            let stopper =
+                bitcoin::OutPoint::new(reveal_txid, reveal_op_stopper_vout(wt_index) as u32);
+
+            // CHALLENGE_NO_SETTLED_TX: the stopper, plus the settled output after its timelock
+            let (no_settled, speedup) = owner
+                .get_transaction_by_name(&no_settled_name, context)
+                .unwrap();
+            assert!(speedup.is_some());
+            assert_eq!(no_settled.input.len(), 2);
+            assert_eq!(
+                no_settled.input[1].previous_output,
+                bitcoin::OutPoint::new(
+                    reveal_txid,
+                    reveal_challenge_settled_vout(members, wt_index) as u32
+                )
+            );
+            assert_eq!(no_settled.input[1].sequence, not_settled);
+            assert_eq!(no_settled.input[0].previous_output, stopper);
+            assert!(execute_graph_input(&fixture.protocol, &no_settled, 0));
+            assert!(execute_graph_input(&fixture.protocol, &no_settled, 1));
+            assert_eq!(no_settled.output.len(), 1);
+            assert_eq!(no_settled.output[0].value.to_sat(), SPEEDUP_VALUE);
+            assert_eq!(
+                no_settled.output[0].script_pubkey,
+                *OutputType::segwit_key(
+                    SPEEDUP_VALUE,
+                    fixture.keys[op_index].get_public(SPEEDUP_KEY).unwrap()
+                )
+                .unwrap()
+                .get_script_pubkey()
+            );
+            assert_pays_relay_fee(&fixture.protocol, &no_settled_name);
+
+            // STOP_<wt>: the same stopper plus the START output, paying the watchtower
+            let stop = fixture.protocol.transaction_by_name(&stop_name).unwrap();
+            assert_eq!(stop.input.len(), 2);
+            assert_eq!(stop.input[0].previous_output, stopper);
+            assert_eq!(
+                stop.input[1].previous_output,
+                bitcoin::OutPoint::new(start_txid, 0)
+            );
+            // The penalization enabler for the watchtower's dispute key, then its speedup
+            assert_eq!(stop.output.len(), 2);
+            assert_eq!(
+                stop.output[REVEAL_CLAIM_STOP_ENABLER_VOUT as usize],
+                txout(
+                    &OutputType::segwit_key(
+                        SPEEDUP_VALUE,
+                        &committee.members[wt_index].dispute_key
+                    )
+                    .unwrap()
+                )
+            );
+            assert_eq!(
+                stop.output[1],
+                txout(
+                    &OutputType::segwit_key(
+                        SPEEDUP_VALUE,
+                        fixture.keys[wt_index].get_public(SPEEDUP_KEY).unwrap()
+                    )
+                    .unwrap()
+                )
+            );
+            assert_pays_relay_fee(&fixture.protocol, &stop_name);
+        }
+    }
+
+    // Dispatches of the transaction `name` of the fixture graph: (target block height)
+    fn dispatches_of(fixture: &DepositFixture, name: &str) -> Vec<Option<u32>> {
+        let txid = fixture
+            .protocol
+            .transaction_by_name(name)
+            .unwrap()
+            .compute_txid();
+        fixture
+            .env
+            .context
+            .bitcoin_coordinator
+            .dispatched()
+            .into_iter()
+            .filter(|dispatch| dispatch.tx.compute_txid() == txid)
+            .map(|dispatch| dispatch.target_block_height)
+            .collect()
+    }
+
+    fn confirmed_at(fixture: &DepositFixture, name: &str, height: u32) -> TransactionStatus {
+        let tx = fixture.protocol.transaction_by_name(name).unwrap().clone();
+        TransactionStatus::new(tx, height, "00".repeat(32).parse().unwrap(), 1)
+    }
+
+    #[test]
+    fn an_unchallenged_reveal_consumes_every_stopper_before_the_claim_starts() {
+        let fixture = deposit_fixture();
+        let context = &fixture.env.context;
+        let settings = &fixture.committee.settings;
+        let members = fixture.committee.members.len();
+        let operator = fixture.handler(0);
+        let slot = 0;
+        let reveal_name = indexed_name(REVEAL_INPUT_TX, slot);
+        let gate = indexed_name(REVEAL_CLAIM_GATE, slot);
+        let start_name = ClaimGate::tx_start(&gate);
+        let success_name = ClaimGate::tx_success(&gate);
+        let no_settled =
+            |wt_index: usize| double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot, wt_index);
+
+        // The reveal schedules one CHALLENGE_NO_SETTLED_TX per watchtower at the timelock height
+        // and nothing else: the claim does not start while a stopper is unspent.
+        operator
+            .handle_reveal_input_tx(
+                context,
+                &reveal_name,
+                &confirmed_at(&fixture, &reveal_name, 100),
+            )
+            .unwrap();
+        let not_settled_height = 100 + settings.challenge_not_settled_timelock as u32;
+        for wt_index in 1..members {
+            assert_eq!(
+                dispatches_of(&fixture, &no_settled(wt_index)),
+                vec![Some(not_settled_height)]
+            );
+        }
+        assert_eq!(context.bitcoin_coordinator.dispatched().len(), members - 1);
+
+        // The claim starts only when the last stopper is consumed
+        for wt_index in 1..members {
+            assert!(dispatches_of(&fixture, &start_name).is_empty());
+            operator
+                .handle_challenge_no_settled_tx(context, &no_settled(wt_index))
+                .unwrap();
+        }
+        assert_eq!(dispatches_of(&fixture, &start_name), vec![None]);
+
+        // A stopper consumed in another slot does not count for this one
+        let other_slot_gate = ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, 1));
+        operator
+            .handle_challenge_no_settled_tx(
+                context,
+                &double_indexed_name(CHALLENGE_NO_SETTLED_TX, 1, 1),
+            )
+            .unwrap();
+        assert!(members > 2);
+        assert!(dispatches_of(&fixture, &other_slot_gate).is_empty());
+
+        // SUCCESS is scheduled claim_gate_timelock blocks after START
+        operator
+            .handle_reveal_claim_gate_txs(
+                context,
+                &start_name,
+                &confirmed_at(&fixture, &start_name, 140),
+            )
+            .unwrap();
+        assert_eq!(
+            dispatches_of(&fixture, &success_name),
+            vec![Some(140 + settings.claim_gate_timelock as u32)]
+        );
+
+        // Other members do nothing on the operator's claim gate in this first pass
+        let watchtower = fixture.handler(1);
+        let before = context.bitcoin_coordinator.dispatched().len();
+        watchtower
+            .handle_challenge_no_settled_tx(context, &no_settled(1))
+            .unwrap();
+        watchtower
+            .handle_reveal_claim_gate_txs(
+                context,
+                &start_name,
+                &confirmed_at(&fixture, &start_name, 140),
+            )
+            .unwrap();
+        assert_eq!(context.bitcoin_coordinator.dispatched().len(), before);
+    }
+
+    #[test]
+    fn reveal_claim_gate_names_carry_their_slot() {
+        for (name, slot) in [
+            ("REVEAL_CLAIM_GATE_0_START", 0),
+            ("REVEAL_CLAIM_GATE_12_STOP_3", 12),
+            ("REVEAL_CLAIM_GATE_5_SUCCESS", 5),
+        ] {
+            assert_eq!(
+                DisputeCoreProtocol::reveal_claim_gate_slot(name).unwrap(),
+                slot
+            );
+        }
+        assert!(DisputeCoreProtocol::reveal_claim_gate_slot("REVEAL_INPUT_TX_0").is_err());
+        assert_eq!(
+            extract_double_index(&double_indexed_name(CHALLENGE_NO_SETTLED_TX, 4, 2)).unwrap(),
+            (4, 2)
+        );
     }
 
     #[test]
@@ -9226,16 +10250,9 @@ mod tests {
         let reimbursement_outputs = owner
             .create_reimbursement_output(&data, &keys, &committee, &settings)
             .unwrap();
-        let reveal_output = OutputType::taproot(
-            get_reveal_output_value(committee.members.len()),
-            &committee.dispute_aggregated_key,
-            &[timelock(
-                settings.op_won_timelock,
-                &committee.take_aggregated_key,
-                SignMode::Aggregate,
-            )],
-        )
-        .unwrap();
+        let reveal_outputs = owner
+            .reveal_outputs(&committee, &keys, data.member_index)
+            .unwrap();
         for (slot, reimbursement_output) in reimbursement_outputs.iter().enumerate() {
             owner
                 .create_dispute_core(
@@ -9246,7 +10263,7 @@ mod tests {
                     &keys,
                     reimbursement_output.clone(),
                     &fixture.env.context,
-                    &reveal_output,
+                    &reveal_outputs,
                     &settings,
                 )
                 .unwrap();
