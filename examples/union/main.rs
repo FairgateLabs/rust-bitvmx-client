@@ -29,18 +29,22 @@ use bitvmx_client::{
     program::{
         participant::ParticipantRole,
         protocols::{
+            claim::ClaimGate,
             dispute::program_input,
             union::{
                 common::{
-                    get_accept_pegin_pid, get_advance_funds_pid, get_dispute_channel_pid,
-                    get_dispute_core_pid, indexed_name,
+                    double_indexed_name, get_accept_pegin_pid, get_advance_funds_pid,
+                    get_dispute_channel_pid, get_dispute_core_pid, get_full_penalization_pid,
+                    indexed_name, triple_indexed_name,
                 },
                 types::{
                     FundsAdvanced, PegInAccepted, ACCEPT_PEGIN_TX, ADVANCE_FUNDS_TX,
-                    CANCEL_TAKE0_TX, CHALLENGE_TX, INPUT_NOT_REVEALED_TX, OPERATOR_TAKE_TX,
-                    OPERATOR_WON_TX, OP_INITIAL_DEPOSIT_TX, OP_SELF_DISABLER_TX,
+                    CANCEL_TAKE0_TX, CHALLENGE_NO_SETTLED_TX, CHALLENGE_SETTLED_TX, CHALLENGE_TX,
+                    INPUT_NOT_REVEALED_TX, OPERATOR_TAKE_TX, OPERATOR_WON_TX, OP_CLAIM_GATE,
+                    OP_COSIGN_TX, OP_INITIAL_DEPOSIT_TX, OP_SELF_DISABLER_TX, OP_WON_CHALLENGE_TX,
                     PROTOCOL_FUNDING_TX, REIMBURSEMENT_KICKOFF_TX, REQUEST_PEGIN_TX,
-                    REVEAL_INPUT_TX, WT_SELF_DISABLER_TX, WT_START_ENABLER_TX,
+                    REVEAL_CLAIM_GATE, REVEAL_INPUT_TX, WT_INIT_CHALLENGE_TX, WT_NO_CHALLENGE_TX,
+                    WT_SELF_DISABLER_TX, WT_START_ENABLER_TX,
                 },
             },
         },
@@ -49,7 +53,7 @@ use bitvmx_client::{
     types::OutgoingBitVMXApiMessages,
 };
 use core::convert::Into;
-use std::{env, thread, time::Duration};
+use std::{collections::HashSet, env, thread, time::Duration};
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -104,6 +108,7 @@ pub fn main() -> Result<()> {
         Some("wt_disabler") => cli_wt_disabler()?,
         Some("op_no_cosign") => cli_op_no_cosign()?,
         Some("wt_no_challenge") => cli_wt_no_challenge()?,
+        Some("challenge_no_settled") => cli_challenge_no_settled()?,
         Some("input_not_revealed") => cli_input_not_revealed()?,
         Some("double_challenge") => cli_double_challenge()?,
         Some("self_disablers") => cli_self_disablers()?,
@@ -174,7 +179,11 @@ fn print_usage() {
     );
     print_cmd_help(
         "wt_no_challenge",
-        "Forces to dispatch WT_NO_CHALLENGE_TX after a challenge",
+        "Forces to dispatch WT_NO_CHALLENGE_TX after a challenge, then follows the operator to OPERATOR_WON_TX",
+    );
+    print_cmd_help(
+        "challenge_no_settled",
+        "Watchtowers challenge the kickoff but never init the challenge: CHALLENGE_NO_SETTLED_TX, then OPERATOR_WON_TX",
     );
     print_cmd_help(
         "input_not_revealed",
@@ -752,23 +761,145 @@ pub fn cli_wt_no_challenge() -> Result<()> {
         ChallengeReason::funds_advanced(),
     )?;
 
-    let blocks_to_wait = PEGIN_CONFIRMATIONS as u32 + 22; // Amount of blocks enough to allow WT to open a challenge but not enough to dispatch the START_CH. Fine tunning may be required.
-    info!("Mining {} blocks...", blocks_to_wait);
-    wait_for_blocks(&committee.bitcoin_client, blocks_to_wait)?;
+    let settings = committee.settings.clone();
+    let confirmations = settings.pegin_confirmations as u32;
+    let wts = watchtowers(&committee, op_index);
+    let mut watcher = TxWatcher::default();
 
-    for (wt_index, _) in committee.members.iter().enumerate() {
-        if wt_index == op_index {
-            continue;
-        }
-
-        // Shutdown watchtowers to avoid them to send START_CH
-        committee.members[wt_index].bitvmx.shutdown();
+    // Each watchtower settles its challenge with CHALLENGE_SETTLED_TX when its WT_INIT_CHALLENGE_TX
+    // is confirmed, the same moment the operator answers with OP_COSIGN_TX. The watchtower only
+    // sends START_CH once OP_COSIGN_TX is confirmed, so shutting the watchtowers down as soon as
+    // every CHALLENGE_SETTLED_TX is mined leaves the challenges initialized but never started.
+    let fp_pid = get_full_penalization_pid(committee.committee_id());
+    let settled: Vec<String> = wts
+        .iter()
+        .map(|wt| triple_indexed_name(CHALLENGE_SETTLED_TX, *wt, op_index, slot_index))
+        .collect();
+    let mut settled_txids = Vec::new();
+    for name in &settled {
+        settled_txids.push(watcher.txid(&committee.members[op_index], fp_pid, name)?);
     }
-    // Amount of blocks enough to allow OP to dispatch WT_NO_CHALLENGE_TX and following TXs
-    let blocks_to_wait = committee.settings.wt_no_challenge_timelock + PEGIN_CONFIRMATIONS + 30;
-    info!("Mining {} blocks...", blocks_to_wait);
-    wait_for_blocks(&committee.bitcoin_client, blocks_to_wait as u32)?;
+    let budget = kickoff_budget() + settings.challenge_not_settled_timelock as u32;
+    watcher.wait_for_inclusion(&committee, op_index, &settled_txids, budget)?;
+    shutdown_watchtowers(&committee, &wts);
 
+    let reaction = 2 * confirmations + 10;
+    let per_wt = |prefix: &str| -> Vec<String> {
+        wts.iter()
+            .map(|wt| double_indexed_name(prefix, *wt, op_index))
+            .collect()
+    };
+    watcher.wait_for(
+        &committee,
+        op_index,
+        &per_wt(WT_INIT_CHALLENGE_TX),
+        reaction,
+    )?;
+    watcher.wait_for(&committee, op_index, &settled, reaction)?;
+    watcher.wait_for(&committee, op_index, &per_wt(OP_COSIGN_TX), reaction)?;
+
+    // The operator claims every unstarted challenge and wins it through its claim gate, which
+    // consumes the watchtower's OP STOPPER in the reveal.
+    watcher.wait_for(
+        &committee,
+        op_index,
+        &per_wt(WT_NO_CHALLENGE_TX),
+        settings.wt_no_challenge_timelock as u32 + reaction,
+    )?;
+    let op_gate_success: Vec<String> = per_wt(OP_CLAIM_GATE)
+        .iter()
+        .map(|gate| ClaimGate::tx_success(gate))
+        .collect();
+    watcher.wait_for(
+        &committee,
+        op_index,
+        &op_gate_success,
+        settings.claim_gate_timelock as u32 + 2 * reaction,
+    )?;
+    let won_challenge: Vec<String> = wts
+        .iter()
+        .map(|wt| triple_indexed_name(OP_WON_CHALLENGE_TX, *wt, op_index, slot_index))
+        .collect();
+    watcher.wait_for(&committee, op_index, &won_challenge, reaction)?;
+
+    wait_for_reveal_claim(&committee, &mut watcher, op_index, slot_index)?;
+
+    // Every challenge was settled, so no stopper may have been consumed by the timelock path.
+    let no_settled: Vec<String> = wts
+        .iter()
+        .map(|wt| double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot_index, *wt))
+        .filter(|name| watcher.seen(name))
+        .collect();
+    if !no_settled.is_empty() {
+        anyhow::bail!(
+            "{:?} mined although every challenge was settled",
+            no_settled
+        );
+    }
+
+    info!("WT no challenge test complete.");
+    Ok(())
+}
+
+/// The watchtowers challenge the kickoff but go offline before they can answer the reveal with
+/// WT_INIT_CHALLENGE_TX. Their challenges are never settled, so the operator consumes each OP
+/// STOPPER with CHALLENGE_NO_SETTLED_TX and claims OPERATOR_WON_TX through the reveal claim gate.
+pub fn cli_challenge_no_settled() -> Result<()> {
+    if HIGH_FEE_NODE_ENABLED {
+        // Due to self disablers does not have speedup by now
+        info!("This example works better with a client node with low fees. Please disable HIGH_FEE_NODE_ENABLED and try again.");
+        return Ok(());
+    }
+
+    let (mut committee, mut user, _) = pegin_setup(1, NETWORK == Network::Regtest)?;
+    let (slot_index, _, _, _) = request_and_accept_pegin(&mut committee, &mut user)?;
+    let op_index = 1;
+
+    challenge(
+        &mut committee,
+        op_index,
+        slot_index,
+        false,
+        true,
+        ChallengeReason::funds_advanced(),
+    )?;
+
+    let settings = committee.settings.clone();
+    let reaction = 2 * settings.pegin_confirmations as u32 + 10;
+    let wts = watchtowers(&committee, op_index);
+    let mut watcher = TxWatcher::default();
+
+    // The operator answers CHALLENGE_TX with REVEAL_INPUT_TX, and the watchtowers would answer
+    // the reveal with WT_INIT_CHALLENGE_TX once it is confirmed. Shutting them down when
+    // CHALLENGE_TX is reported leaves the challenge open and never settled.
+    watcher.wait_for(
+        &committee,
+        op_index,
+        &[indexed_name(CHALLENGE_TX, slot_index)],
+        kickoff_budget(),
+    )?;
+    shutdown_watchtowers(&committee, &wts);
+
+    watcher.wait_for(
+        &committee,
+        op_index,
+        &[indexed_name(REVEAL_INPUT_TX, slot_index)],
+        reaction,
+    )?;
+    let no_settled: Vec<String> = wts
+        .iter()
+        .map(|wt| double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot_index, *wt))
+        .collect();
+    watcher.wait_for(
+        &committee,
+        op_index,
+        &no_settled,
+        settings.challenge_not_settled_timelock as u32 + reaction,
+    )?;
+
+    wait_for_reveal_claim(&committee, &mut watcher, op_index, slot_index)?;
+
+    info!("Challenge no settled test complete.");
     Ok(())
 }
 
@@ -1577,6 +1708,181 @@ fn wait_for_blocks(bitcoin_client: &BitcoinWrapper, mut blocks: u32) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Watchtowers of a challenge against `op_index`: every other member.
+fn watchtowers(committee: &Committee, op_index: usize) -> Vec<usize> {
+    (0..committee.members.len())
+        .filter(|index| *index != op_index)
+        .collect()
+}
+
+fn shutdown_watchtowers(committee: &Committee, wts: &[usize]) {
+    for wt_index in wts {
+        info!("Shutting down watchtower {}", wt_index);
+        committee.members[*wt_index].bitvmx.shutdown();
+    }
+}
+
+/// Blocks to allow for the advance, deposit, kickoff and challenge inclusion.
+fn kickoff_budget() -> u32 {
+    (3 * get_blocks_to_wait()).max(PEGIN_CONFIRMATIONS as u32 + 20)
+        + 2 * PEGIN_CONFIRMATIONS as u32
+        + 20
+}
+
+/// Once every OP STOPPER of the reveal is consumed, the operator starts the reveal claim gate,
+/// claims its SUCCESS after `claim_gate_timelock` and dispatches OPERATOR_WON_TX.
+fn wait_for_reveal_claim(
+    committee: &Committee,
+    watcher: &mut TxWatcher,
+    op_index: usize,
+    slot_index: usize,
+) -> Result<()> {
+    let settings = &committee.settings;
+    let reaction = 2 * settings.pegin_confirmations as u32 + 10;
+    let gate = indexed_name(REVEAL_CLAIM_GATE, slot_index);
+    watcher.wait_for(
+        committee,
+        op_index,
+        &[ClaimGate::tx_start(&gate)],
+        settings.challenge_not_settled_timelock as u32 + reaction,
+    )?;
+    watcher.wait_for(
+        committee,
+        op_index,
+        &[ClaimGate::tx_success(&gate)],
+        settings.claim_gate_timelock as u32 + reaction,
+    )?;
+    watcher.wait_for(
+        committee,
+        op_index,
+        &[indexed_name(OPERATOR_WON_TX, op_index)],
+        reaction,
+    )
+}
+
+/// Tracks the protocol transactions a member reports as mined. Every protocol transaction with
+/// the requested confirmations reaches the member client as `Transaction(pid, status, name)`, so
+/// any transaction can be awaited by name, whichever protocol and node dispatches it.
+#[derive(Default)]
+struct TxWatcher {
+    seen: HashSet<String>,
+}
+
+impl TxWatcher {
+    fn seen(&self, name: &str) -> bool {
+        self.seen.contains(name)
+    }
+
+    fn record(&mut self, message: &OutgoingBitVMXApiMessages) {
+        if let OutgoingBitVMXApiMessages::Transaction(_, _, Some(name)) = message {
+            if self.seen.insert(name.clone()) {
+                info!("Mined {}", name);
+            }
+        }
+    }
+
+    fn drain(&mut self, member: &Member) -> Result<()> {
+        while let Some((message, _)) = member.bitvmx.get_message()? {
+            self.record(&message);
+        }
+        Ok(())
+    }
+
+    /// Mines one block at a time until `member` reports every name as mined.
+    fn wait_for(
+        &mut self,
+        committee: &Committee,
+        member: usize,
+        names: &[String],
+        max_blocks: u32,
+    ) -> Result<()> {
+        info!("Waiting up to {} blocks for {:?}", max_blocks, names);
+        for _ in 0..=max_blocks {
+            self.drain(&committee.members[member])?;
+            if names.iter().all(|name| self.seen(name)) {
+                return Ok(());
+            }
+            self.next_block(committee)?;
+        }
+        self.drain(&committee.members[member])?;
+        let missing: Vec<&String> = names.iter().filter(|name| !self.seen(name)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Timed out after {} blocks waiting for {:?}",
+            max_blocks,
+            missing
+        )
+    }
+
+    /// Mines one block at a time until every txid has at least one confirmation. Unlike
+    /// `wait_for`, it does not wait for the protocol confirmations.
+    fn wait_for_inclusion(
+        &mut self,
+        committee: &Committee,
+        member: usize,
+        txids: &[Txid],
+        max_blocks: u32,
+    ) -> Result<()> {
+        info!(
+            "Waiting up to {} blocks for {:?} inclusion",
+            max_blocks, txids
+        );
+        for _ in 0..=max_blocks {
+            self.drain(&committee.members[member])?;
+            let mut included = true;
+            for txid in txids {
+                included &= committee
+                    .bitcoin_client
+                    .get_raw_transaction_info(txid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|info| info.confirmations.unwrap_or(0) > 0);
+            }
+            if included {
+                return Ok(());
+            }
+            self.next_block(committee)?;
+        }
+        anyhow::bail!(
+            "Timed out after {} blocks waiting for {:?} inclusion",
+            max_blocks,
+            txids
+        )
+    }
+
+    /// Txid of a protocol transaction, as built by `member`.
+    fn txid(&mut self, member: &Member, pid: Uuid, name: &str) -> Result<Txid> {
+        member
+            .bitvmx
+            .get_transaction_by_name(pid, name.to_string())?;
+        loop {
+            let message = member
+                .bitvmx
+                .wait_message(Some(macros::TIMEOUT_SECS), None)?;
+            match message {
+                OutgoingBitVMXApiMessages::TransactionInfo(id, tx_name, tx)
+                    if id == pid && tx_name == name =>
+                {
+                    return Ok(tx.compute_txid());
+                }
+                OutgoingBitVMXApiMessages::NotFound(id, _) if id == pid => {
+                    anyhow::bail!("{} not found in program {}", name, pid)
+                }
+                other => self.record(&other),
+            }
+        }
+    }
+
+    fn next_block(&self, committee: &Committee) -> Result<()> {
+        committee.bitcoin_client.wait_for_blocks(1)?;
+        // Let the nodes process the block news before checking again.
+        thread::sleep(Duration::from_secs(1));
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]

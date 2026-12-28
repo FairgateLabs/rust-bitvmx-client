@@ -1,4 +1,4 @@
-const TIMEOUT_SECS: std::time::Duration = std::time::Duration::from_secs(120);
+pub const TIMEOUT_SECS: std::time::Duration = std::time::Duration::from_secs(120);
 
 use bitvmx_client::{client::BitVMXClient, types::OutgoingBitVMXApiMessages};
 use std::{thread, time::Duration};
