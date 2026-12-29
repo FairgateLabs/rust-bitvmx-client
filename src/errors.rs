@@ -22,6 +22,14 @@ use uuid::Uuid;
 pub enum BitVMXError {
     #[error("Reimbursement kickoff pending")]
     KickoffPending,
+    /// A reveal that needs protection (a registered STOP, or a registered challenge) has none.
+    /// Not fatal: the news is retried.
+    #[error("Reveal of slot {slot} by operator {op_index} is not protected: {reason}")]
+    RevealUnprotected {
+        op_index: usize,
+        slot: usize,
+        reason: String,
+    },
     /* =========================
      * Configuration & Init
      * ========================= */

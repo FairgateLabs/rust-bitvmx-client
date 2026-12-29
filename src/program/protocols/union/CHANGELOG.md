@@ -19,6 +19,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - `WT_NO_CHALLENGE_TX_<wt>_<op>` now pays a fixed fee of 4x the `estimate_fee()` estimate for its inputs and outputs (1,072 sat). It returns the rest to the watchtower's dispute key and ends with a `SPEEDUP_VALUE` output to the operator's dispute key, which is used to bump it. This replaces the zero-value `OP_RETURN` output and changes the transaction id, so dispute cores must be set up again.
 
+### Fixed
+
+- A watchtower records its decision at each reimbursement kickoff (`KICKOFF_DECISION_<slot>`: valid, rejected or lazily disabled) and uses it at the reveal: it opens its sub-dispute only for a kickoff it rejected. With no recorded decision it validates the kickoff at the reveal. The reveal of an operator that is already penalized is still challenged as a fallback, whatever the decision.
+- A watchtower and operator pair has one sub-dispute. A reveal for another slot is skipped without error and reported (`INIT_CHALLENGE_USED_<op>`), instead of failing and retrying every 10 seconds.
+- A reveal of a penalized operator reports success only if `STOP_OP_WON_TX` or the fallback challenge of that reveal is registered; otherwise the news is retried.
+- `STOP_OP_WON_TX` confirmation clears `REVEAL_IN_PROGRESS` only if it is set for the same slot. A penalized operator's reveal is handled (stop) before the double reveal check, and `TWO_DISPUTE_PENALIZATION_TX` is dispatched only if output 0 of the earlier reveal is not known to be spent.
+
 ### Documentation
 
 - Timing assumption between `OP_COSIGN_TX`, `START_CH` and `WT_NO_CHALLENGE_TX` (`docs/union-protocols.md`).

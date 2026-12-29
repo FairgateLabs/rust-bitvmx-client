@@ -19,7 +19,7 @@ use crate::{
         participant::ParticipantRole,
         protocols::union::types::{
             Committee, DisputeTxNotification, DisputeTxType, PenalizedMember, ACCEPT_PEGIN_TX,
-            MY_IDX, OP_CLAIM_GATE, REIMBURSEMENT_KICKOFF_HEIGHT, REVEAL_HEIGHT,
+            MY_IDX, OP_CLAIM_GATE, REIMBURSEMENT_KICKOFF_HEIGHT, REVEAL_HEIGHT, REVEAL_IN_PROGRESS,
             REVEAL_OP_STOPPER_CONSUMED, SPEEDUP_VALUE, WT_CLAIM_GATE,
         },
         variables::{PartialUtxo, VariableTypes},
@@ -511,6 +511,37 @@ pub fn collect_input_signatures(
     }
 
     Ok(input_args)
+}
+
+/// Clears the REVEAL_IN_PROGRESS marker of a dispute core only if it is set for `slot_index`: the
+/// confirmation of an old slot never clears the marker of a later one. Returns whether it cleared.
+pub fn clear_reveal_in_progress_for_slot<BC: BitcoinCoordinatorApi>(
+    context: &ProgramContext<BC>,
+    dispute_core_id: &Uuid,
+    slot_index: usize,
+) -> Result<bool, BitVMXError> {
+    let in_progress = match context
+        .globals
+        .get_var(dispute_core_id, REVEAL_IN_PROGRESS)?
+    {
+        Some(var) => Some(var.number()?),
+        None => None,
+    };
+    if in_progress != Some(slot_index as u32) {
+        info!(
+            "Not cleaning {} for dispute core {}: it is {:?} and the confirmed slot is {}",
+            REVEAL_IN_PROGRESS, dispute_core_id, in_progress, slot_index
+        );
+        return Ok(false);
+    }
+    context
+        .globals
+        .unset_var(dispute_core_id, REVEAL_IN_PROGRESS)?;
+    info!(
+        "Cleaned {} for dispute core {}",
+        REVEAL_IN_PROGRESS, dispute_core_id
+    );
+    Ok(true)
 }
 
 pub fn save_penalized_member<BC: BitcoinCoordinatorApi>(

@@ -30,9 +30,9 @@ use crate::{
             protocol_handler::{ProtocolContext, ProtocolHandler},
             union::{
                 common::{
-                    add_speedups, collect_input_signatures, create_transaction_reference,
-                    double_indexed_name, extract_double_index, extract_triple_index,
-                    first_unspent_reveal_stopper, get_dispute_core_pid,
+                    add_speedups, clear_reveal_in_progress_for_slot, collect_input_signatures,
+                    create_transaction_reference, double_indexed_name, extract_double_index,
+                    extract_triple_index, first_unspent_reveal_stopper, get_dispute_core_pid,
                     get_initial_deposit_output_type, get_op_disabler_directory_output_value,
                     indexed_name, lazy_disabler_height, load_kickoff_height,
                     reveal_claim_start_height, save_penalized_member, save_reveal_stopper_consumed,
@@ -253,6 +253,10 @@ impl ProtocolHandler for FullPenalizationProtocol {
                 slot_index,
                 DisputeTxType::StopOperatorWon,
             )?;
+
+            // The stop settles this slot's reveal, so its marker is stale. A marker of another
+            // slot belongs to a reveal that is still being handled.
+            clear_reveal_in_progress_for_slot(program_context, &dispute_protocol_id, slot_index)?;
         }
 
         Ok(ResultDisposition::Success)
