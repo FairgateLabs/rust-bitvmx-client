@@ -887,7 +887,13 @@ impl ProtocolHandler for DisputeCoreProtocol {
             if self.penalized_operator_reveal(program_context)? {
                 self.handle_reveal_input_tx(program_context, &tx_name, &tx_status)?;
             } else if !self.is_my_dispute_core(program_context)? {
-                self.handle_watchtower_reveal(program_context, slot_index, &tx_name, &tx_status)?;
+                self.handle_watchtower_reveal(
+                    program_context,
+                    slot_index,
+                    &tx_name,
+                    &tx_status,
+                    false,
+                )?;
             } else if self.handle_double_reveal(program_context, slot_index)? {
                 return Ok(ResultDisposition::Success);
             } else {
@@ -4765,6 +4771,7 @@ impl DisputeCoreProtocol {
         slot_index: usize,
         tx_name: &str,
         tx_status: &TransactionStatus,
+        strict: bool,
     ) -> Result<(), BitVMXError> {
         if self
             .get_slot_var(context, TWO_DISPUTE_DONE, slot_index)?
@@ -4796,7 +4803,11 @@ impl DisputeCoreProtocol {
             }
             Some(in_progress) => {
                 if self.has_pair_record(context, TWO_DISPUTE_RELEASED, in_progress, slot_index)?
-                    || self.reveal_claim_started(context, in_progress)
+                    || if strict {
+                        self.reveal_claim_started_checked(context, in_progress)?
+                    } else {
+                        self.reveal_claim_started(context, in_progress)
+                    }
                 {
                     // The penalty of this pair cannot confirm, so this reveal stands on its own.
                     info!(
@@ -4895,8 +4906,8 @@ impl DisputeCoreProtocol {
         ) {
             return self.confirm_pair(context, slot_index, other);
         }
-        if self.reveal_claim_started(context, slot_index)
-            || self.reveal_claim_started(context, other)
+        if self.reveal_claim_started_checked(context, slot_index)?
+            || self.reveal_claim_started_checked(context, other)?
         {
             return self.release_pair(context, slot_index, other);
         }
@@ -4965,11 +4976,11 @@ impl DisputeCoreProtocol {
         self.cancel_dispatch(context, &Self::two_dispute_name(first, second), None);
 
         for slot in [first.min(second), first.max(second)] {
-            if self.reveal_claim_started(context, slot) {
+            if self.reveal_claim_started_checked(context, slot)? {
                 continue;
             }
             let (name, status) = self.confirmed_reveal(context, slot)?;
-            self.handle_watchtower_reveal(context, slot, &name, &status)?;
+            self.handle_watchtower_reveal(context, slot, &name, &status, true)?;
         }
         Ok(())
     }
@@ -5043,7 +5054,15 @@ impl DisputeCoreProtocol {
             return Ok(());
         }
         let (first, second) = extract_double_index(&tx_name)?;
-        self.release_pair(context, first, second)
+        if self.get_slot_var(context, TWO_DISPUTE_PAIR, first)? != Some(second) {
+            return Ok(());
+        }
+        // The news is a snapshot: the current state of the penalty decides.
+        match self.two_dispute_status(context, first, second)? {
+            TransactionStatus::Confirmed { .. } => self.confirm_pair(context, first, second),
+            TransactionStatus::InMempool => Ok(()),
+            TransactionStatus::NotFound => self.release_pair(context, first, second),
+        }
     }
 
     /// The reveal of a watchtower's view of another operator whose operator is already penalized.
@@ -5067,6 +5086,21 @@ impl DisputeCoreProtocol {
     /// Positive evidence that output 0 of the reveal of `slot_index` is spent: its claim START is
     /// in a block. Anything else, a failed read included, counts as unspent, so the double reveal
     /// is still penalized.
+    /// Like `reveal_claim_started`, for recovery of a pending pair: a failed read is an error and
+    /// leaves the state as it was, instead of counting as unspent.
+    fn reveal_claim_started_checked<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+    ) -> Result<bool, BitVMXError> {
+        let name = ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, slot_index));
+        let txid = self.get_transaction_id_by_name(&name)?;
+        Ok(matches!(
+            context.bitcoin_coordinator.get_transaction(txid)?,
+            TransactionStatus::Confirmed { .. }
+        ))
+    }
+
     fn reveal_claim_started<BC: BitcoinCoordinatorApi>(
         &self,
         context: &ProgramContext<BC>,
@@ -11613,7 +11647,6 @@ mod tests {
             // The status of START(0) cannot be read, so unsure counts as unspent.
             fixture.reveal_news(1).unwrap();
             assert!(fixture.registered_two_dispute(0, 1));
-            let registered = fixture.mock().registered();
 
             // START(0) is in a block and its spend is reported.
             fixture.confirm(&StopFixture::start(0));
@@ -11767,6 +11800,67 @@ mod tests {
             assert!(fixture
                 .spend_subscriptions()
                 .contains(&fixture.computed_txid(&StopFixture::reveal(2))));
+        }
+
+        #[test]
+        fn a_delayed_dispatch_error_does_not_release_a_penalty_that_is_confirmed_now() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            let penalty = StopFixture::two_dispute(0, 1);
+            fixture.confirm(&penalty);
+
+            fixture.dispatch_error_news(&penalty).unwrap();
+
+            assert!(fixture.pair_record(TWO_DISPUTE_CONFIRMED, 0, 1));
+            assert!(!fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), None);
+        }
+
+        #[test]
+        fn a_dispatch_error_keeps_a_penalty_that_is_in_the_mempool_and_a_failed_read_is_retried() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            let penalty = StopFixture::two_dispute(0, 1);
+            fixture.set_status(&penalty, TransactionStatus::InMempool);
+
+            fixture.dispatch_error_news(&penalty).unwrap();
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert!(!fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+
+            fixture.mock().fail_next_get_transaction(non_fatal());
+            assert!(fixture.dispatch_error_news(&penalty).is_err());
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert!(!fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+        }
+
+        #[test]
+        fn a_failed_status_read_during_recovery_keeps_the_pair_for_a_retry() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            fixture.confirm(&StopFixture::start(0));
+            fixture.mock().fail_next_get_transaction(non_fatal());
+            let store = fixture.env.storage();
+
+            store.begin_global_transaction().unwrap();
+            let result = fixture.spend_news(0, &StopFixture::start(0));
+            match &result {
+                Ok(_) => store.commit_global_transaction().unwrap(),
+                Err(_) => store.rollback_global_transaction().unwrap(),
+            }
+
+            assert!(result.is_err(), "a failed read is retried, got {result:?}");
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), Some(0));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), None);
+            assert!(!fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+
+            // The retry completes the release.
+            fixture.spend_news(0, &StopFixture::start(0)).unwrap();
+            assert!(fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), Some(1));
         }
 
         #[test]
