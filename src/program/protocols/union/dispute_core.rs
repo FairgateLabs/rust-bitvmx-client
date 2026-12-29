@@ -9,7 +9,7 @@ use crate::{
         protocols::{
             claim::{ClaimGate, CLAIM_GATE_START, CLAIM_GATE_STOP, CLAIM_GATE_SUCCESS},
             dispute::{self, program_input_prev_prefix, program_input_prev_protocol},
-            protocol_handler::{action_wins_prefix, ProtocolContext, ProtocolHandler},
+            protocol_handler::{action_wins_prefix, ErrorNews, ProtocolContext, ProtocolHandler},
             union::{
                 common::{
                     add_speedups, collect_input_signatures, create_transaction_reference,
@@ -45,8 +45,8 @@ use crate::{
         PROGRAM_TYPE_FULL_PENALIZATION,
     },
 };
-use bitcoin::{Amount, PublicKey, ScriptBuf, Transaction, Txid, Witness};
-use bitcoin_coordinator::{MonitorTarget, TransactionStatus};
+use bitcoin::{Amount, OutPoint, PublicKey, ScriptBuf, Transaction, Txid, Witness};
+use bitcoin_coordinator::{types::CoordinatorNews, MonitorTarget, NewsKind, TransactionStatus};
 use bitcoin_scriptexec::scriptint_vec;
 use core::result::Result::Ok;
 use key_manager::winternitz::{message_bytes_length, WinternitzPublicKey, WinternitzType};
@@ -80,11 +80,19 @@ const PEGOUT_ID_KEYS: &str = "PEGOUT_ID_KEYS";
 const MEMBERS_SLOT_ID_KEYS: &str = "MEMBERS_SLOT_ID_KEYS";
 const MEMBERS_PEGOUT_ID_KEYS: &str = "MEMBERS_PEGOUT_ID_KEYS";
 const INIT_CHALLENGE_SLOT: &str = "INIT_CHALLENGE_SLOT";
-/// Set in the watchtower's own dispute core, per operator, once its sub-dispute was registered.
-/// The value is the slot it was registered for.
-const INIT_CHALLENGE_USED: &str = "INIT_CHALLENGE_USED";
 /// What this watchtower decided at the kickoff of a slot, per slot.
 const KICKOFF_DECISION: &str = "KICKOFF_DECISION";
+/// `TWO_DISPUTE_PAIR_<slot>` is the other slot while `TWO_DISPUTE_PENALIZATION_TX` of the pair is
+/// registered and not yet settled. Both slots of the pair carry it.
+const TWO_DISPUTE_PAIR: &str = "TWO_DISPUTE_PAIR";
+/// `TWO_DISPUTE_CONFIRMED_<min>_<max>`: the double reveal penalty of the pair was confirmed.
+const TWO_DISPUTE_CONFIRMED: &str = "TWO_DISPUTE_CONFIRMED";
+/// `TWO_DISPUTE_DONE_<slot>` is the other slot of a confirmed pair. It marks replays.
+const TWO_DISPUTE_DONE: &str = "TWO_DISPUTE_DONE";
+/// `TWO_DISPUTE_RELEASED_<min>_<max>`: the pair could not confirm, so it is never paired again.
+const TWO_DISPUTE_RELEASED: &str = "TWO_DISPUTE_RELEASED";
+/// `REVEAL_REACTED_<slot>`: the normal reaction to the reveal of the slot was committed.
+const REVEAL_REACTED: &str = "REVEAL_REACTED";
 const CLAIM_INIT_MINED: &str = "CLAIM_INIT_MINED";
 const WT_START_ENABLER_DISPATCHED: &str = "WT_START_ENABLER_DISPATCHED";
 
@@ -812,7 +820,7 @@ impl ProtocolHandler for DisputeCoreProtocol {
     fn notify_news<BC: BitcoinCoordinatorApi>(
         &self,
         tx_id: Txid,
-        _vout: Option<u32>,
+        vout: Option<u32>,
         tx_status: TransactionStatus,
         context: String,
         program_context: &ProgramContext<BC>,
@@ -820,6 +828,13 @@ impl ProtocolHandler for DisputeCoreProtocol {
         info!("Notified of transaction: {}. Context: {}", tx_id, context);
 
         let tx_name = self.get_transaction_name_by_id(tx_id)?;
+
+        // The spend of an output this protocol subscribed to: `tx_id` is the spent output's
+        // transaction and `tx_status` is the spender's. It never goes through the reveal path.
+        if let Some(vout) = vout {
+            self.handle_spend_news(program_context, &tx_name, vout, &tx_status)?;
+            return Ok(ResultDisposition::Success);
+        }
 
         info!(
             "DisputeCoreProtocol received news of transaction: {}, txid: {} with {} confirmations. Context: {}",
@@ -871,10 +886,19 @@ impl ProtocolHandler for DisputeCoreProtocol {
             // nothing once it is disabled, so the stop comes first.
             if self.penalized_operator_reveal(program_context)? {
                 self.handle_reveal_input_tx(program_context, &tx_name, &tx_status)?;
+            } else if !self.is_my_dispute_core(program_context)? {
+                self.handle_watchtower_reveal(program_context, slot_index, &tx_name, &tx_status)?;
             } else if self.handle_double_reveal(program_context, slot_index)? {
                 return Ok(ResultDisposition::Success);
             } else {
                 self.handle_reveal_input_tx(program_context, &tx_name, &tx_status)?;
+            }
+        } else if tx_name.starts_with(TWO_DISPUTE_PENALIZATION_TX) {
+            if !self.is_my_dispute_core(program_context)?
+                && matches!(tx_status, TransactionStatus::Confirmed { .. })
+            {
+                let (first, second) = extract_double_index(&tx_name)?;
+                self.confirm_pair(program_context, first, second)?;
             }
         } else if tx_name.starts_with(INPUT_NOT_REVEALED_TX) {
             let slot_index = extract_index(&tx_name, INPUT_NOT_REVEALED_TX)?;
@@ -908,6 +932,27 @@ impl ProtocolHandler for DisputeCoreProtocol {
         }
 
         Ok(ResultDisposition::Success)
+    }
+
+    fn notify_error_news<BC: BitcoinCoordinatorApi>(
+        &self,
+        error_news: ErrorNews,
+        program_context: &ProgramContext<BC>,
+    ) -> Result<(), BitVMXError> {
+        match error_news {
+            ErrorNews::Monitor(news) => {
+                if let (MonitorTarget::SpendingUtxo(outpoint), NewsKind::ProbablyUnreachableUTXO) =
+                    (&news.target, &news.kind)
+                {
+                    self.handle_unreachable_claim_start(program_context, outpoint)?;
+                }
+            }
+            ErrorNews::Coordinator(CoordinatorNews::DispatchError { txid, .. }) => {
+                self.handle_two_dispute_dispatch_error(program_context, txid)?;
+            }
+            ErrorNews::Coordinator(_) => {}
+        }
+        Ok(())
     }
 
     fn notify_external_news<BC: BitcoinCoordinatorApi>(
@@ -3959,22 +4004,26 @@ impl DisputeCoreProtocol {
                     Some(block_height),
                     self.ctx.id,
                 )?;
-            } else if !is_reveal_stopper_consumed(
-                context,
-                self.ctx.id,
-                slot_index,
-                self.ctx.my_idx,
-            )? {
-                let name = ClaimGate::tx_stop(&gate, Self::stopper_index(self.ctx.my_idx)?);
-                info!(
-                    id = self.ctx.my_idx,
-                    "Reveal claim of slot {} started with my OP STOPPER unspent, dispatching {}",
-                    slot_index,
-                    name
-                );
-                let (tx, speedup) =
-                    self.claim_gate_tx(context, &name, &Self::reveal_claim_stop_inputs(), true)?;
-                self.log_and_dispatch(context, &name, tx, speedup, None, self.ctx.id)?;
+            } else {
+                // The START spends output 0 of the reveal: a pending double reveal penalty of
+                // this slot can no longer confirm.
+                self.reconcile_pair(context, slot_index)?;
+                if !is_reveal_stopper_consumed(context, self.ctx.id, slot_index, self.ctx.my_idx)? {
+                    let name = ClaimGate::tx_stop(&gate, Self::stopper_index(self.ctx.my_idx)?);
+                    info!(
+                        id = self.ctx.my_idx,
+                        "Reveal claim of slot {} started with my OP STOPPER unspent, dispatching {}",
+                        slot_index,
+                        name
+                    );
+                    let (tx, speedup) = self.claim_gate_tx(
+                        context,
+                        &name,
+                        &Self::reveal_claim_stop_inputs(),
+                        true,
+                    )?;
+                    self.log_and_dispatch(context, &name, tx, speedup, None, self.ctx.id)?;
+                }
             }
         } else if tx_name.ends_with(CLAIM_GATE_SUCCESS) {
             if is_operator {
@@ -4145,9 +4194,11 @@ impl DisputeCoreProtocol {
             &committee.members[self.ctx.my_idx].take_key,
         );
 
-        // A pair has one sub-dispute: its signing key can be used once.
-        let used_name = indexed_name(INIT_CHALLENGE_USED, data.member_index);
-        if let Some(used) = context.globals.get_var(&wt_dispute_core_id, &used_name)? {
+        // A pair has one sub-dispute: its signing key can be used once. INIT_CHALLENGE_SLOT is
+        // written in the same step as the registration, so a committed value, also one written
+        // before this guard existed, is positive evidence that the pair was used.
+        let slot_name = indexed_name(INIT_CHALLENGE_SLOT, data.member_index);
+        if let Some(used) = context.globals.get_var(&wt_dispute_core_id, &slot_name)? {
             let used_slot = used.number()?;
             if used_slot as usize == slot_index {
                 // The same reveal delivered again.
@@ -4233,8 +4284,6 @@ impl DisputeCoreProtocol {
             wt_dispute_core_id,
         )?;
 
-        self.set_number(context, &wt_dispute_core_id, &used_name, slot_index as u32)?;
-
         Ok(ChallengeOutcome::Registered { slot: slot_index })
     }
 
@@ -4295,6 +4344,19 @@ impl DisputeCoreProtocol {
         data: &DisputeCoreData,
         ignore_kickoff_decision: bool,
     ) -> Result<ChallengeOutcome, BitVMXError> {
+        self.challenge_reveal_with(context, slot_index, ignore_kickoff_decision, || {
+            self.dispatch_init_challenge(context, tx_name, tx_status, slot_index, data)
+        })
+    }
+
+    /// `challenge_reveal` with the registration of the sub-dispute as a parameter.
+    fn challenge_reveal_with<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+        ignore_kickoff_decision: bool,
+        register: impl FnOnce() -> Result<ChallengeOutcome, BitVMXError>,
+    ) -> Result<ChallengeOutcome, BitVMXError> {
         if !ignore_kickoff_decision {
             let decision = match self.kickoff_decision(context, slot_index)? {
                 Some(decision) => decision,
@@ -4344,7 +4406,7 @@ impl DisputeCoreProtocol {
             }
         }
 
-        self.dispatch_init_challenge(context, tx_name, tx_status, slot_index, data)
+        register()
     }
 
     /// Reaction of a watchtower to a reveal. When the operator is penalized, STOP_OP_WON_TX is
@@ -4596,6 +4658,392 @@ impl DisputeCoreProtocol {
         info!(id = self.ctx.my_idx, "Signed {}", name);
 
         Ok((tx, None))
+    }
+
+    fn get_slot_var<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        name: &str,
+        slot_index: usize,
+    ) -> Result<Option<usize>, BitVMXError> {
+        match context
+            .globals
+            .get_var(&self.ctx.id, &indexed_name(name, slot_index))?
+        {
+            Some(var) => Ok(Some(var.number()? as usize)),
+            None => Ok(None),
+        }
+    }
+
+    fn set_slot_var<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        name: &str,
+        slot_index: usize,
+        value: usize,
+    ) -> Result<(), BitVMXError> {
+        self.set_number(
+            context,
+            &self.ctx.id,
+            &indexed_name(name, slot_index),
+            value as u32,
+        )
+    }
+
+    fn pair_record_name(name: &str, first: usize, second: usize) -> String {
+        double_indexed_name(name, first.min(second), first.max(second))
+    }
+
+    fn has_pair_record<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        name: &str,
+        first: usize,
+        second: usize,
+    ) -> Result<bool, BitVMXError> {
+        Ok(context
+            .globals
+            .get_var(&self.ctx.id, &Self::pair_record_name(name, first, second))?
+            .is_some())
+    }
+
+    fn set_pair_record<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        name: &str,
+        first: usize,
+        second: usize,
+    ) -> Result<(), BitVMXError> {
+        self.set_number(
+            context,
+            &self.ctx.id,
+            &Self::pair_record_name(name, first, second),
+            1,
+        )
+    }
+
+    fn two_dispute_name(first: usize, second: usize) -> String {
+        Self::pair_record_name(TWO_DISPUTE_PENALIZATION_TX, first, second)
+    }
+
+    /// Chain status of `TWO_DISPUTE_PENALIZATION_TX` of the pair. A failed read is an error.
+    fn two_dispute_status<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        first: usize,
+        second: usize,
+    ) -> Result<TransactionStatus, BitVMXError> {
+        let txid = self.get_transaction_id_by_name(&Self::two_dispute_name(first, second))?;
+        Ok(context.bitcoin_coordinator.get_transaction(txid)?)
+    }
+
+    /// The reveal of the slot and its status, which must be confirmed.
+    fn confirmed_reveal<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+    ) -> Result<(String, TransactionStatus), BitVMXError> {
+        let name = indexed_name(REVEAL_INPUT_TX, slot_index);
+        let txid = self.get_transaction_id_by_name(&name)?;
+        let status = context.bitcoin_coordinator.get_transaction(txid)?;
+        if !matches!(status, TransactionStatus::Confirmed { .. }) {
+            return Err(BitVMXError::InvalidTransactionStatus(format!(
+                "{name} is not confirmed yet"
+            )));
+        }
+        Ok((name, status))
+    }
+
+    /// Watchtower: reaction to the reveal of an operator that is not penalized. The operator's
+    /// first reveal is the reveal in progress and gets the normal reaction. A second reveal is a
+    /// double reveal: it is penalized by registering `TWO_DISPUTE_PENALIZATION_TX` and both slots
+    /// are tracked as a pair until the penalty is settled. If the penalty cannot confirm, the pair
+    /// is released and its reveals get the normal reaction again (`release_pair`).
+    fn handle_watchtower_reveal<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+        tx_name: &str,
+        tx_status: &TransactionStatus,
+    ) -> Result<(), BitVMXError> {
+        if self
+            .get_slot_var(context, TWO_DISPUTE_DONE, slot_index)?
+            .is_some()
+        {
+            info!(
+                id = self.ctx.my_idx,
+                "The reveal of slot {} was penalized as a double reveal already", slot_index
+            );
+            return Ok(());
+        }
+        if self
+            .get_slot_var(context, TWO_DISPUTE_PAIR, slot_index)?
+            .is_some()
+        {
+            return self.reconcile_pair(context, slot_index);
+        }
+
+        match self
+            .get_reveal_in_progress(context)?
+            .map(|slot| slot as usize)
+        {
+            None => {
+                self.set_reveal_in_progress(context, slot_index)?;
+                self.react_to_reveal_once(context, slot_index, tx_name, tx_status)
+            }
+            Some(in_progress) if in_progress == slot_index => {
+                self.react_to_reveal_once(context, slot_index, tx_name, tx_status)
+            }
+            Some(in_progress) => {
+                if self.has_pair_record(context, TWO_DISPUTE_RELEASED, in_progress, slot_index)?
+                    || self.reveal_claim_started(context, in_progress)
+                {
+                    // The penalty of this pair cannot confirm, so this reveal stands on its own.
+                    info!(
+                        id = self.ctx.my_idx,
+                        "Not penalizing slots {} and {} as a double reveal",
+                        in_progress,
+                        slot_index
+                    );
+                    self.set_reveal_in_progress(context, slot_index)?;
+                    self.react_to_reveal_once(context, slot_index, tx_name, tx_status)
+                } else {
+                    self.register_two_dispute(context, in_progress, slot_index)
+                }
+            }
+        }
+    }
+
+    /// The normal reaction (stop or challenge), committed once per reveal.
+    fn react_to_reveal_once<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+        tx_name: &str,
+        tx_status: &TransactionStatus,
+    ) -> Result<(), BitVMXError> {
+        if self
+            .get_slot_var(context, REVEAL_REACTED, slot_index)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.handle_reveal_input_tx(context, tx_name, tx_status)?;
+        self.set_slot_var(context, REVEAL_REACTED, slot_index, 1)
+    }
+
+    /// Registers the double reveal penalty. The pair records and the spend subscriptions are
+    /// written in the same step, and an error leaves nothing behind, so success always means the
+    /// penalty is registered.
+    fn register_two_dispute<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        first: usize,
+        second: usize,
+    ) -> Result<(), BitVMXError> {
+        info!(
+            id = self.ctx.my_idx,
+            "Reveals of slots {} and {} are a double reveal, dispatching the penalty",
+            first,
+            second
+        );
+        self.dispatch(
+            context,
+            DisputeCoreTxType::TwoDisputePenalization {
+                slot_index_prev: first,
+                slot_index_curr: second,
+            },
+        )?;
+        self.set_slot_var(context, TWO_DISPUTE_PAIR, first, second)?;
+        self.set_slot_var(context, TWO_DISPUTE_PAIR, second, first)?;
+        context
+            .globals
+            .unset_var(&self.ctx.id, REVEAL_IN_PROGRESS)?;
+
+        // The pair is only protected while output 0 of both reveals can be spent by the penalty.
+        let monitor_context = Context::ProgramId(self.ctx.id).to_string()?;
+        for slot in [first, second] {
+            let txid = self.get_transaction_id_by_name(&indexed_name(REVEAL_INPUT_TX, slot))?;
+            context.bitcoin_coordinator.monitor(
+                &[MonitorTarget::SpendingUtxo(OutPoint {
+                    txid,
+                    vout: REVEAL_CLAIM_START_VOUT as u32,
+                })],
+                monitor_context.clone(),
+                self.requested_confirmations(context),
+            )?;
+        }
+
+        // The reveal that arrived now is covered by the penalty, not by its own reaction.
+        self.cancel_dispatch(context, &indexed_name(INPUT_NOT_REVEALED_TX, second), None);
+        Ok(())
+    }
+
+    /// Settles a pending pair of this slot: confirmed penalty, or a pair that cannot confirm.
+    /// Anything unclear keeps the pair, and a failed read is an error that keeps the state.
+    fn reconcile_pair<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        slot_index: usize,
+    ) -> Result<(), BitVMXError> {
+        let Some(other) = self.get_slot_var(context, TWO_DISPUTE_PAIR, slot_index)? else {
+            return Ok(());
+        };
+        if matches!(
+            self.two_dispute_status(context, slot_index, other)?,
+            TransactionStatus::Confirmed { .. }
+        ) {
+            return self.confirm_pair(context, slot_index, other);
+        }
+        if self.reveal_claim_started(context, slot_index)
+            || self.reveal_claim_started(context, other)
+        {
+            return self.release_pair(context, slot_index, other);
+        }
+        Ok(())
+    }
+
+    /// The penalty is confirmed: the double reveal is recorded and reported. The operator is not
+    /// recorded as penalized, because the graph does not lead from this penalty to its disablers.
+    fn confirm_pair<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        first: usize,
+        second: usize,
+    ) -> Result<(), BitVMXError> {
+        if self.has_pair_record(context, TWO_DISPUTE_CONFIRMED, first, second)? {
+            return Ok(());
+        }
+        self.set_pair_record(context, TWO_DISPUTE_CONFIRMED, first, second)?;
+        self.set_slot_var(context, TWO_DISPUTE_DONE, first, second)?;
+        self.set_slot_var(context, TWO_DISPUTE_DONE, second, first)?;
+        for slot in [first, second] {
+            context
+                .globals
+                .unset_var(&self.ctx.id, &indexed_name(TWO_DISPUTE_PAIR, slot))?;
+        }
+        if let Some(in_progress) = self.get_reveal_in_progress(context)? {
+            if in_progress as usize == first || in_progress as usize == second {
+                context
+                    .globals
+                    .unset_var(&self.ctx.id, REVEAL_IN_PROGRESS)?;
+            }
+        }
+        info!(
+            id = self.ctx.my_idx,
+            "Double reveal penalized for slots {} and {}", first, second
+        );
+        self.report_non_fatal(
+            context,
+            format!("double reveal penalized for slots {first} and {second}"),
+        );
+        Ok(())
+    }
+
+    /// The penalty of the pair cannot confirm. The pair is dropped and never paired again, and its
+    /// reveals get the protection they would have had on their own, unless their own output 0 is
+    /// known to be spent. An error leaves the state as it was.
+    fn release_pair<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        first: usize,
+        second: usize,
+    ) -> Result<(), BitVMXError> {
+        if self.get_slot_var(context, TWO_DISPUTE_PAIR, first)? != Some(second) {
+            return Ok(());
+        }
+        info!(
+            id = self.ctx.my_idx,
+            "The penalty of slots {} and {} cannot confirm, releasing them", first, second
+        );
+        for slot in [first, second] {
+            context
+                .globals
+                .unset_var(&self.ctx.id, &indexed_name(TWO_DISPUTE_PAIR, slot))?;
+        }
+        self.set_pair_record(context, TWO_DISPUTE_RELEASED, first, second)?;
+        self.cancel_dispatch(context, &Self::two_dispute_name(first, second), None);
+
+        for slot in [first.min(second), first.max(second)] {
+            if self.reveal_claim_started(context, slot) {
+                continue;
+            }
+            let (name, status) = self.confirmed_reveal(context, slot)?;
+            self.handle_watchtower_reveal(context, slot, &name, &status)?;
+        }
+        Ok(())
+    }
+
+    /// News of the spend of output 0 of a reveal this protocol subscribed to.
+    fn handle_spend_news<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        tx_name: &str,
+        vout: u32,
+        spender: &TransactionStatus,
+    ) -> Result<(), BitVMXError> {
+        if vout != REVEAL_CLAIM_START_VOUT as u32
+            || !tx_name.starts_with(REVEAL_INPUT_TX)
+            || self.is_my_dispute_core(context)?
+            || !matches!(spender, TransactionStatus::Confirmed { .. })
+        {
+            return Ok(());
+        }
+        let slot_index = extract_index(tx_name, REVEAL_INPUT_TX)?;
+        let Some(other) = self.get_slot_var(context, TWO_DISPUTE_PAIR, slot_index)? else {
+            return Ok(());
+        };
+        let two_dispute =
+            self.get_transaction_id_by_name(&Self::two_dispute_name(slot_index, other))?;
+        if spender.tx_or_err()?.compute_txid() == two_dispute {
+            self.confirm_pair(context, slot_index, other)
+        } else {
+            self.release_pair(context, slot_index, other)
+        }
+    }
+
+    /// Output 0 of a reveal is already spent and its spender is not in a block the indexer has.
+    fn handle_unreachable_claim_start<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        outpoint: &OutPoint,
+    ) -> Result<(), BitVMXError> {
+        if outpoint.vout != REVEAL_CLAIM_START_VOUT as u32 || self.is_my_dispute_core(context)? {
+            return Ok(());
+        }
+        let Ok(tx_name) = self.get_transaction_name_by_id(outpoint.txid) else {
+            return Ok(());
+        };
+        if !tx_name.starts_with(REVEAL_INPUT_TX) {
+            return Ok(());
+        }
+        let slot_index = extract_index(&tx_name, REVEAL_INPUT_TX)?;
+        let Some(other) = self.get_slot_var(context, TWO_DISPUTE_PAIR, slot_index)? else {
+            return Ok(());
+        };
+        match self.two_dispute_status(context, slot_index, other)? {
+            TransactionStatus::Confirmed { .. } => self.confirm_pair(context, slot_index, other),
+            // Its news is coming.
+            TransactionStatus::InMempool => Ok(()),
+            // Unsure means protect the surviving reveal: an extra normal reaction is idempotent.
+            TransactionStatus::NotFound => self.release_pair(context, slot_index, other),
+        }
+    }
+
+    /// The penalty transaction of a pair could not be dispatched: it protects nothing.
+    fn handle_two_dispute_dispatch_error<BC: BitcoinCoordinatorApi>(
+        &self,
+        context: &ProgramContext<BC>,
+        txid: Txid,
+    ) -> Result<(), BitVMXError> {
+        let Ok(tx_name) = self.get_transaction_name_by_id(txid) else {
+            return Ok(());
+        };
+        if !tx_name.starts_with(TWO_DISPUTE_PENALIZATION_TX) || self.is_my_dispute_core(context)? {
+            return Ok(());
+        }
+        let (first, second) = extract_double_index(&tx_name)?;
+        self.release_pair(context, first, second)
     }
 
     /// The reveal of a watchtower's view of another operator whose operator is already penalized.
@@ -9792,6 +10240,7 @@ mod tests {
         use crate::test_utils::MockTxState;
         use bitcoin::secp256k1::XOnlyPublicKey;
         use bitcoin_coordinator::errors::BitcoinCoordinatorError;
+        use bitcoin_coordinator::MonitorNews;
         use std::cell::{Cell, RefCell};
         use storage_backend::error::StorageError;
 
@@ -9900,6 +10349,8 @@ mod tests {
             full_penalization_id: Uuid,
             full_protocol: Protocol,
             committee: Committee,
+            signer: PublicKey,
+            other_signer: PublicKey,
         }
 
         impl StopFixture {
@@ -10060,7 +10511,7 @@ mod tests {
                     .globals
                     .set_var(
                         &self.watchtower_core_id(),
-                        &indexed_name(INIT_CHALLENGE_USED, OPERATOR),
+                        &indexed_name(INIT_CHALLENGE_SLOT, OPERATOR),
                         VariableTypes::Number(slot as u32),
                     )
                     .unwrap();
@@ -10168,6 +10619,8 @@ mod tests {
                 full_penalization_id,
                 full_protocol: Protocol::new("unused"),
                 committee,
+                signer,
+                other_signer,
             };
 
             // Full penalization graph: the stop transactions of this watchtower for the operator,
@@ -10754,6 +11207,754 @@ mod tests {
             assert!(node
                 .penalized_operator_reveal(&fixture.env.context)
                 .unwrap());
+        }
+
+        const PAIR_SLOTS: usize = 4;
+
+        fn reference_txid(seed: usize) -> Txid {
+            format!("{:064x}", seed).parse().unwrap()
+        }
+
+        fn empty_tx() -> Transaction {
+            Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![],
+                output: vec![],
+            }
+        }
+
+        fn confirmed(tx: Transaction) -> TransactionStatus {
+            TransactionStatus::new(tx, 100, "00".repeat(32).parse().unwrap(), 1)
+        }
+
+        /// The fixture with the operator's dispute core graph the reveal handlers read: the
+        /// reveals, their claim START, the kickoffs, a CHALLENGE_NO_SETTLED_TX of this watchtower
+        /// and a signed TWO_DISPUTE_PENALIZATION_TX for every pair. Every kickoff was validated,
+        /// so the normal reaction to a reveal registers nothing, and every reveal is confirmed.
+        fn pair_fixture(signed: bool) -> StopFixture {
+            let fixture = stop_fixture(signed);
+            let node = fixture.dispute_core();
+            let id = node.context().protocol_name.clone();
+            let mut protocol = Protocol::new(&id);
+            let output = |value| {
+                OutputType::taproot(value, &fixture.committee.dispute_aggregated_key, &[]).unwrap()
+            };
+            let reference = |protocol: &mut Protocol, name: &str, seed: usize| {
+                create_transaction_reference(
+                    protocol,
+                    name,
+                    &mut vec![(
+                        reference_txid(seed),
+                        0,
+                        Some(30_000 + seed as u64),
+                        Some(output(30_000 + seed as u64)),
+                    )],
+                )
+                .unwrap();
+            };
+            for slot in 0..PAIR_SLOTS {
+                reference(
+                    &mut protocol,
+                    &indexed_name(REVEAL_INPUT_TX, slot),
+                    0x100 + slot,
+                );
+                reference(
+                    &mut protocol,
+                    &ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, slot)),
+                    0x200 + slot,
+                );
+                reference(
+                    &mut protocol,
+                    &indexed_name(REIMBURSEMENT_KICKOFF_TX, slot),
+                    0x300 + slot,
+                );
+                reference(
+                    &mut protocol,
+                    &double_indexed_name(CHALLENGE_NO_SETTLED_TX, slot, WATCHTOWER),
+                    0x400 + slot,
+                );
+            }
+            for first in 0..PAIR_SLOTS {
+                for second in first + 1..PAIR_SLOTS {
+                    let name = double_indexed_name(TWO_DISPUTE_PENALIZATION_TX, first, second);
+                    for (label, slot) in [("prev_reveal", first), ("last_reveal", second)] {
+                        protocol
+                            .add_connection(
+                                label,
+                                &indexed_name(REVEAL_INPUT_TX, slot),
+                                OutputSpec::Index(0),
+                                &name,
+                                InputSpec::Auto(
+                                    SighashType::taproot_all(),
+                                    SpendMode::KeyOnly {
+                                        key_path_sign: SignMode::Aggregate,
+                                    },
+                                ),
+                                None,
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    add_speedups(&mut protocol, &name, &fixture.committee).unwrap();
+                }
+            }
+            protocol.compute_minimum_output_values().unwrap();
+            protocol
+                .build(&fixture.env.context.key_manager, &id)
+                .unwrap();
+            committee_sign(
+                &mut protocol,
+                &id,
+                &fixture.committee.dispute_aggregated_key,
+                &fixture.signer,
+                &fixture.env.context.key_manager,
+                &fixture.other_signer,
+                &fixture._other_signer_env.context.key_manager,
+            );
+            node.save_protocol(protocol).unwrap();
+
+            for slot in 0..PAIR_SLOTS {
+                fixture.decide(slot, KickoffDecision::Valid);
+                fixture.confirm(&indexed_name(REVEAL_INPUT_TX, slot));
+            }
+            fixture
+        }
+
+        impl StopFixture {
+            /// The id the graph and the monitor know a transaction by. The references to
+            /// transactions of the operator carry the id they were created with.
+            fn txid_of(&self, name: &str) -> Txid {
+                for (prefix, base) in [(REVEAL_INPUT_TX, 0x100), (REIMBURSEMENT_KICKOFF_TX, 0x300)]
+                {
+                    if let Some(slot) = name.strip_prefix(&format!("{prefix}_")) {
+                        if let Ok(slot) = slot.parse::<usize>() {
+                            return reference_txid(base + slot);
+                        }
+                    }
+                }
+                if let Some(rest) = name.strip_prefix(&format!("{CHALLENGE_NO_SETTLED_TX}_")) {
+                    if let Some(slot) = rest.split('_').next().and_then(|s| s.parse::<usize>().ok())
+                    {
+                        return reference_txid(0x400 + slot);
+                    }
+                }
+                if let Some(slot) = name
+                    .strip_prefix(REVEAL_CLAIM_GATE)
+                    .and_then(|rest| rest.strip_prefix('_'))
+                    .and_then(|rest| rest.split('_').next())
+                    .and_then(|slot| slot.parse::<usize>().ok())
+                {
+                    if name.ends_with("START") {
+                        return reference_txid(0x200 + slot);
+                    }
+                }
+                self.dispute_core()
+                    .get_transaction_id_by_name(name)
+                    .unwrap()
+            }
+
+            fn tx_named(&self, name: &str) -> Transaction {
+                self.dispute_core()
+                    .load_protocol()
+                    .unwrap()
+                    .transaction_by_name(name)
+                    .unwrap()
+                    .clone()
+            }
+
+            /// The id the handlers compute from the graph transaction.
+            fn computed_txid(&self, name: &str) -> Txid {
+                self.dispute_core()
+                    .get_transaction_id_by_name(name)
+                    .unwrap()
+            }
+
+            /// Sets the status by both ids of a reference, as handlers may read either.
+            fn set_status(&self, name: &str, status: TransactionStatus) {
+                self.mock()
+                    .set_transaction_status(self.txid_of(name), status.clone());
+                self.mock()
+                    .set_transaction_status(self.computed_txid(name), status);
+            }
+
+            fn confirm(&self, name: &str) {
+                self.set_status(name, confirmed(self.tx_named(name)));
+            }
+
+            fn reveal(slot: usize) -> String {
+                indexed_name(REVEAL_INPUT_TX, slot)
+            }
+
+            fn start(slot: usize) -> String {
+                ClaimGate::tx_start(&indexed_name(REVEAL_CLAIM_GATE, slot))
+            }
+
+            fn two_dispute(first: usize, second: usize) -> String {
+                double_indexed_name(TWO_DISPUTE_PENALIZATION_TX, first, second)
+            }
+
+            fn reveal_news(&self, slot: usize) -> Result<ResultDisposition, BitVMXError> {
+                self.dispute_core().notify_news(
+                    self.txid_of(&Self::reveal(slot)),
+                    None,
+                    confirmed(empty_tx()),
+                    String::new(),
+                    &self.env.context,
+                )
+            }
+
+            /// News about a transaction of the graph, as the monitor sends it.
+            fn tx_news(&self, name: &str) -> Result<ResultDisposition, BitVMXError> {
+                self.dispute_core().notify_news(
+                    self.txid_of(name),
+                    None,
+                    confirmed(self.tx_named(name)),
+                    String::new(),
+                    &self.env.context,
+                )
+            }
+
+            /// News of the spend of output 0 of a reveal by `spender`.
+            fn spend_news(
+                &self,
+                slot: usize,
+                spender: &str,
+            ) -> Result<ResultDisposition, BitVMXError> {
+                self.dispute_core().notify_news(
+                    self.txid_of(&Self::reveal(slot)),
+                    Some(0),
+                    confirmed(self.tx_named(spender)),
+                    String::new(),
+                    &self.env.context,
+                )
+            }
+
+            fn unreachable_news(&self, slot: usize) -> Result<(), BitVMXError> {
+                self.dispute_core().notify_error_news(
+                    ErrorNews::Monitor(MonitorNews::new(
+                        MonitorTarget::SpendingUtxo(OutPoint {
+                            txid: self.txid_of(&Self::reveal(slot)),
+                            vout: 0,
+                        }),
+                        String::new(),
+                        NewsKind::ProbablyUnreachableUTXO,
+                    )),
+                    &self.env.context,
+                )
+            }
+
+            fn dispatch_error_news(&self, name: &str) -> Result<(), BitVMXError> {
+                self.dispute_core().notify_error_news(
+                    ErrorNews::Coordinator(CoordinatorNews::DispatchError {
+                        txid: self.txid_of(name),
+                        context: String::new(),
+                    }),
+                    &self.env.context,
+                )
+            }
+
+            fn slot_var(&self, name: &str, slot: usize) -> Option<u32> {
+                self.env
+                    .context
+                    .globals
+                    .get_var(&self.dispute_core_id, &indexed_name(name, slot))
+                    .unwrap()
+                    .map(|var| var.number().unwrap())
+            }
+
+            fn pair_record(&self, name: &str, first: usize, second: usize) -> bool {
+                self.dispute_core()
+                    .has_pair_record(&self.env.context, name, first, second)
+                    .unwrap()
+            }
+
+            fn marker(&self) -> Option<u32> {
+                self.dispute_core()
+                    .get_reveal_in_progress(&self.env.context)
+                    .unwrap()
+            }
+
+            /// Whether the penalty of the pair is registered with the coordinator.
+            fn registered_two_dispute(&self, first: usize, second: usize) -> bool {
+                self.mock()
+                    .registered()
+                    .contains(&self.txid_of(&Self::two_dispute(first, second)))
+            }
+
+            fn spend_subscriptions(&self) -> Vec<Txid> {
+                self.mock()
+                    .monitored()
+                    .into_iter()
+                    .flat_map(|monitor| monitor.targets)
+                    .filter_map(|target| match target {
+                        MonitorTarget::SpendingUtxo(outpoint) if outpoint.vout == 0 => {
+                            Some(outpoint.txid)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        #[test]
+        fn a_double_reveal_registers_the_penalty_and_tracks_both_slots_as_a_pair() {
+            let fixture = pair_fixture(true);
+
+            // The first reveal is the reveal in progress and gets its normal reaction.
+            fixture.reveal_news(0).unwrap();
+            assert_eq!(fixture.marker(), Some(0));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 0), Some(1));
+            assert!(fixture.mock().registered().is_empty());
+
+            // The second one is penalized: registered, both slots paired, marker gone, spends
+            // of both outputs watched, and no reaction of its own.
+            fixture.reveal_news(1).unwrap();
+            assert!(fixture.registered_two_dispute(0, 1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), Some(0));
+            assert_eq!(fixture.marker(), None);
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), None);
+            let subscriptions = fixture.spend_subscriptions();
+            assert!(subscriptions.contains(&fixture.computed_txid(&StopFixture::reveal(0))));
+            assert!(subscriptions.contains(&fixture.computed_txid(&StopFixture::reveal(1))));
+        }
+
+        #[test]
+        fn a_confirmed_double_reveal_penalty_is_recorded_without_penalizing_the_operator() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+
+            let two_dispute = StopFixture::two_dispute(0, 1);
+            fixture.confirm(&two_dispute);
+            fixture.tx_news(&two_dispute).unwrap();
+
+            assert!(fixture.pair_record(TWO_DISPUTE_CONFIRMED, 0, 1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), None);
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), None);
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_DONE, 0), Some(1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_DONE, 1), Some(0));
+            assert!(!fixture
+                .dispute_core()
+                .penalized_operator_reveal(&fixture.env.context)
+                .unwrap());
+            assert_eq!(fixture.reports().len(), 2, "the penalty is reported once");
+
+            // The same news again changes nothing.
+            fixture.tx_news(&two_dispute).unwrap();
+            assert_eq!(fixture.reports().len(), 2);
+        }
+
+        #[test]
+        fn reveals_after_a_penalized_pair_are_handled_normally_and_can_pair_among_themselves() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            let two_dispute = StopFixture::two_dispute(0, 1);
+            fixture.confirm(&two_dispute);
+            fixture.tx_news(&two_dispute).unwrap();
+            let registered = fixture.mock().registered().len();
+
+            // A new reveal is a first reveal: normal reaction, no stop and no new penalty.
+            fixture.reveal_news(2).unwrap();
+            assert_eq!(fixture.marker(), Some(2));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 2), Some(1));
+            assert_eq!(fixture.mock().registered().len(), registered);
+
+            // The next one pairs with it.
+            fixture.reveal_news(3).unwrap();
+            assert!(fixture.registered_two_dispute(2, 3));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 3), Some(2));
+        }
+
+        #[test]
+        fn replayed_reveal_news_is_idempotent_while_the_pair_is_pending_and_after_it_confirmed() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            let registered = fixture.mock().registered();
+
+            fixture.reveal_news(1).unwrap();
+            fixture.reveal_news(0).unwrap();
+            assert_eq!(fixture.mock().registered(), registered);
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), Some(0));
+
+            let two_dispute = StopFixture::two_dispute(0, 1);
+            fixture.confirm(&two_dispute);
+            fixture.tx_news(&two_dispute).unwrap();
+            fixture.reveal_news(1).unwrap();
+            assert_eq!(fixture.mock().registered(), registered);
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), None);
+        }
+
+        #[test]
+        fn a_penalty_that_cannot_be_registered_is_an_error_and_leaves_no_pair() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.mock().fail_next_dispatch_after_monitor(non_fatal());
+
+            assert!(fixture.reveal_news(1).is_err());
+
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), None);
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), None);
+            assert_eq!(fixture.marker(), Some(0), "the next delivery pairs again");
+            assert!(!fixture.registered_two_dispute(0, 1));
+            // The retry registers it.
+            fixture.reveal_news(1).unwrap();
+            assert!(fixture.registered_two_dispute(0, 1));
+        }
+
+        #[test]
+        fn a_claim_start_that_won_the_race_releases_the_pair_and_the_surviving_reveal_reacts_once()
+        {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            // The status of START(0) cannot be read, so unsure counts as unspent.
+            fixture.reveal_news(1).unwrap();
+            assert!(fixture.registered_two_dispute(0, 1));
+            let registered = fixture.mock().registered();
+
+            // START(0) is in a block and its spend is reported.
+            fixture.confirm(&StopFixture::start(0));
+            fixture.spend_news(0, &StopFixture::start(0)).unwrap();
+
+            assert!(fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), None);
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), None);
+            assert_eq!(fixture.marker(), Some(1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), Some(1));
+            assert!(
+                !fixture.registered_two_dispute(0, 1),
+                "the penalty is cancelled"
+            );
+            assert!(
+                fixture.mock().registered().is_empty(),
+                "and no new one is registered"
+            );
+
+            // The same spend again changes nothing.
+            fixture.spend_news(0, &StopFixture::start(0)).unwrap();
+            assert_eq!(fixture.marker(), Some(1));
+            assert!(fixture.mock().registered().is_empty());
+        }
+
+        #[test]
+        fn an_output_spent_before_the_indexed_window_releases_an_unconfirmed_pair() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            fixture.confirm(&StopFixture::start(0));
+
+            fixture.unreachable_news(0).unwrap();
+
+            assert!(fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.marker(), Some(1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), Some(1));
+        }
+
+        #[test]
+        fn a_penalty_that_failed_to_dispatch_releases_the_pair_once() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+
+            fixture
+                .dispatch_error_news(&StopFixture::two_dispute(0, 1))
+                .unwrap();
+
+            assert!(fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), None);
+            // Neither output is known to be spent: both reveals get their normal reaction, each
+            // once, and the released pair is not paired again.
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 0), Some(1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), Some(1));
+            assert_eq!(fixture.marker(), Some(1));
+            assert!(fixture.mock().registered().is_empty());
+
+            fixture
+                .dispatch_error_news(&StopFixture::two_dispute(0, 1))
+                .unwrap();
+            assert_eq!(fixture.marker(), Some(1));
+            assert!(fixture.mock().registered().is_empty());
+        }
+
+        #[test]
+        fn an_unreachable_output_keeps_a_penalty_that_is_confirmed_or_in_the_mempool() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            let two_dispute = StopFixture::two_dispute(0, 1);
+
+            fixture.mock().set_transaction_status(
+                fixture.txid_of(&two_dispute),
+                TransactionStatus::InMempool,
+            );
+            fixture.unreachable_news(0).unwrap();
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert!(!fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+
+            fixture.confirm(&two_dispute);
+            fixture.unreachable_news(0).unwrap();
+            assert!(fixture.pair_record(TWO_DISPUTE_CONFIRMED, 0, 1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), None);
+            assert_eq!(
+                fixture.slot_var(REVEAL_REACTED, 1),
+                None,
+                "no reaction runs"
+            );
+        }
+
+        #[test]
+        fn a_replayed_reveal_of_a_pending_pair_still_does_the_release_work() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            fixture.confirm(&StopFixture::start(0));
+
+            // No spend news ever arrived: the replay itself repairs the pair.
+            fixture.reveal_news(1).unwrap();
+
+            assert!(fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.marker(), Some(1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), Some(1));
+        }
+
+        #[test]
+        fn a_release_that_cannot_read_the_surviving_reveal_keeps_the_state_and_completes_later() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            fixture.confirm(&StopFixture::start(0));
+            fixture.set_status(&StopFixture::reveal(1), TransactionStatus::NotFound);
+            let store = fixture.env.storage();
+
+            // The step runs in a transaction that is rolled back on error.
+            store.begin_global_transaction().unwrap();
+            let result = fixture.spend_news(0, &StopFixture::start(0));
+            store.rollback_global_transaction().unwrap();
+
+            assert!(result.is_err());
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), Some(0));
+            assert!(!fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), None);
+
+            fixture.confirm(&StopFixture::reveal(1));
+            store.begin_global_transaction().unwrap();
+            fixture.spend_news(0, &StopFixture::start(0)).unwrap();
+            store.commit_global_transaction().unwrap();
+            assert!(fixture.pair_record(TWO_DISPUTE_RELEASED, 0, 1));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), Some(1));
+        }
+
+        #[test]
+        fn a_released_reveal_pairs_with_the_reveal_that_arrived_in_the_meantime() {
+            let fixture = pair_fixture(true);
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            // Reveal 2 arrives while (0,1) is pending: it is the reveal in progress.
+            fixture.reveal_news(2).unwrap();
+            assert_eq!(fixture.marker(), Some(2));
+
+            fixture.confirm(&StopFixture::start(0));
+            fixture.spend_news(0, &StopFixture::start(0)).unwrap();
+
+            // Reveal 1 is paired with reveal 2: protected by the new penalty, no reaction of its own.
+            assert!(fixture.registered_two_dispute(1, 2));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), Some(2));
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 1), None);
+            assert!(fixture
+                .spend_subscriptions()
+                .contains(&fixture.computed_txid(&StopFixture::reveal(2))));
+        }
+
+        #[test]
+        fn spend_news_without_a_pair_does_not_run_the_reveal_path() {
+            let fixture = pair_fixture(true);
+
+            fixture.spend_news(0, &StopFixture::start(0)).unwrap();
+            assert_eq!(fixture.marker(), None);
+            assert_eq!(fixture.slot_var(REVEAL_REACTED, 0), None);
+            assert!(fixture.mock().registered().is_empty());
+
+            // Neither does an unrelated output of a pair's reveal.
+            fixture.reveal_news(0).unwrap();
+            fixture.reveal_news(1).unwrap();
+            let registered = fixture.mock().registered();
+            fixture
+                .dispute_core()
+                .notify_news(
+                    fixture.txid_of(&StopFixture::reveal(0)),
+                    Some(1),
+                    confirmed(fixture.tx_named(&StopFixture::start(0))),
+                    String::new(),
+                    &fixture.env.context,
+                )
+                .unwrap();
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 0), Some(1));
+            assert_eq!(fixture.mock().registered(), registered);
+        }
+
+        #[test]
+        fn a_stop_for_an_earlier_reveal_then_a_later_reveal_of_a_penalized_operator() {
+            let fixture = pair_fixture(true);
+            fixture.penalize();
+            let full = fixture.full_penalization();
+            let confirm_stop = |slot: usize| {
+                full.notify_news(
+                    fixture.stop_txid(slot),
+                    None,
+                    confirmed(empty_tx()),
+                    String::new(),
+                    &fixture.env.context,
+                )
+                .unwrap();
+            };
+            let set_marker = |slot: u32| {
+                fixture
+                    .env
+                    .context
+                    .globals
+                    .set_var(
+                        &fixture.dispute_core_id,
+                        REVEAL_IN_PROGRESS,
+                        VariableTypes::Number(slot),
+                    )
+                    .unwrap();
+            };
+
+            // The marker of the reveal that was stopped is cleared by its own confirmation.
+            set_marker(0);
+            confirm_stop(0);
+            assert_eq!(fixture.marker(), None);
+
+            // A stop that confirms late does not clear the marker of a later reveal.
+            set_marker(1);
+            confirm_stop(0);
+            assert_eq!(fixture.marker(), Some(1));
+
+            // The reveal of the penalized operator is stopped, whatever the marker says, and no
+            // double reveal penalty is registered.
+            fixture.reveal_news(1).unwrap();
+            // The stub transactions of this fixture are alike, so a double reveal penalty is
+            // told apart by what it records: the pair and the marker.
+            assert_eq!(fixture.mock().registered().len(), 1);
+            assert_eq!(fixture.marker(), Some(1));
+            assert_eq!(fixture.slot_var(TWO_DISPUTE_PAIR, 1), None);
+        }
+
+        #[test]
+        fn a_penalized_operators_reveal_is_retried_until_the_stop_is_registered() {
+            let fixture = pair_fixture(true);
+            fixture.penalize();
+            // This pair already used its sub-dispute for another slot: the stop is the only
+            // protection, so a failed stop must not be reported as handled.
+            fixture.mark_pair_used(0);
+            fixture.mock().fail_next_dispatch_after_monitor(non_fatal());
+            let store = fixture.env.storage();
+
+            store.begin_global_transaction().unwrap();
+            let result = fixture.reveal_news(1);
+            store.rollback_global_transaction().unwrap();
+            assert!(
+                matches!(result, Err(BitVMXError::RevealUnprotected { .. })),
+                "{result:?}"
+            );
+            assert!(fixture.mock().registered().is_empty());
+
+            // The next delivery registers the stop.
+            store.begin_global_transaction().unwrap();
+            fixture.reveal_news(1).unwrap();
+            store.commit_global_transaction().unwrap();
+            assert_eq!(fixture.mock().registered(), vec![fixture.stop_txid(1)]);
+        }
+
+        #[test]
+        fn the_challenge_of_a_penalized_operators_reveal_ignores_the_kickoff_decision() {
+            let fixture = pair_fixture(true);
+            let node = fixture.dispute_core();
+            let ctx = &fixture.env.context;
+            let registered = Cell::new(0);
+            let register = || {
+                registered.set(registered.get() + 1);
+                Ok(ChallengeOutcome::Registered { slot: SLOT })
+            };
+
+            // A validated kickoff is skipped, and registration is not even attempted.
+            let skipped = node.challenge_reveal_with(ctx, SLOT, false, register);
+            assert_eq!(
+                skipped.unwrap(),
+                ChallengeOutcome::Skipped(SkipReason::KickoffValid)
+            );
+            assert_eq!(registered.get(), 0);
+
+            // The fallback of a penalized operator registers it anyway.
+            let outcome = node
+                .challenge_reveal_with(ctx, SLOT, true, register)
+                .unwrap();
+            assert_eq!(outcome, ChallengeOutcome::Registered { slot: SLOT });
+            assert_eq!(registered.get(), 1);
+
+            // A rejected kickoff registers it too.
+            fixture.decide(SLOT, KickoffDecision::Rejected);
+            node.challenge_reveal_with(ctx, SLOT, false, register)
+                .unwrap();
+            assert_eq!(registered.get(), 2);
+        }
+
+        #[test]
+        fn a_pair_used_before_the_guard_existed_is_recognized_from_its_slot() {
+            // Only INIT_CHALLENGE_SLOT, as an earlier version left it.
+            let fixture = stop_fixture(true);
+            fixture.decide(SLOT, KickoffDecision::Rejected);
+            fixture.mark_pair_used(SLOT + 1);
+
+            assert_eq!(
+                fixture.challenge_reveal(SLOT, false).unwrap(),
+                ChallengeOutcome::Skipped(SkipReason::PairUsed {
+                    used_slot: SLOT as u32 + 1
+                })
+            );
+            assert!(fixture.mock().registered().is_empty());
+            // The evidence is untouched, and an actual replay of the same slot is idempotent.
+            assert_eq!(
+                fixture
+                    .env
+                    .context
+                    .globals
+                    .get_var(
+                        &fixture.watchtower_core_id(),
+                        &indexed_name(INIT_CHALLENGE_SLOT, OPERATOR)
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .number()
+                    .unwrap(),
+                SLOT as u32 + 1
+            );
+            fixture.mark_pair_used(SLOT);
+            assert_eq!(
+                fixture.challenge_reveal(SLOT, false).unwrap(),
+                ChallengeOutcome::Registered { slot: SLOT }
+            );
+        }
+
+        #[test]
+        fn a_watchtower_that_did_not_challenge_leaves_its_stopper_to_the_operator() {
+            let fixture = pair_fixture(true);
+
+            // Its kickoff was validated: the reveal registers nothing.
+            fixture.reveal_news(1).unwrap();
+            assert!(fixture.mock().registered().is_empty());
+
+            // The operator consumes its stopper after the timelock, and the claim then starts:
+            // this watchtower has nothing to stop.
+            fixture
+                .tx_news(&double_indexed_name(CHALLENGE_NO_SETTLED_TX, 1, WATCHTOWER))
+                .unwrap();
+            fixture.tx_news(&StopFixture::start(1)).unwrap();
+            assert!(fixture.mock().registered().is_empty());
         }
 
         #[test]
